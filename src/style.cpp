@@ -1,5 +1,6 @@
 module veccss;
 import :style;
+import :css.tokenizer;
 import :model;
 import licolor;
 
@@ -10,13 +11,11 @@ namespace veccss {
 namespace {
 using Position = usize;
 
-auto space(unsigned char byte) -> bool {
-    return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' || byte == '\f';
-}
-auto digit(unsigned char byte) -> bool { return byte >= '0' && byte <= '9'; }
-auto lower(unsigned char byte) -> unsigned char {
-    return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
-}
+using css::Tokenizer;
+using css::digit;
+using css::lower;
+using css::space;
+
 auto byte_at(ref<str> value, Position i) -> unsigned char { return value->as_bytes()[i].to_primitive(); }
 auto part(ref<str> value, Position first, Position last) -> ref<str> {
     return value[Range<usize> { first, last }];
@@ -36,136 +35,6 @@ auto same_keyword(ref<str> value, ref<str> word) -> bool {
         if (lower(byte_at(value, i)) != byte_at(word, i))
             return false;
     return true;
-}
-
-struct Cursor {
-    ref<str> source;
-    Position position {};
-
-    auto end() const -> bool { return position == source->len(); }
-    auto peek() const -> unsigned char { return end() ? 0 : byte_at(source, position); }
-    auto take(unsigned char value) -> bool {
-        if (end() || peek() != value)
-            return false;
-        ++position;
-        return true;
-    }
-    auto skip_space() -> bool {
-        const auto first = position;
-        while (space(peek()))
-            ++position;
-        return position != first;
-    }
-    auto view(Position first, Position last) const -> ref<str> { return part(source, first, last); }
-};
-
-auto clean(ref<str> value) -> String {
-    Cursor cursor { value };
-    String result;
-    Position start {};
-    unsigned char quote {};
-    while (!cursor.end()) {
-        const auto next = cursor.position + usize(1);
-        const auto byte = cursor.peek();
-        if (byte == '\\' && next < value->len()) {
-            cursor.position += usize(2);
-            continue;
-        }
-        if (quote) {
-            if (byte == quote)
-                quote = 0;
-        } else if (byte == '\'' || byte == '"') {
-            quote = byte;
-        } else if (byte == '/' && next < value->len() && byte_at(value, next) == '*') {
-            result.push_str(cursor.view(start, cursor.position));
-            cursor.position += usize(2);
-            while (!cursor.end()) {
-                if (cursor.peek() == '*' && cursor.position + usize(1) < value->len() &&
-                    byte_at(value, cursor.position + usize(1)) == '/') {
-                    cursor.position += usize(2);
-                    break;
-                }
-                ++cursor.position;
-            }
-            result.push_ascii(' ');
-            start = cursor.position;
-            continue;
-        }
-        ++cursor.position;
-    }
-    result.push_str(cursor.view(start, value->len()));
-    return result;
-}
-
-auto ident_char(unsigned char byte) -> bool {
-    return byte >= 0x80 || byte == '_' || byte == '-' || digit(byte) || (lower(byte) >= 'a' && lower(byte) <= 'z');
-}
-auto ident_start(unsigned char byte) -> bool { return (ident_char(byte) && !digit(byte)) || byte == '\\'; }
-auto hex_digit(unsigned char byte) -> int {
-    if (digit(byte))
-        return byte - '0';
-    const auto ch = lower(byte);
-    return ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
-}
-auto escape(Cursor &cursor, String &output) -> bool {
-    if (!cursor.take('\\') || cursor.end() || cursor.peek() == '\n' || cursor.peek() == '\r' ||
-        cursor.peek() == '\f')
-        return false;
-    if (hex_digit(cursor.peek()) >= 0) {
-        char32_t code {};
-        for (unsigned count {}; count < 6 && hex_digit(cursor.peek()) >= 0; ++count, ++cursor.position)
-            code = (code << 4) + char32_t(hex_digit(cursor.peek()));
-        if (space(cursor.peek())) {
-            if (cursor.take('\r'))
-                cursor.take('\n');
-            else
-                ++cursor.position;
-        }
-        if (!code || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff)
-            code = U'\ufffd';
-        output.push(code);
-    } else {
-        const auto start = cursor.position++;
-        while ((cursor.peek() & 0xc0) == 0x80)
-            ++cursor.position;
-        output.push_str(cursor.view(start, cursor.position));
-    }
-    return true;
-}
-auto identifier(Cursor &cursor) -> Option<String> {
-    if (!ident_start(cursor.peek()))
-        return None();
-    String ident;
-    for (;;) {
-        auto first = cursor.position;
-        while (ident_char(cursor.peek()))
-            ++cursor.position;
-        if (cursor.position != first)
-            ident.push_str(cursor.view(first, cursor.position));
-        if (cursor.peek() != '\\')
-            return Some(rstd::move(ident));
-        if (!escape(cursor, ident))
-            return None();
-    }
-}
-auto quoted(Cursor &cursor) -> Option<String> {
-    const auto quote = cursor.peek();
-    if (quote != '\'' && quote != '"')
-        return None();
-    ++cursor.position;
-    String result;
-    while (!cursor.end()) {
-        auto first = cursor.position;
-        while (!cursor.end() && cursor.peek() != '\\' && cursor.peek() != quote &&
-               cursor.peek() != '\n' && cursor.peek() != '\r' && cursor.peek() != '\f')
-            ++cursor.position;
-        result.push_str(cursor.view(first, cursor.position));
-        if (cursor.take(quote))
-            return Some(rstd::move(result));
-        if (!escape(cursor, result))
-            return None();
-    }
-    return None();
 }
 
 enum class Match { Tag,
@@ -204,9 +73,9 @@ struct Selector {
     Specificity weight;
 };
 
-auto attribute_condition(Cursor &cursor) -> Option<Condition> {
+auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
     cursor.skip_space();
-    auto name = identifier(cursor);
+    auto name = cursor.identifier();
     if (!name)
         return None();
     cursor.skip_space();
@@ -220,7 +89,7 @@ auto attribute_condition(Cursor &cursor) -> Option<Condition> {
     if (!cursor.take('='))
         return None();
     cursor.skip_space();
-    auto value = cursor.peek() == '"' || cursor.peek() == '\'' ? quoted(cursor) : identifier(cursor);
+    auto value = cursor.peek() == '"' || cursor.peek() == '\'' ? cursor.quoted() : cursor.identifier();
     if (!value)
         return None();
     cursor.skip_space();
@@ -229,15 +98,15 @@ auto attribute_condition(Cursor &cursor) -> Option<Condition> {
     return Some(Condition { match, rstd::move(name).unwrap(), rstd::move(value).unwrap() });
 }
 
-auto parse_selector(Cursor &cursor) -> Option<Selector> {
+auto parse_selector(Tokenizer &cursor) -> Option<Selector> {
     Selector selector;
     auto relation = Relation::Descendant;
     for (;;) {
         Compound compound;
         compound.relation = relation;
         bool present = cursor.take('*');
-        if (!present && ident_start(cursor.peek())) {
-            auto type = identifier(cursor);
+        if (!present && cursor.starts_identifier()) {
+            auto type = cursor.identifier();
             if (!type)
                 return None();
             compound.conditions.push({ Match::Tag, rstd::move(type).unwrap() });
@@ -252,7 +121,7 @@ auto parse_selector(Cursor &cursor) -> Option<Selector> {
                 compound.conditions.push(rstd::move(condition).unwrap());
                 ++selector.weight.classes;
             } else if (cursor.take(':')) {
-                auto name = identifier(cursor);
+                auto name = cursor.identifier();
                 if (!name)
                     return None();
                 const auto word = name->as_str();
@@ -267,8 +136,8 @@ auto parse_selector(Cursor &cursor) -> Option<Selector> {
                 ++selector.weight.classes;
             } else if (cursor.peek() == '#' || cursor.peek() == '.') {
                 const auto match = cursor.peek() == '#' ? Match::Id : Match::Class;
-                ++cursor.position;
-                auto name = identifier(cursor);
+                cursor.advance();
+                auto name = cursor.identifier();
                 if (!name)
                     return None();
                 compound.conditions.push({ match, rstd::move(name).unwrap() });
@@ -300,15 +169,15 @@ auto parse_selector(Cursor &cursor) -> Option<Selector> {
 }
 
 auto includes_word(ref<str> input, ref<str> target) -> bool {
-    Cursor cursor { input };
+    Tokenizer cursor { input };
     if (target->is_empty())
         return false;
     while (!cursor.end()) {
         cursor.skip_space();
-        const auto start = cursor.position;
+        const auto start = cursor.position();
         while (!cursor.end() && !space(cursor.peek()))
-            ++cursor.position;
-        if (cursor.view(start, cursor.position) == target)
+            cursor.advance();
+        if (cursor.view(start, cursor.position()) == target)
             return true;
     }
     return false;
@@ -599,39 +468,39 @@ struct Decimal {
     Position length {};
 };
 auto numeric(ref<str> value) -> Option<Decimal> {
-    Cursor cursor { value };
+    Tokenizer cursor { value };
     cursor.take('+') || cursor.take('-');
-    const auto start = cursor.position;
+    const auto start = cursor.position();
     while (digit(cursor.peek()))
-        ++cursor.position;
-    const bool integral = cursor.position != start;
+        cursor.advance();
+    const bool integral = cursor.position() != start;
     if (cursor.take('.')) {
-        const auto fraction = cursor.position;
+        const auto fraction = cursor.position();
         while (digit(cursor.peek()))
-            ++cursor.position;
-        if (!integral && cursor.position == fraction)
+            cursor.advance();
+        if (!integral && cursor.position() == fraction)
             return None();
     } else if (!integral) {
         return None();
     }
-    const auto exponent = cursor.position;
+    const auto exponent = cursor.checkpoint();
     if (lower(cursor.peek()) == 'e') {
-        ++cursor.position;
+        cursor.advance();
         cursor.take('+') || cursor.take('-');
-        const auto first = cursor.position;
+        const auto first = cursor.position();
         while (digit(cursor.peek()))
-            ++cursor.position;
-        if (cursor.position == first)
-            cursor.position = exponent;
+            cursor.advance();
+        if (cursor.position() == first)
+            cursor.rewind(exponent);
     }
     // from_str accepts a leading sign; disallow partial conversions here.
-    auto scalar = rstd::from_str<f64>(cursor.view({}, cursor.position));
+    auto scalar = rstd::from_str<f64>(cursor.view({}, cursor.position()));
     if (scalar.is_err())
         return None();
     const auto length = scalar.unwrap().to_primitive();
     if (!__builtin_isfinite(length) || __builtin_fabs(length) > 16'777'216)
         return None();
-    return Some(Decimal { length, cursor.position });
+    return Some(Decimal { length, cursor.position() });
 }
 auto length(ref<str> value, bool allow_auto = false) -> Option<Length> {
     if (allow_auto && same_keyword(value, "auto"_str))
@@ -679,48 +548,11 @@ auto sequential_weight(ref<str> value) -> Option<unsigned> {
     return None();
 }
 
-void scan_to(Cursor &cursor, ref<str> stops, bool stop_space = false) {
-    unsigned parentheses {}, brackets {};
-    unsigned char quote {};
-    while (!cursor.end()) {
-        const auto ch = cursor.peek();
-        if (ch == '\\') {
-            ++cursor.position;
-            if (!cursor.end())
-                ++cursor.position;
-            continue;
-        }
-        if (quote) {
-            if (ch == quote)
-                quote = 0;
-        } else if (ch == '\'' || ch == '"') {
-            quote = ch;
-        } else {
-            if (!parentheses && !brackets) {
-                if (stop_space && space(ch))
-                    return;
-                for (const auto stop : stops->as_bytes())
-                    if (stop == u8(ch))
-                        return;
-            }
-            if (ch == '(')
-                ++parentheses;
-            else if (ch == ')' && parentheses)
-                --parentheses;
-            else if (ch == '[')
-                ++brackets;
-            else if (ch == ']' && brackets)
-                --brackets;
-        }
-        ++cursor.position;
-    }
-}
-
 auto family(ref<str> value) -> Option<String> {
-    Cursor cursor { value };
+    Tokenizer cursor { value };
     cursor.skip_space();
     if (cursor.peek() == '\'' || cursor.peek() == '"') {
-        auto word = quoted(cursor);
+        auto word = cursor.quoted();
         cursor.skip_space();
         if (word && !word->is_empty() && (cursor.end() || cursor.peek() == ','))
             return word;
@@ -728,7 +560,7 @@ auto family(ref<str> value) -> Option<String> {
     }
     String result;
     do {
-        auto word = identifier(cursor);
+        auto word = cursor.identifier();
         if (!word)
             return None();
         if (!result.is_empty())
@@ -748,14 +580,12 @@ struct Decorations {
 auto decorations(ref<str> value) -> Option<Decorations> {
     if (same_keyword(value, "none"_str))
         return Some(Decorations {});
-    Cursor cursor { value };
+    Tokenizer cursor { value };
     Decorations result;
     bool any {};
     while (!cursor.end()) {
         cursor.skip_space();
-        const auto start = cursor.position;
-        scan_to(cursor, ""_str, true);
-        const auto word = cursor.view(start, cursor.position);
+        const auto word = cursor.read_components(""_str, true);
         if (same_keyword(word, "underline"_str))
             result.underline = true;
         else if (same_keyword(word, "line-through"_str))
@@ -856,12 +686,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
 }
 
 auto words(ref<str> source) -> Vec<ref<str>> {
-    Cursor cursor { source };
+    Tokenizer cursor { source };
     Vec<ref<str>> result;
     while (cursor.skip_space(), !cursor.end()) {
-        const auto start = cursor.position;
-        scan_to(cursor, ""_str, true);
-        result.push(cursor.view(start, cursor.position));
+        result.push(cursor.read_components(""_str, true));
     }
     return result;
 }
@@ -919,11 +747,9 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
     }
     auto italic = "normal"_str, weight = "normal"_str, size = ""_str, height = "normal"_str;
     bool italic_set {}, weight_set {};
-    Cursor cursor { value };
+    Tokenizer cursor { value };
     while (cursor.skip_space(), !cursor.end()) {
-        const auto start = cursor.position;
-        scan_to(cursor, "/"_str, true);
-        auto word = cursor.view(start, cursor.position);
+        const auto word = cursor.read_components("/"_str, true);
         if (resolution(word) != Resolution::Specified)
             return;
         if (same_keyword(word, "normal"_str))
@@ -946,14 +772,12 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
     cursor.skip_space();
     if (cursor.take('/')) {
         cursor.skip_space();
-        const auto start = cursor.position;
-        scan_to(cursor, ""_str, true);
-        height = cursor.view(start, cursor.position);
+        height = cursor.read_components(""_str, true);
         if (!valid(P::LineHeight, height))
             return;
     }
     cursor.skip_space();
-    auto families = cursor.view(cursor.position, value->len());
+    auto families = cursor.view(cursor.position(), value->len());
     if (!family(families))
         return;
     const ref<str> values[] { italic, weight, size, height, families };
@@ -993,37 +817,62 @@ void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool import
     }
 }
 
-auto declarations(ref<str> source) -> Vec<Declaration> {
-    Cursor cursor { source };
+auto declarations(Tokenizer &cursor, bool in_rule) -> Vec<Declaration> {
+    const auto end = in_rule ? ";}"_str : ";"_str;
+    const auto value_end = in_rule ? ";!}"_str : ";!"_str;
     Vec<Declaration> result;
-    while (!cursor.end()) {
-        const auto start = cursor.position;
-        scan_to(cursor, ":;"_str);
-        const auto name = trim(cursor.view(start, cursor.position));
-        if (!cursor.take(':')) {
+    while (cursor.skip_space(), !cursor.end()) {
+        if (in_rule && cursor.take('}'))
+            break;
+        if (cursor.take(';'))
+            continue;
+
+        auto name = cursor.identifier();
+        cursor.skip_space();
+        if (!name || !cursor.take(':')) {
+            cursor.read_components(end);
             cursor.take(';');
             continue;
         }
-        const auto value_start = cursor.position;
-        scan_to(cursor, ";!"_str);
-        const auto value = trim(cursor.view(value_start, cursor.position));
-        bool important {};
-        if (cursor.take('!')) {
-            const auto mark = cursor.position;
-            scan_to(cursor, ";"_str);
-            if (!same_keyword(trim(cursor.view(mark, cursor.position)), "important"_str)) {
+
+        const auto value = trim(cursor.read_components(value_end));
+        const bool important = cursor.take('!');
+        if (important) {
+            cursor.skip_space();
+            const auto keyword = cursor.identifier();
+            cursor.skip_space();
+            const bool terminated = cursor.end() || cursor.peek() == ';' || (in_rule && cursor.peek() == '}');
+            if (!keyword || !same_keyword(keyword->as_str(), "important"_str) || !terminated) {
+                cursor.read_components(end);
                 cursor.take(';');
                 continue;
             }
-            important = true;
         }
         cursor.take(';');
-        Cursor property { name };
-        auto decoded = identifier(property);
-        if (decoded && property.end())
-            assign(result, decoded->as_str(), value, important);
+        assign(result, name->as_str(), value, important);
     }
     return result;
+}
+
+auto inline_declarations(ref<str> source) -> Vec<Declaration> {
+    const auto normalized = css::without_comments(source);
+    Tokenizer cursor { normalized ? normalized->as_str() : source };
+    return declarations(cursor, false);
+}
+
+auto parse_selector_list(ref<str> source) -> Vec<Selector> {
+    Tokenizer cursor { source };
+    Vec<Selector> selectors;
+    do {
+        cursor.skip_space();
+        auto selector = parse_selector(cursor);
+        if (!selector)
+            return {};
+        selectors.push(rstd::move(selector).unwrap());
+        if (cursor.end())
+            return selectors;
+    } while (cursor.take(','));
+    return {};
 }
 
 struct Rule {
@@ -1032,48 +881,26 @@ struct Rule {
 };
 
 auto parse_rules(ref<str> source) -> Vec<Rule> {
-    Cursor cursor { source };
+    const auto normalized = css::without_comments(source);
+    Tokenizer cursor { normalized ? normalized->as_str() : source };
     Vec<Rule> rules;
     while (cursor.skip_space(), !cursor.end()) {
-        const auto mark = cursor.position;
-        scan_to(cursor, "{;}"_str);
-        const auto selector_source = trim(cursor.view(mark, cursor.position));
+        const auto prelude = cursor.read_components("{;}"_str);
         if (!cursor.take('{')) {
-            if (!cursor.end())
-                ++cursor.position;
+            cursor.advance();
             continue;
         }
-        const auto first = cursor.position;
-        unsigned depth { 1 };
-        while (!cursor.end() && depth) {
-            scan_to(cursor, "{}"_str);
-            if (cursor.take('{'))
-                ++depth;
-            else if (cursor.take('}'))
-                --depth;
+
+        auto selectors = parse_selector_list(prelude);
+        if (selectors.is_empty()) {
+            cursor.read_components("}"_str);
+            cursor.take('}');
+            continue;
         }
-        const auto last = depth == 0 ? cursor.position - usize(1) : cursor.position;
-        if (selector_source->is_empty() || byte_at(selector_source, {}) == '@')
-            continue;
-        Cursor selectors { selector_source };
-        Vec<Selector> parsed;
-        bool success {};
-        do {
-            selectors.skip_space();
-            auto selector = parse_selector(selectors);
-            if (!selector)
-                break;
-            parsed.push(rstd::move(selector).unwrap());
-            if (selectors.end()) {
-                success = true;
-                break;
-            }
-        } while (selectors.take(','));
-        if (!success)
-            continue;
-        auto properties = declarations(cursor.view(first, last));
+
+        auto properties = declarations(cursor, true);
         if (!properties.is_empty())
-            rules.push({ rstd::move(parsed), rstd::move(properties) });
+            rules.push({ rstd::move(selectors), rstd::move(properties) });
     }
     return rules;
 }
@@ -1389,8 +1216,7 @@ StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
 
 auto StyleSheet::parse(ref<str> css, StyleOrigin origin) -> Result<StyleSheet, Error> {
-    auto source = clean(css);
-    return Ok(StyleSheet(Box<State>::make(State { origin, parse_rules(source.as_str()) })));
+    return Ok(StyleSheet(Box<State>::make(State { origin, parse_rules(css) })));
 }
 
 auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Result<Vec<ComputedStyle>, Error> {
@@ -1422,13 +1248,11 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Resul
                 }
             }
             if (!node.hint.is_empty()) {
-                auto source = clean(node.hint.as_str());
-                hints = declarations(source.as_str());
+                hints = inline_declarations(node.hint.as_str());
                 offer(winners, hints, 1);
             }
             if (auto css = document.attribute(id, "style"_str)) {
-                auto source = clean(*css);
-                in_line = declarations(source.as_str());
+                in_line = inline_declarations(*css);
                 offer(winners, in_line, 2, {}, true);
             }
         }

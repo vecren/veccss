@@ -1,10 +1,16 @@
 module veccss.html;
+import :tokenizer;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss::html {
 namespace {
-constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 }, max_attributes { 1024 };
+using detail::TextMode;
+using detail::Token;
+using detail::Tokenizer;
+using detail::TokenKind;
+
+constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 };
 constexpr auto default_css = R"css(
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
@@ -54,9 +60,7 @@ auto cut(ref<str> text, usize first, usize last) -> ref<str> {
 }
 auto white(unsigned c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
 auto lower(unsigned c) -> unsigned { return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c; }
-auto letter(unsigned c) -> bool { return lower(c) >= 'a' && lower(c) <= 'z'; }
 auto digit(unsigned c) -> bool { return c >= '0' && c <= '9'; }
-auto name_byte(unsigned c) -> bool { return letter(c) || digit(c) || c == '-' || c == ':' || c == '_' || c == '.'; }
 
 auto same_ascii(ref<str> a, ref<str> b) -> bool {
     if (size(a) != size(b))
@@ -92,101 +96,12 @@ auto among(ref<str> name, initializer_list<ref<str>> values) -> bool {
     return false;
 }
 
-struct Entity {
-    ref<str> name;
-    char32_t value;
-};
-constexpr Entity entities[] {
-#include "entities.inc"
-};
-
-auto compare(ref<str> a, ref<str> b) -> int {
-    usize i {};
-    for (; i < size(a) && i < size(b); ++i) {
-        if (byte(a, i) != byte(b, i))
-            return byte(a, i) < byte(b, i) ? -1 : 1;
-    }
-    return size(a) < size(b) ? -1 : size(a) > size(b) ? 1
-                                                      : 0;
-}
-
-auto entity_value(ref<str> name) -> Option<char32_t> {
-    unsigned first {}, end = sizeof(entities) / sizeof(*entities);
-    while (first < end) {
-        const auto middle = first + (end - first) / 2;
-        const auto order = compare(name, entities[middle].name);
-        if (order == 0)
-            return Some(char32_t(entities[middle].value));
-        if (order < 0)
-            end = middle;
-        else
-            first = middle + 1;
-    }
-    return None();
-}
-
-struct Reference {
-    char32_t value;
-    usize end;
-};
-
-auto character_reference(ref<str> input, usize first, bool attribute) -> Option<Reference> {
-    auto end = first + usize(1);
-    if (byte(input, end) == '#') {
-        ++end;
-        const auto hex = lower(byte(input, end)) == 'x';
-        if (hex)
-            ++end;
-        const unsigned base = hex ? 16 : 10;
-        const auto start = end;
-        unsigned number {};
-        for (; end < size(input); ++end) {
-            const auto c = lower(byte(input, end));
-            const auto d = digit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                                                     : 16;
-            if (d >= base)
-                break;
-            number = number <= 0x10ffff ? number * base + d : 0x110000;
-        }
-        if (end == start)
-            return None();
-        if (!number || number > 0x10ffff || (number >= 0xd800 && number <= 0xdfff))
-            number = 0xfffd;
-        return Some(Reference { char32_t(number), end + usize(byte(input, end) == ';') });
-    }
-    const auto start = end;
-    while (letter(byte(input, end)) || digit(byte(input, end)))
-        ++end;
-    const auto terminator = byte(input, end);
-    if (end == start || (attribute && terminator == '='))
-        return None();
-    auto value = entity_value(cut(input, start, end));
-    return value ? Some(Reference { *value, end + usize(terminator == ';') }) : None<Reference>();
-}
-
-auto decode(ref<str> text, bool attribute = false, bool raw = false) -> String {
-    String result;
-    usize copied {};
-    for (usize i {}; i < size(text);) {
-        auto c = byte(text, i);
-        if (c == '&' && !raw) {
-            if (auto entity = character_reference(text, i, attribute)) {
-                result.push_str(cut(text, copied, i));
-                result.push(entity->value);
-                i = copied = entity->end;
-                continue;
-            }
-        } else if (c == 0 || c == '\r') {
-            result.push_str(cut(text, copied, i));
-            result.push(c == 0 ? char32_t(0xfffd) : char32_t('\n'));
-            i += usize(c == '\r' && byte(text, i + usize(1)) == '\n' ? 2 : 1);
-            copied = i;
-            continue;
-        }
-        ++i;
-    }
-    result.push_str(cut(text, copied, size(text)));
-    return result;
+auto text_mode(ref<str> name) -> TextMode {
+    if (name == "title"_str || name == "textarea"_str)
+        return TextMode::Rcdata;
+    if (name == "style"_str || name == "script"_str)
+        return TextMode::RawText;
+    return TextMode::Data;
 }
 
 auto integer(ref<str> text) -> Option<int> {
@@ -206,12 +121,6 @@ auto integer(ref<str> text) -> Option<int> {
     }
     return Some(negative ? -int(value) : int(value));
 }
-
-struct Tag {
-    String name;
-    Vec<Attribute> attributes;
-    bool closing {};
-};
 
 void hint(String &css, ref<str> name, ref<str> value) {
     if (value->is_empty() || value->contains(";"_str) || value->contains("{"_str) ||
@@ -235,30 +144,23 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
     hint(css, property, normalized.as_str());
 }
 
-class Parser {
-    ref<str> input_;
-    usize cursor_ {};
+class TreeBuilder {
+    struct TextElement {
+        NodeId node;
+        String text;
+    };
+
     HtmlDocument result_;
     Vec<NodeId> stack_;
+    bool fragment_;
+    String context_;
+    Option<TextElement> text_element_;
     NodeId html_ { no_node }, head_ { no_node }, body_ { no_node };
-    bool titled_ {}, attribute_limit_ {};
 
-    auto ch() const -> unsigned { return byte(input_, cursor_); }
-    void skip_space() {
-        while (white(ch()))
-            ++cursor_;
+    auto parent() const -> NodeId {
+        return stack_.is_empty() ? result_.tree.root() : stack_[stack_.len() - usize(1)];
     }
-    auto starts(ref<str> token, usize offset, bool ignore_case = false) const -> bool {
-        if (offset + size(token) > size(input_))
-            return false;
-        for (usize i {}; i < size(token); ++i) {
-            const auto actual = byte(input_, offset + i), expected = byte(token, i);
-            if (actual != expected && (!ignore_case || lower(actual) != lower(expected)))
-                return false;
-        }
-        return true;
-    }
-    auto parent() const -> NodeId { return stack_[stack_.len() - usize(1)]; }
+    auto current_name() const -> ref<str> { return stack_.is_empty() ? context_.as_str() : name(parent()); }
     auto in_head() const -> bool { return body_ == no_node && !stack_.is_empty() && stack_[usize()] == head_; }
     auto name(NodeId id) const -> ref<str> { return result_.tree.node(id).name.as_str(); }
     auto attr(NodeId id, ref<str> key) const -> ref<str> {
@@ -274,93 +176,7 @@ class Parser {
             stack_.push(NodeId(body_));
     }
 
-    auto read_tag() -> Option<Tag> {
-        auto start = cursor_ + usize(1);
-        const auto closing = byte(input_, start) == '/';
-        if (closing)
-            ++start;
-        if (!letter(byte(input_, start)))
-            return None();
-        cursor_ = start;
-        while (name_byte(ch()))
-            ++cursor_;
-        Tag tag { lower_name(cut(input_, start, cursor_)), {}, closing };
-        while (cursor_ < size(input_)) {
-            skip_space();
-            if (ch() == '>') {
-                ++cursor_;
-                return Some(rstd::move(tag));
-            }
-            if (ch() == '<' || cursor_ == size(input_))
-                break;
-            start = cursor_;
-            while (name_byte(ch()))
-                ++cursor_;
-            if (start == cursor_) {
-                ++cursor_;
-                continue;
-            }
-            auto attribute = lower_name(cut(input_, start, cursor_));
-            skip_space();
-            auto value = attribute.clone();
-            if (ch() == '=') {
-                ++cursor_;
-                skip_space();
-                if (ch() == '\'' || ch() == '"') {
-                    const auto quote = ch();
-                    const auto first = ++cursor_;
-                    while (cursor_ < size(input_) && ch() != quote)
-                        ++cursor_;
-                    value = decode(cut(input_, first, cursor_), true);
-                    if (ch() == quote)
-                        ++cursor_;
-                } else {
-                    const auto first = cursor_;
-                    while (cursor_ < size(input_) && !white(ch()) && ch() != '>' && ch() != '<')
-                        ++cursor_;
-                    value = decode(cut(input_, first, cursor_), true);
-                }
-            }
-            if (!closing) {
-                if (tag.attributes.len() == max_attributes) {
-                    attribute_limit_ = true;
-                    return None();
-                }
-                tag.attributes.push({ rstd::move(attribute), rstd::move(value) });
-            }
-        }
-        return None();
-    }
-
-    void declaration() {
-        if (starts("<!--"_str, cursor_)) {
-            cursor_ += usize(4);
-            while (cursor_ < size(input_) && !starts("-->"_str, cursor_))
-                ++cursor_;
-            if (cursor_ < size(input_))
-                cursor_ += usize(3);
-            return;
-        }
-        unsigned quote {}, subset {};
-        for (cursor_ += usize(2); cursor_ < size(input_); ++cursor_) {
-            const auto c = ch();
-            if (quote) {
-                if (c == quote)
-                    quote = 0;
-            } else if (c == '\'' || c == '"') {
-                quote = c;
-            } else if (c == '[') {
-                ++subset;
-            } else if (c == ']' && subset) {
-                --subset;
-            } else if (c == '>' && !subset) {
-                ++cursor_;
-                break;
-            }
-        }
-    }
-
-    void attributes(NodeId id, const Tag &tag) {
+    void attributes(NodeId id, const Token &tag) {
         for (const auto &entry : tag.attributes) {
             const auto key = entry.name.as_str();
             if (!result_.tree.node(id).attribute(key))
@@ -368,16 +184,17 @@ class Parser {
         }
     }
 
-    void close_open(initializer_list<ref<str>> targets, initializer_list<ref<str>> boundaries = {}) {
-        for (auto i = stack_.len(); i > usize(1); --i) {
+    auto close_open(initializer_list<ref<str>> targets, initializer_list<ref<str>> boundaries = {}) -> bool {
+        for (auto i = stack_.len(); i > usize(fragment_ ? 0 : 1); --i) {
             auto open = name(stack_[i - usize(1)]);
             if (among(open, targets)) {
                 stack_.truncate(i - usize(1));
-                return;
+                return true;
             }
             if (among(open, boundaries))
-                return;
+                return false;
         }
+        return false;
     }
 
     void implied_end(ref<str> open) {
@@ -499,85 +316,117 @@ class Parser {
         return result_.tree.node(id).attribute(key);
     }
 
-    auto raw_text(NodeId id, ref<str> tag) -> Result<empty, Error> {
-        const auto first = cursor_;
-        while (cursor_ < size(input_)) {
-            const auto ending = cursor_ + usize(2) + size(tag);
-            if (starts("</"_str, cursor_) && ending < size(input_) &&
-                starts(tag, cursor_ + usize(2), true) &&
-                (white(byte(input_, ending)) || byte(input_, ending) == '>'))
-                break;
-            ++cursor_;
+    auto stylesheet(NodeId id, ref<str> content) -> Result<empty, Error> {
+        const auto type = trim(attr(id, "type"_str));
+        if (!type->is_empty() && !same_ascii(type, "text/css"_str))
+            return Ok(empty {});
+        const auto media = trim(attr(id, "media"_str));
+        bool screen = media->is_empty();
+        for (usize begin {}; begin < size(media) && !screen;) {
+            auto end = begin;
+            while (end < size(media) && byte(media, end) != ',')
+                ++end;
+            const auto item = trim(cut(media, begin, end));
+            screen = same_ascii(item, "screen"_str) || same_ascii(item, "all"_str);
+            begin = end + usize(1);
         }
-        const auto style = tag == "style"_str;
-        const auto title = tag == "title"_str;
-        auto content = decode(cut(input_, first, cursor_), false, style || tag == "script"_str);
-        result_.tree.append_text(id, content.as_str());
-        if (title && !titled_) {
-            result_.title = String::make(trim(content.as_str()));
-            titled_ = true;
+        if (screen) {
+            auto sheet = StyleSheet::parse(content);
+            if (sheet.is_ok())
+                result_.sheets.push(rstd::move(sheet).unwrap());
+            else if (sheet.unwrap_err() == Error::Limit)
+                return Err(Error::Limit);
         }
-        if (style) {
-            const auto type = trim(attr(id, "type"_str));
-            const auto media = trim(attr(id, "media"_str));
-            bool screen = media->is_empty();
-            for (usize begin {}; begin < size(media) && !screen;) {
-                auto end = begin;
-                while (end < size(media) && byte(media, end) != ',')
-                    ++end;
-                const auto item = trim(cut(media, begin, end));
-                screen = same_ascii(item, "screen"_str) || same_ascii(item, "all"_str);
-                begin = end + usize(1);
-            }
-            if (screen && (type->is_empty() || same_ascii(type, "text/css"_str))) {
-                auto sheet = StyleSheet::parse(content.as_str());
-                if (sheet.is_ok())
-                    result_.sheets.push(rstd::move(sheet).unwrap());
-                else if (sheet.unwrap_err() == Error::Limit)
-                    return Err(Error::Limit);
-            }
-        }
-        if (cursor_ < size(input_))
-            (void)read_tag();
         return Ok(empty {});
     }
 
-    auto open(const Tag &tag) -> Result<empty, Error> {
-        const auto tag_name = tag.name.as_str();
-        if (tag_name == "html"_str || tag_name == "head"_str) {
-            const auto id = tag_name == "html"_str ? html_ : head_;
-            attributes(id, tag);
-            presentational_hints(id, tag_name);
-            if (id == head_ && body_ == no_node && stack_.is_empty())
+    void finish_text_element() {
+        if (text_element_) {
+            result_.tree.append_text(text_element_->node, text_element_->text.as_str());
+            text_element_ = None();
+        }
+    }
+
+    auto element_text(const Node &element) const -> ref<str> {
+        return element.children.is_empty() ? ""_str : result_.tree.node(element.children[usize()]).text.as_str();
+    }
+
+    auto prepare_table_child(ref<str> tag) -> bool {
+        const bool cell = tag == "td"_str || tag == "th"_str;
+        const bool row = tag == "tr"_str;
+        const auto current = current_name();
+        if (tag == "table"_str && among(current, { "table"_str, "tbody"_str, "thead"_str, "tfoot"_str, "tr"_str }))
+            return close_open({ "table"_str });
+        if (cell || row) {
+            if (current == "table"_str)
+                stack_.push(result_.tree.append_element(parent(), "tbody"_str));
+            const auto group = among(current_name(), { "tbody"_str, "thead"_str, "tfoot"_str });
+            if (cell && group)
+                stack_.push(result_.tree.append_element(parent(), "tr"_str));
+            return row ? group : current_name() == "tr"_str;
+        }
+        if (tag == "col"_str) {
+            if (current == "table"_str)
+                stack_.push(result_.tree.append_element(parent(), "colgroup"_str));
+            return current_name() == "colgroup"_str;
+        }
+        if (among(tag, { "caption"_str, "colgroup"_str, "thead"_str, "tbody"_str, "tfoot"_str }))
+            return current == "table"_str;
+        return true;
+    }
+
+    auto open_document_element(ref<str> tag_name) -> Option<NodeId> {
+        if (tag_name == "html"_str)
+            return Some(NodeId(html_));
+        if (tag_name == "head"_str) {
+            if (body_ == no_node && stack_.is_empty())
                 stack_.push(NodeId(head_));
-            return Ok(empty {});
+            return Some(NodeId(head_));
         }
         if ((tag_name == "body"_str || tag_name == "frameset"_str) && body_ == no_node) {
             start_body(tag_name);
-            attributes(body_, tag);
-            presentational_hints(body_, tag_name);
-            return Ok(empty {});
+            return Some(NodeId(body_));
         }
-        if (tag_name == "body"_str && (name(body_) != "frameset"_str || name(parent()) != "noframes"_str)) {
-            attributes(body_, tag);
-            presentational_hints(body_, tag_name);
-            return Ok(empty {});
+        if (tag_name == "body"_str && (name(body_) != "frameset"_str || current_name() != "noframes"_str))
+            return Some(NodeId(body_));
+        return None();
+    }
+
+  public:
+    explicit TreeBuilder(Option<ref<str>> context) : fragment_(context.is_some()), context_(lower_name(context.unwrap_or(""_str))) {
+        if (!fragment_) {
+            html_ = result_.tree.append_element(result_.tree.root(), "html"_str);
+            head_ = result_.tree.append_element(html_, "head"_str);
+        }
+    }
+
+    auto initial_text_mode() const -> TextMode { return text_mode(context_.as_str()); }
+    auto within_limits() const -> bool {
+        return stack_.len() + usize(text_element_.is_some()) <= max_depth && result_.tree.nodes().len() <= max_nodes;
+    }
+
+    auto open(const Token &tag) -> TextMode {
+        const auto tag_name = tag.value.as_str();
+        if (fragment_) {
+            if (among(tag_name, { "html"_str, "head"_str, "body"_str, "frameset"_str }))
+                return TextMode::Data;
+        } else if (auto id = open_document_element(tag_name)) {
+            attributes(*id, tag);
+            presentational_hints(*id, tag_name);
+            return TextMode::Data;
         }
 
         const bool head_object = in_head() && (parent() != head_ || tag_name == "object"_str);
-        const bool head_content = body_ == no_node &&
+        const bool head_content = !fragment_ && body_ == no_node &&
                                   (head_object || among(tag_name, { "title"_str, "style"_str, "script"_str, "base"_str, "meta"_str, "link"_str, "isindex"_str }));
         if (!head_content) {
-            start_body();
+            if (!fragment_)
+                start_body();
             implied_end(tag_name);
-            auto table_parent = name(parent());
-            if (among(tag_name, { "tr"_str, "td"_str, "th"_str }) && table_parent == "table"_str) {
-                stack_.push(result_.tree.append_element(parent(), "tbody"_str));
-                table_parent = name(parent());
-            }
-            if (among(tag_name, { "td"_str, "th"_str }) && among(table_parent, { "tbody"_str, "thead"_str, "tfoot"_str }))
-                stack_.push(result_.tree.append_element(parent(), "tr"_str));
+            if (!prepare_table_child(tag_name))
+                return TextMode::Data;
         }
+
         const auto role = tag_name == "img"_str  ? ContentRole::Image
                           : tag_name == "br"_str ? ContentRole::LineBreak
                                                  : ContentRole::Normal;
@@ -585,77 +434,107 @@ class Parser {
         attributes(id, tag);
         apply_semantics(id, tag_name);
         presentational_hints(id, tag_name);
-        if (among(tag_name, { "title"_str, "style"_str, "script"_str, "textarea"_str }))
-            return raw_text(id, tag_name);
-        if (!among(tag_name, { "area"_str, "base"_str, "basefont"_str, "br"_str, "col"_str, "frame"_str, "hr"_str, "img"_str, "input"_str, "isindex"_str, "link"_str, "meta"_str, "param"_str }))
+
+        const auto mode = text_mode(tag_name);
+        if (mode != TextMode::Data) {
+            text_element_ = Some(TextElement { id });
+        } else if (!among(tag_name, { "area"_str, "base"_str, "basefont"_str, "br"_str, "col"_str, "frame"_str, "hr"_str, "img"_str, "input"_str, "isindex"_str, "link"_str, "meta"_str, "param"_str })) {
             stack_.push(NodeId(id));
-        return Ok(empty {});
-    }
-
-    void text(usize first, usize end) {
-        const auto source = cut(input_, first, end);
-        const bool in_head_object = in_head() && parent() != head_;
-        if (source->is_empty() || (body_ == no_node && !in_head_object && trim(source)->is_empty()))
-            return;
-        if (!in_head_object)
-            start_body();
-        auto value = decode(source);
-        result_.tree.append_text(parent(), value.as_str());
-    }
-
-  public:
-    explicit Parser(ref<str> input) : input_(input) {}
-
-    auto run() -> Result<HtmlDocument, Error> {
-        auto sheet = StyleSheet::parse(default_css, StyleOrigin::UserAgent);
-        if (sheet.is_err())
-            return Err(sheet.unwrap_err());
-        result_.sheets.push(rstd::move(sheet).unwrap());
-        html_ = result_.tree.append_element(result_.tree.root(), "html"_str);
-        head_ = result_.tree.append_element(html_, "head"_str);
-        if (starts("\uFEFF"_str, usize()))
-            cursor_ += usize(3);
-        while (cursor_ < size(input_)) {
-            if (stack_.len() > max_depth || result_.tree.nodes().len() > max_nodes)
-                return Err(Error::Limit);
-            const auto first = cursor_;
-            if (ch() == '<') {
-                const auto next = byte(input_, cursor_ + usize(1));
-                if (next == '!' || next == '?') {
-                    declaration();
-                    continue;
-                }
-                if (auto tag = read_tag()) {
-                    if (tag->closing) {
-                        if (tag->name.as_str() == "head"_str && in_head())
-                            stack_.clear();
-                        else
-                            close_open({ tag->name.as_str() });
-                    } else if (auto opened = open(*tag); opened.is_err())
-                        return Err(opened.unwrap_err());
-                    continue;
-                }
-                if (attribute_limit_)
-                    return Err(Error::Limit);
-            }
-            if (cursor_ == first)
-                ++cursor_;
-            while (cursor_ < size(input_) && ch() != '<')
-                ++cursor_;
-            text(first, cursor_);
         }
-        if (body_ == no_node)
+        return mode;
+    }
+
+    void close(ref<str> tag_name) {
+        if (text_element_)
+            finish_text_element();
+        else if (tag_name == "head"_str && in_head())
+            stack_.clear();
+        else
+            close_open({ tag_name });
+    }
+
+    void text(ref<str> value) {
+        if (text_element_) {
+            text_element_->text.push_str(value);
+            return;
+        }
+        if (!fragment_) {
+            const bool in_head_object = in_head() && parent() != head_;
+            if (body_ == no_node && !in_head_object && trim(value)->is_empty())
+                return;
+            if (!in_head_object)
+                start_body();
+        }
+        result_.tree.append_text(parent(), value);
+    }
+
+    auto finish() -> Result<HtmlDocument, Error> {
+        finish_text_element();
+        if (!fragment_ && body_ == no_node)
             start_body();
-        if (stack_.len() > max_depth || result_.tree.nodes().len() > max_nodes)
+        if (!within_limits())
             return Err(Error::Limit);
+
+        auto defaults = StyleSheet::parse(default_css, StyleOrigin::UserAgent);
+        if (defaults.is_err())
+            return Err(defaults.unwrap_err());
+        result_.sheets.push(rstd::move(defaults).unwrap());
+
+        bool titled {};
+        auto nodes = result_.tree.nodes();
+        for (usize i {}; i < nodes.len(); ++i) {
+            const auto &node = nodes[i];
+            const auto tag_name = node.name.as_str();
+            if (tag_name == "title"_str && !titled) {
+                result_.title = String::make(trim(element_text(node)));
+                titled = true;
+            } else if (tag_name == "style"_str) {
+                auto parsed = stylesheet(static_cast<NodeId>(i.to_primitive()), element_text(node));
+                if (parsed.is_err())
+                    return Err(parsed.unwrap_err());
+            }
+        }
         return Ok(rstd::move(result_));
     }
 };
+
+auto parse_html(ref<str> input, Option<ref<str>> context) -> Result<HtmlDocument, Error> {
+    if (size(input) > max_input)
+        return Err(Error::Limit);
+    TreeBuilder builder(context);
+    Tokenizer tokenizer(input);
+    tokenizer.enter_text(builder.initial_text_mode());
+
+    while (builder.within_limits()) {
+        auto next = tokenizer.next();
+        if (next.is_err())
+            return Err(next.unwrap_err());
+        const auto token = rstd::move(next).unwrap();
+        const auto value = token.value.as_str();
+        switch (token.kind) {
+        case TokenKind::StartTag:
+            if (const auto mode = builder.open(token); mode != TextMode::Data)
+                tokenizer.enter_text(mode, value);
+            break;
+        case TokenKind::EndTag:
+            builder.close(value);
+            break;
+        case TokenKind::Text:
+            builder.text(value);
+            break;
+        case TokenKind::Eof:
+            return builder.finish();
+        }
+    }
+    return Err(Error::Limit);
+}
 } // namespace
 
 auto parse(ref<str> input) -> Result<HtmlDocument, Error> {
-    if (size(input) > max_input)
-        return Err(Error::Limit);
-    return Parser(input).run();
+    return parse_html(input, None());
+}
+
+auto parse_fragment(ref<str> input, ref<str> context_tag) -> Result<HtmlDocument, Error> {
+    return parse_html(input, Some(context_tag));
 }
 } // namespace veccss::html
