@@ -1,4 +1,4 @@
-export module veccss:style;
+export module veccss:css;
 import :model;
 using namespace rstd::prelude;
 

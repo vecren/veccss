@@ -1,5 +1,5 @@
 module veccss;
-import :style;
+import :css;
 import :css.tokenizer;
 import :model;
 import licolor;
