@@ -1,5 +1,5 @@
-module veccss.html;
-import :tokenizer;
+module veccss;
+import :html.tokenizer;
 import rstd.parse;
 
 using namespace rstd::prelude;

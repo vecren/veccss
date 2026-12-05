@@ -5,26 +5,6 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 module = "veccss"
-sources = [
-    "src/lib.cppm",
-    "src/model.cppm",
-    "src/model.cpp",
-    "src/style.cppm",
-    "src/style.cpp",
-    "src/css/tokenizer.cppm",
-    "src/css/tokenizer.cpp",
-    "src/layout.cppm",
-    "src/layout.cpp",
-]
-when = [{ condition = "feature.html", source-groups = ["html"] }]
-
-[source-groups.html]
-sources = [
-    "src/html/document.cppm",
-    "src/html/document.cpp",
-    "src/html/tokenizer.cppm",
-    "src/html/tokenizer.cpp",
-]
 
 [features.html]
 default = false

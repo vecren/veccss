@@ -1,5 +1,6 @@
-export module veccss.html;
-export import veccss;
+export module veccss:html.document;
+import :model;
+import :style;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
