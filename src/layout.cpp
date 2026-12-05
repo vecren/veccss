@@ -47,6 +47,35 @@ auto white(u8 byte) -> bool {
     return byte == u8(' ') || byte == u8('\t') || byte == u8('\n') || byte == u8('\r') || byte == u8('\f');
 }
 
+struct Link {
+    NodeId id { no_node };
+    ref<str> target { ""_str };
+};
+
+struct LinkLabel {
+    String text;
+    bool pending_space {};
+
+    void append(ref<str> input) {
+        const auto bytes = input->as_bytes();
+        for (usize first {}; first < bytes.len();) {
+            auto last = first + usize(1);
+            const auto whitespace = white(bytes[first]);
+            while (last < bytes.len() && white(bytes[last]) == whitespace)
+                ++last;
+            if (whitespace) {
+                pending_space = true;
+            } else {
+                if (pending_space && !text.is_empty())
+                    text.push_ascii(' ');
+                pending_space = false;
+                text.push_str(input[Range<usize> { first, last }]);
+            }
+            first = last;
+        }
+    }
+};
+
 struct Paragraph {
     String text;
     Vec<TextSpan> spans;
@@ -54,9 +83,9 @@ struct Paragraph {
     Vec<LinkRange> links;
     bool pending_space {}, line_start { true };
     TextStyle pending_style;
-    ref<str> pending_link { ""_str };
+    Link pending_link;
 
-    void add(ref<str> source, TextStyle style, ref<str> link) {
+    void add(ref<str> source, TextStyle style, Link link) {
         if (source->is_empty())
             return;
         const auto begin = byte_index(text);
@@ -66,12 +95,12 @@ struct Paragraph {
             spans[spans.len() - usize(1)].range.end = end;
         else
             spans.push({ { begin, end }, style });
-        if (!link->is_empty()) {
-            if (!links.is_empty() && links[links.len() - usize(1)].target == link &&
+        if (link.id != no_node) {
+            if (!links.is_empty() && links[links.len() - usize(1)].id == link.id &&
                 links[links.len() - usize(1)].range.end == begin)
                 links[links.len() - usize(1)].range.end = end;
             else
-                links.push({ { begin, end }, link });
+                links.push({ { begin, end }, link.target, link.id });
         }
         line_start = source->as_bytes()[source->len() - usize(1)] == u8('\n');
     }
@@ -82,7 +111,7 @@ struct Paragraph {
         pending_space = false;
     }
 
-    void append(ref<str> source, const ComputedStyle &style, ref<str> link) {
+    void append(ref<str> source, const ComputedStyle &style, Link link) {
         const auto format = text_style(style);
         if (style.white_space == WhiteSpace::Pre || style.white_space == WhiteSpace::PreWrap) {
             space();
@@ -110,12 +139,12 @@ struct Paragraph {
         }
     }
 
-    void line_break(const ComputedStyle &style, ref<str> link) {
+    void line_break(const ComputedStyle &style, Link link) {
         pending_space = false;
         add("\n"_str, text_style(style), link);
     }
 
-    void image(const Node &node, const ComputedStyle &style, Scalar width, ref<str> link) {
+    void image(const Node &node, const ComputedStyle &style, Scalar width, Link link) {
         space();
         const auto begin = byte_index(text);
         add("\uFFFC"_str, text_style(style), link);
@@ -185,8 +214,44 @@ class DocumentLayout {
     slice<ComputedStyle> styles_;
     ref<dyn<TextBackend>> text_;
     Layout result_;
+    rstd::collections::HashMap<usize, usize> link_indices_;
 
     auto style(NodeId id) const -> const ComputedStyle & { return styles_[usize(id)]; }
+
+    auto link_index(NodeId id) -> usize {
+        if (auto index = link_indices_.get(usize(id)))
+            return **index;
+        const auto index = result_.link_occurrences_.len();
+        link_indices_.insert(usize(id), usize(index));
+        result_.link_occurrences_.push({ id, {}, {} });
+        return index;
+    }
+
+    void append_link_label(LinkLabel &label, NodeId id, NodeId owner, Index depth) const {
+        const auto display = style(id).display;
+        const auto &node = document_.node(id);
+        if (depth > max_depth || display == Display::None || (id != owner && !node.link.is_empty()))
+            return;
+        if (node.kind == NodeKind::Text) {
+            label.append(node.text.as_str());
+            return;
+        }
+        if (node.role == ContentRole::LineBreak) {
+            label.pending_space = true;
+            return;
+        }
+        if (node.role == ContentRole::Image && !node.resource.is_empty()) {
+            if (const auto alt = node.attribute("alt"_str))
+                label.append(*alt);
+            return;
+        }
+        if (display != Display::Inline)
+            label.pending_space = true;
+        for (auto child : node.children)
+            append_link_label(label, child, owner, depth + 1);
+        if (display != Display::Inline)
+            label.pending_space = true;
+    }
 
     auto paragraph(Paragraph &source, const ComputedStyle &style, Point origin, Scalar width)
         -> Result<Scalar, Error> {
@@ -199,6 +264,9 @@ class DocumentLayout {
         const auto size = paragraph.size;
         if (!valid_extent(size.width) || !valid_extent(size.height))
             return Err(Error::Backend);
+        Vec<usize> occurrences;
+        for (const auto &link : source.links)
+            occurrences.push(link_index(link.id));
         for (const auto &link : paragraph.links) {
             if (usize(link.index) >= source.links.len() || !valid_extent(link.bounds.width) ||
                 !valid_extent(link.bounds.height) || !__builtin_isfinite(link.bounds.x) || !__builtin_isfinite(link.bounds.y))
@@ -206,7 +274,14 @@ class DocumentLayout {
             auto bounds = link.bounds;
             bounds.x += origin.x;
             bounds.y += origin.y;
-            result_.links_.push({ String::make(source.links[usize(link.index)].target), bounds });
+            const auto &range = source.links[usize(link.index)];
+            if (result_.links_.len() == usize(~Index {}))
+                return Err(Error::Limit);
+            if (bounds.width > 0 && bounds.height > 0) {
+                const auto index = static_cast<Index>(result_.links_.len().to_primitive());
+                result_.link_occurrences_[occurrences[usize(link.index)]].boxes.push(Index(index));
+            }
+            result_.links_.push({ String::make(range.target), bounds, range.id });
         }
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x, origin.y, max(size.width, width), size.height },
@@ -227,7 +302,7 @@ class DocumentLayout {
         return Ok(Scalar(size.height));
     }
 
-    auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, ref<str> inherited_link, Index depth)
+    auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth)
         -> Result<empty, Error> {
         if (depth > max_depth)
             return Err(Error::Limit);
@@ -235,7 +310,7 @@ class DocumentLayout {
         const auto &format = style(id);
         if (format.display == Display::None)
             return Ok(empty {});
-        const auto link = node.link.is_empty() ? inherited_link : node.link.as_str();
+        const auto link = node.link.is_empty() ? inherited_link : Link { id, node.link.as_str() };
         if (node.kind == NodeKind::Text)
             paragraph.append(node.text.as_str(), format, link);
         else if (node.role == ContentRole::LineBreak)
@@ -251,12 +326,12 @@ class DocumentLayout {
         return Ok(empty {});
     }
 
-    auto block(NodeId id, Point origin, Scalar width, ref<str> link, Index depth, int list_number = 1,
+    auto block(NodeId id, Point origin, Scalar width, Link link, Index depth, int list_number = 1,
                bool force_width = false) -> Result<Scalar, Error>;
 
-    auto table(NodeId id, Point origin, Scalar width, ref<str> link, Index depth) -> Result<Scalar, Error>;
+    auto table(NodeId id, Point origin, Scalar width, Link link, Index depth) -> Result<Scalar, Error>;
 
-    auto flow(NodeId id, Point origin, Scalar width, ref<str> link, Index depth) -> Result<Scalar, Error> {
+    auto flow(NodeId id, Point origin, Scalar width, Link link, Index depth) -> Result<Scalar, Error> {
         const auto &parent = document_.node(id);
         const auto &format = style(id);
         Paragraph text;
@@ -315,23 +390,31 @@ class DocumentLayout {
     auto run(Scalar width) -> Result<Layout, Error> {
         if (!valid_extent(width) || styles_.len() != document_.nodes().len())
             return Err(Error::InvalidInput);
-        auto height = flow(document_.root(), {}, width, ""_str, 0);
+        auto height = flow(document_.root(), {}, width, {}, 0);
         if (height.is_err())
             return Err(height.unwrap_err());
         if (!valid_extent(height.unwrap()))
             return Err(Error::Limit);
+        result_.link_occurrences_.retain([](const LinkOccurrence &link) {
+            return !link.boxes.is_empty();
+        });
+        for (auto &link : result_.link_occurrences_) {
+            LinkLabel label;
+            append_link_label(label, link.id, link.id, 0);
+            link.label = label.text.is_empty() ? String::make(document_.node(link.id).link.as_str()) : rstd::move(label.text);
+        }
         result_.size_ = { width, height.unwrap() };
         return Ok(rstd::move(result_));
     }
 };
 
-auto DocumentLayout::block(NodeId id, Point origin, Scalar width, ref<str> inherited_link, Index depth,
+auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited_link, Index depth,
                            int list_number, bool force_width) -> Result<Scalar, Error> {
     if (depth > max_depth)
         return Err(Error::Limit);
     const auto &node = document_.node(id);
     const auto &format = style(id);
-    const auto link = node.link.is_empty() ? inherited_link : node.link.as_str();
+    const auto link = node.link.is_empty() ? inherited_link : Link { id, node.link.as_str() };
     auto margin = resolve_edges(format.margin, width, format.font_size);
     const auto border = resolve_edges(format.border_width, width, format.font_size);
     const auto padding = resolve_edges(format.padding, width, format.font_size);
@@ -359,7 +442,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, ref<str> inher
     if (format.display == Display::ListItem && format.list_style != ListStyle::None) {
         Paragraph marker;
         auto label = marker_text(format.list_style, list_number);
-        marker.add(label.as_str(), text_style(format), ""_str);
+        marker.add(label.as_str(), text_style(format), {});
         const auto marker_width = format.font_size * 2;
         auto painted = paragraph(marker, format, { content.x - marker_width, content.y }, marker_width);
         if (painted.is_err())
@@ -399,7 +482,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, ref<str> inher
     return Ok(Scalar(height + margin.vertical()));
 }
 
-auto DocumentLayout::table(NodeId id, Point origin, Scalar width, ref<str> link, Index depth)
+auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Index depth)
     -> Result<Scalar, Error> {
     Vec<NodeId> rows, captions;
     for (auto child : document_.node(id).children) {

@@ -21,6 +21,7 @@ struct TextSpan {
 struct LinkRange {
     TextRange range;
     ref<str> target;
+    NodeId id { no_node };
 };
 struct InlineImage {
     TextRange range;
@@ -76,6 +77,12 @@ struct PaintSink {
 struct LinkBox {
     String target;
     Rect bounds;
+    NodeId id { no_node };
+};
+struct LinkOccurrence {
+    NodeId id;
+    String label;
+    Vec<Index> boxes; // Indices into Layout::links().
 };
 class Layout {
     enum class Kind { Fill,
@@ -91,11 +98,15 @@ class Layout {
     Size size_;
     Vec<Draw> draws_;
     Vec<LinkBox> links_;
+    Vec<LinkOccurrence> link_occurrences_;
     friend class DocumentLayout;
 
   public:
     auto size() const -> Size { return size_; }
     auto links() const [[clang::lifetimebound]] -> slice<LinkBox> { return links_.as_slice(); }
+    auto link_occurrences() const [[clang::lifetimebound]] -> slice<LinkOccurrence> {
+        return link_occurrences_.as_slice();
+    }
     auto link_at(Point point) const [[clang::lifetimebound]] -> Option<ref<str>>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
 };
