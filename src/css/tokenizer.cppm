@@ -44,6 +44,7 @@ class Tokenizer {
     auto starts_identifier() const -> bool;
     auto identifier() -> Option<String>;
     auto quoted() -> Option<String>;
+    auto url_body() -> Option<String>;
     auto read_components(ref<str> stops, bool stop_space = false) -> ref<str>;
 };
 

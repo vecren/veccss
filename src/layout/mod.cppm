@@ -23,6 +23,14 @@ struct LinkRange {
     ref<str> target;
     NodeId id { no_node };
 };
+struct InlineRange {
+    TextRange range;
+    NodeId id { no_node };
+};
+struct InlineSpace {
+    TextRange range;
+    Scalar advance;
+};
 struct InlineImage {
     TextRange range;
     ref<str> source;
@@ -40,6 +48,9 @@ struct TextRequest {
     slice<TextSpan> spans;
     slice<InlineImage> images;
     slice<LinkRange> links;
+    slice<InlineRange> inlines;
+    slice<InlineSpace> spaces;
+    bool intrinsic {};
 };
 struct TextBox {
     Index index;
@@ -48,7 +59,7 @@ struct TextBox {
 struct ParagraphLayout {
     Size size;
     Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
-    Vec<TextBox> images, links;
+    Vec<TextBox> images, links, inlines;
 };
 
 struct TextBackend {
@@ -63,13 +74,19 @@ struct TextBackend {
     using Funcs = rstd::TraitFuncs<&T::layout>;
 };
 
+struct ImagePaint {
+    // Normalized source rectangle, relative to the decoded image.
+    Rect crop { 0, 0, 1, 1 };
+    ImageRendering rendering { ImageRendering::Auto };
+};
+
 struct PaintSink {
     template <class Self, class Delegate = void>
     struct Api {
         using Trait = PaintSink;
-        void fill(Rect rect, Color color) const { rstd::trait_call<0>(this, rect, color); }
+        void fill(Rect rect, Color color, Scalar radius = 0) const { rstd::trait_call<0>(this, rect, color, radius); }
         void text(const ParagraphLayout &paragraph, Point point) const { rstd::trait_call<1>(this, paragraph, point); }
-        void image(ref<str> source, Rect rect) const { rstd::trait_call<2>(this, source, rect); }
+        void image(ref<str> source, Rect rect, ImagePaint paint) const { rstd::trait_call<2>(this, source, rect, paint); }
     };
     template <class T>
     using Funcs = rstd::TraitFuncs<&T::fill, &T::text, &T::image>;
@@ -91,6 +108,7 @@ class Layout {
         Rect bounds;
     };
     enum class Kind { Fill,
+                      Dashed,
                       Text,
                       Image };
     struct Draw {
@@ -99,6 +117,10 @@ class Layout {
         Color color;
         Option<ParagraphLayout> paragraph;
         String source;
+        Rect tile;
+        BackgroundRepeat repeat { BackgroundRepeat::NoRepeat };
+        ImageRendering rendering { ImageRendering::Auto };
+        Scalar radius {};
     };
     Size size_;
     Vec<Draw> draws_;
@@ -114,12 +136,21 @@ class Layout {
         return link_occurrences_.as_slice();
     }
     auto link_at(Point point) const [[clang::lifetimebound]] -> Option<ref<str>>;
-    // Border boxes of block elements and placed images, in document coordinates.
+    // Union of the node's fragments, in document coordinates.
     auto bounds(NodeId id) const -> Option<Rect>;
     auto hit_test(Point point) const -> Option<NodeId>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
 };
 
-auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text)
+struct LayoutOptions {
+    using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
+    Option<ref<ImageSize>> image_size;
+    bool inline_boxes { true };
+    Scalar viewport_height {};
+    NodeId canvas_background { no_node };
+};
+
+auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text,
+            LayoutOptions options = {})
     -> Result<Layout, Error>;
 } // namespace veccss

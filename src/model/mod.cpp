@@ -1,6 +1,7 @@
 module veccss;
 import :model;
 using namespace rstd::prelude;
+using namespace rstd::literals;
 
 namespace veccss {
 auto Node::attribute(ref<str> name) const -> Option<ref<str>> {
@@ -75,19 +76,39 @@ auto Document::create_text(ref<str> text) -> NodeId {
     return append_text(no_node, text);
 }
 
-auto Document::append_child(NodeId parent, NodeId child) -> bool {
+auto Document::create_fragment() -> NodeId {
+    return append(no_node, { .kind = NodeKind::DocumentFragment });
+}
+
+auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
     if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || child == root() ||
-        node(parent).kind == NodeKind::Text)
+        node(parent).kind == NodeKind::Text || node(child).kind == NodeKind::DocumentFragment)
+        return false;
+    if (reference != no_node && (usize(reference) >= nodes_.len() || node(reference).parent != parent))
         return false;
     for (auto ancestor = parent; ancestor != no_node; ancestor = node(ancestor).parent)
         if (ancestor == child)
             return false;
+    if (child == reference)
+        return true;
     const auto previous = node(child).parent;
     if (previous != no_node && !remove_child(previous, child))
         return false;
-    nodes_[usize(parent)].children.push(NodeId(child));
+    auto &children = nodes_[usize(parent)].children;
+    if (reference == no_node)
+        children.push(NodeId(child));
+    else {
+        usize i {};
+        while (children[i] != reference)
+            ++i;
+        children.insert(i, NodeId(child));
+    }
     nodes_[usize(child)].parent = parent;
     return true;
+}
+
+auto Document::append_child(NodeId parent, NodeId child) -> bool {
+    return insert_before(parent, child, no_node);
 }
 
 auto Document::remove_child(NodeId parent, NodeId child) -> bool {
@@ -116,7 +137,7 @@ void Document::set_text_content(NodeId id, ref<str> text) {
     auto &target = nodes_[usize(id)];
     if (target.kind == NodeKind::Text) {
         target.text = String::make(text);
-    } else if (target.kind == NodeKind::Element) {
+    } else if (target.kind == NodeKind::Element || target.kind == NodeKind::DocumentFragment) {
         for (auto child : target.children)
             nodes_[usize(child)].parent = no_node;
         target.children.clear();
@@ -133,6 +154,66 @@ void Document::set_attribute(NodeId node, ref<str> name, ref<str> value) {
             return;
         }
     attributes.push({ String::make(name), String::make(value) });
+}
+
+auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {
+    auto &attributes = nodes_[usize(id)].attributes;
+    for (usize i {}; i < attributes.len(); ++i) {
+        if (names_equal(attributes[i].name.as_str(), name)) {
+            attributes.remove(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+auto option_text(const Document &tree, NodeId id) -> ref<str> {
+    for (auto child : tree.node(id).children)
+        if (tree.node(child).kind == NodeKind::Text)
+            return tree.node(child).text.as_str();
+    return ""_str;
+}
+
+auto selection(const Document &tree, NodeId id, bool label) -> ref<str> {
+    const auto &wanted = tree.node(id).control_value;
+    auto selected = no_node;
+    auto cursor = tree.subtree(id);
+    while (auto item = cursor.next()) {
+        if (tree.node(*item).name.as_str() != "option"_str)
+            continue;
+        if (wanted) {
+            if (tree.attribute(*item, "value"_str).unwrap_or(option_text(tree, *item)) == wanted->as_str()) {
+                selected = *item;
+                break;
+            }
+        } else if (selected == no_node || tree.attribute(*item, "selected"_str))
+            selected = *item;
+    }
+    if (selected == no_node)
+        return ""_str;
+    return tree.attribute(selected, label ? "label"_str : "value"_str).unwrap_or(option_text(tree, selected));
+}
+} // namespace
+
+auto Document::control_value(NodeId id) const -> ref<str> {
+    const auto &target = node(id);
+    if (target.role == ContentRole::Select)
+        return selection(*this, id, false);
+    if (target.control_value)
+        return target.control_value->as_str();
+    return attribute(id, "value"_str).unwrap_or(""_str);
+}
+
+auto Document::control_text(NodeId id) const -> ref<str> {
+    if (node(id).role == ContentRole::Select)
+        return selection(*this, id, true);
+    const auto value = control_value(id);
+    return value->is_empty() ? attribute(id, "placeholder"_str).unwrap_or(""_str) : value;
+}
+
+void Document::set_control_value(NodeId id, ref<str> value) {
+    nodes_[usize(id)].control_value = Some(String::make(value));
 }
 
 void Document::set_hint(NodeId node, ref<str> css) { nodes_[usize(node)].hint = String::make(css); }

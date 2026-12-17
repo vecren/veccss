@@ -137,6 +137,26 @@ auto Tokenizer::quoted() -> Option<String> {
     return Some(rstd::move(result));
 }
 
+auto Tokenizer::url_body() -> Option<String> {
+    skip_space();
+    if (peek() == '\'' || peek() == '"')
+        return quoted();
+    String value;
+    while (!end() && !space(peek()) && peek() != ')') {
+        const auto first = position();
+        while (!end() && !space(peek()) && peek() != ')' && peek() != '\\') {
+            const auto byte = peek();
+            if (byte == '\'' || byte == '"' || byte == '(' || byte < 0x20 || byte == 0x7f)
+                return None();
+            advance();
+        }
+        value.push_str(view(first, position()));
+        if (peek() == '\\' && !consume_escape(&value, false))
+            return None();
+    }
+    return Some(rstd::move(value));
+}
+
 auto Tokenizer::read_components(ref<str> stops, bool stop_space) -> ref<str> {
     const auto start = checkpoint();
     Vec<u8> closing;

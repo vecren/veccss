@@ -35,12 +35,15 @@ struct TextRange {
 
 enum class NodeKind { Document,
                       Element,
-                      Text };
+                      Text,
+                      DocumentFragment };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
 enum class ContentRole { Normal,
                          LineBreak,
-                         Image };
+                         Image,
+                         TextInput,
+                         Select };
 struct Attribute {
     String name, value;
 };
@@ -54,6 +57,7 @@ struct Node {
     int list_start { 1 };
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
+    Option<String> control_value;
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
 };
@@ -80,12 +84,18 @@ class Document {
     // The parent and target IDs refer to nodes in this document.
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
     auto create_text(ref<str> text) -> NodeId;
+    auto create_fragment() -> NodeId;
+    auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
     auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
     auto append_text(NodeId parent, ref<str> text) -> NodeId;
     void set_text_content(NodeId node, ref<str> text);
     void set_attribute(NodeId node, ref<str> name, ref<str> value);
+    auto remove_attribute(NodeId node, ref<str> name) -> bool;
+    auto control_value(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
+    auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
+    void set_control_value(NodeId id, ref<str> value);
     void set_hint(NodeId node, ref<str> css);
     void set_link(NodeId node, ref<str> target);
     void set_resource(NodeId node, ref<str> source);

@@ -14,8 +14,13 @@ using detail::TokenKind;
 constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 };
 constexpr auto default_css = R"css(
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
+article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
 head, title, style, script, meta, base, link, frame, param, col, colgroup { display:none; }
+input, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
+input[type=hidden] { display:none; }
+select, button { box-sizing:border-box; }
+button { background:#eee; padding:2px 6px; text-align:center; }
 body { margin:8px; }
 p, blockquote, pre, dl, ol, ul, dir, menu { margin:1em 0; }
 dd { margin-left:2em; }
@@ -146,11 +151,21 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
 }
 
 auto role_for(ref<str> name) -> ContentRole {
+    if (name == "input"_str)
+        return ContentRole::TextInput;
+    if (name == "select"_str)
+        return ContentRole::Select;
     if (name == "img"_str)
         return ContentRole::Image;
     if (name == "br"_str)
         return ContentRole::LineBreak;
     return ContentRole::Normal;
+}
+
+auto is_void(ref<str> tag) -> bool {
+    return among(tag, { "area"_str, "base"_str, "basefont"_str, "br"_str, "col"_str, "embed"_str, "frame"_str,
+                        "hr"_str, "img"_str, "input"_str, "isindex"_str, "link"_str, "meta"_str, "param"_str,
+                        "source"_str, "track"_str, "wbr"_str });
 }
 
 void update_element(Document &tree, NodeId id) {
@@ -247,6 +262,7 @@ class TreeBuilder {
 
     HtmlDocument result_;
     Vec<NodeId> stack_;
+    ParseOptions options_;
     bool fragment_;
     String context_;
     Option<TextElement> text_element_;
@@ -315,7 +331,7 @@ class TreeBuilder {
             close_open({ "a"_str });
     }
 
-    auto stylesheet(NodeId id, ref<str> content) -> Result<empty, Error> {
+    auto stylesheet(NodeId id, bool linked) -> Result<empty, Error> {
         const auto type = trim(attr(id, "type"_str));
         if (!type->is_empty() && !same_ascii(type, "text/css"_str))
             return Ok(empty {});
@@ -329,8 +345,26 @@ class TreeBuilder {
             screen = same_ascii(item, "screen"_str) || same_ascii(item, "all"_str);
             begin = end + usize(1);
         }
-        if (screen) {
-            auto sheet = StyleSheet::parse(content);
+        if (screen && linked) {
+            auto rel = attr(id, "rel"_str);
+            bool style {};
+            for (usize i {}; i < size(rel);) {
+                if (white(byte(rel, i))) {
+                    ++i;
+                    continue;
+                }
+                auto start = i;
+                while (i < size(rel) && !white(byte(rel, i)))
+                    ++i;
+                auto token = cut(rel, start, i);
+                if (same_ascii(token, "alternate"_str))
+                    return Ok(empty {});
+                style |= same_ascii(token, "stylesheet"_str);
+            }
+            if (style && !attr(id, "href"_str)->is_empty() && !result_.tree.attribute(id, "disabled"_str))
+                result_.linked_styles.push({ id, result_.sheets.len() });
+        } else if (screen) {
+            auto sheet = StyleSheet::parse(element_text(result_.tree.node(id)));
             if (sheet.is_ok())
                 result_.sheets.push(rstd::move(sheet).unwrap());
             else if (sheet.unwrap_err() == Error::Limit)
@@ -341,7 +375,13 @@ class TreeBuilder {
 
     void finish_text_element() {
         if (text_element_) {
-            result_.tree.append_text(text_element_->node, text_element_->text.as_str());
+            auto value = text_element_->text.as_str();
+            if (options_.raw_text_cdata) {
+                auto raw = trim(value);
+                if (raw->starts_with("<![CDATA["_str) && raw->ends_with("]]>"_str))
+                    value = cut(raw, usize(9), size(raw) - usize(3));
+            }
+            result_.tree.append_text(text_element_->node, value);
             text_element_ = None();
         }
     }
@@ -392,7 +432,7 @@ class TreeBuilder {
     }
 
   public:
-    explicit TreeBuilder(Option<ref<str>> context) : fragment_(context.is_some()), context_(lower_name(context.unwrap_or(""_str))) {
+    TreeBuilder(Option<ref<str>> context, ParseOptions options) : options_(options), fragment_(context.is_some()), context_(lower_name(context.unwrap_or(""_str))) {
         if (!fragment_) {
             html_ = result_.tree.append_element(result_.tree.root(), "html"_str);
             head_ = result_.tree.append_element(html_, "head"_str);
@@ -433,7 +473,7 @@ class TreeBuilder {
         const auto mode = text_mode(tag_name);
         if (mode != TextMode::Data) {
             text_element_ = Some(TextElement { id });
-        } else if (!among(tag_name, { "area"_str, "base"_str, "basefont"_str, "br"_str, "col"_str, "frame"_str, "hr"_str, "img"_str, "input"_str, "isindex"_str, "link"_str, "meta"_str, "param"_str })) {
+        } else if (!is_void(tag_name)) {
             stack_.push(NodeId(id));
         }
         return mode;
@@ -483,8 +523,8 @@ class TreeBuilder {
             if (tag_name == "title"_str && !titled) {
                 result_.title = String::make(trim(element_text(node)));
                 titled = true;
-            } else if (tag_name == "style"_str) {
-                auto parsed = stylesheet(static_cast<NodeId>(i.to_primitive()), element_text(node));
+            } else if (tag_name == "style"_str || tag_name == "link"_str) {
+                auto parsed = stylesheet(static_cast<NodeId>(i.to_primitive()), tag_name == "link"_str);
                 if (parsed.is_err())
                     return Err(parsed.unwrap_err());
             }
@@ -493,10 +533,10 @@ class TreeBuilder {
     }
 };
 
-auto parse_html(ref<str> input, Option<ref<str>> context) -> Result<HtmlDocument, Error> {
+auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options = {}) -> Result<HtmlDocument, Error> {
     if (size(input) > max_input)
         return Err(Error::Limit);
-    TreeBuilder builder(context);
+    TreeBuilder builder(context, options);
     Tokenizer tokenizer(input);
     tokenizer.enter_text(builder.initial_text_mode());
 
@@ -525,6 +565,29 @@ auto parse_html(ref<str> input, Option<ref<str>> context) -> Result<HtmlDocument
 }
 } // namespace
 
+auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeId {
+    if (styles.len() != tree.nodes().len())
+        return no_node;
+    const auto has_background = [&](NodeId id) {
+        const auto &style = styles[usize(id)];
+        return style.background.alpha || !style.background_image.is_empty();
+    };
+    for (auto id : tree.node(tree.root()).children) {
+        const auto &root = tree.node(id);
+        if (root.name.as_str() != "html"_str)
+            continue;
+        if (styles[usize(id)].display == Display::None)
+            return no_node;
+        if (has_background(id))
+            return id;
+        for (auto child : root.children)
+            if (tree.node(child).name.as_str() == "body"_str)
+                return styles[usize(child)].display != Display::None && has_background(child) ? child : no_node;
+        break;
+    }
+    return no_node;
+}
+
 auto HtmlDocument::create_element(ref<str> name) -> NodeId {
     const auto normalized = lower_name(name);
     return tree.create_element(normalized.as_str(), role_for(normalized.as_str()));
@@ -536,8 +599,143 @@ void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value) {
     update_element(tree, id);
 }
 
-auto parse(ref<str> input) -> Result<HtmlDocument, Error> {
-    return parse_html(input, None());
+auto HtmlDocument::remove_attribute(NodeId id, ref<str> name) -> bool {
+    if (!tree.remove_attribute(id, name))
+        return false;
+    update_element(tree, id);
+    return true;
+}
+
+namespace {
+auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep) -> NodeId {
+    auto copy = [&](NodeId id) {
+        const auto &node = source.node(id);
+        if (node.kind == NodeKind::DocumentFragment)
+            return target.create_fragment();
+        if (node.kind == NodeKind::Text)
+            return target.create_text(node.text.as_str());
+        const auto result = target.create_element(node.name.as_str(), node.role);
+        // Appending to the same document can move the node storage.
+        for (const auto &attr : source.node(id).attributes)
+            target.set_attribute(result, attr.name.as_str(), attr.value.as_str());
+        if (const auto &value = source.node(id).control_value)
+            target.set_control_value(result, value->as_str());
+        update_element(target, result);
+        return result;
+    };
+    const auto result = copy(root);
+    if (deep) {
+        struct Frame {
+            NodeId src, dst;
+            usize index {};
+        };
+        Vec<Frame> path;
+        path.push({ root, result });
+        while (!path.is_empty()) {
+            auto &frame = path[path.len() - usize(1)];
+            if (frame.index == source.node(frame.src).children.len()) {
+                path.pop_back();
+                continue;
+            }
+            const auto child = source.node(frame.src).children[frame.index++];
+            const auto next = copy(child);
+            target.append_child(frame.dst, next);
+            path.push({ child, next });
+        }
+    }
+    return result;
+}
+
+void escape_markup(String &out, ref<str> text, bool attribute) {
+    usize start {};
+    for (usize i {}; i < size(text); ++i) {
+        const auto c = byte(text, i);
+        if (c != '&' && !(attribute ? c == '"' : c == '<' || c == '>'))
+            continue;
+        out.push_str(cut(text, start, i));
+        out.push_str(c == '&' ? "&amp;"_str : c == '"' ? "&quot;"_str : c == '<' ? "&lt;"_str : "&gt;"_str);
+        start = i + usize(1);
+    }
+    out.push_str(cut(text, start, size(text)));
+}
+} // namespace
+
+auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit) -> Result<NodeId, Error> {
+    if (usize(id) >= tree.nodes().len() || id == tree.root())
+        return Err(Error::InvalidInput);
+    auto walk = tree.subtree(id);
+    auto count = tree.nodes().len();
+    while (walk.next()) {
+        if (++count > limit)
+            return Err(Error::Limit);
+        if (!deep)
+            break;
+    }
+    return Ok(copy_subtree(tree, tree, id, deep));
+}
+
+auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit) -> Result<empty, Error> {
+    if (usize(id) >= tree.nodes().len() || tree.node(id).kind != NodeKind::Element)
+        return Err(Error::InvalidInput);
+    auto parsed = parse_fragment(markup, tree.node(id).name.as_str());
+    if (!parsed)
+        return Err(parsed.unwrap_err());
+    const auto &fragment = parsed->tree;
+    if (tree.nodes().len() + fragment.nodes().len() - usize(1) > limit)
+        return Err(Error::Limit);
+    tree.set_text_content(id, ""_str);
+    for (auto child : fragment.node(fragment.root()).children)
+        tree.append_child(id, copy_subtree(tree, fragment, child, true));
+    return Ok(empty {});
+}
+
+auto HtmlDocument::inner_html(NodeId id) const -> String {
+    String out;
+    struct Frame {
+        NodeId id;
+        usize index {};
+    };
+    Vec<Frame> path;
+    path.push({ id });
+    while (!path.is_empty()) {
+        auto &frame = path[path.len() - usize(1)];
+        const auto &node = tree.node(frame.id);
+        if (frame.index == node.children.len()) {
+            if (frame.id != id) {
+                out.push_str("</"_str);
+                out.push_str(node.name.as_str());
+                out.push_ascii('>');
+            }
+            path.pop_back();
+            continue;
+        }
+        const auto child = node.children[frame.index++];
+        const auto &item = tree.node(child);
+        if (item.kind == NodeKind::Text) {
+            if (text_mode(node.name.as_str()) == TextMode::RawText)
+                out.push_str(item.text.as_str());
+            else
+                escape_markup(out, item.text.as_str(), false);
+            continue;
+        }
+        out.push_ascii('<');
+        out.push_str(item.name.as_str());
+        for (const auto &attr : item.attributes) {
+            out.push_ascii(' ');
+            out.push_str(attr.name.as_str());
+            out.push_str("=\""_str);
+            escape_markup(out, attr.value.as_str(), true);
+            out.push_ascii('"');
+        }
+        out.push_ascii('>');
+        if (!is_void(item.name.as_str()))
+            path.push({ child });
+    }
+    return out;
+}
+
+auto parse(ref<str> input, ParseOptions options) -> Result<HtmlDocument, Error> {
+    return parse_html(input, None(), options);
 }
 
 auto parse_fragment(ref<str> input, ref<str> context_tag) -> Result<HtmlDocument, Error> {
