@@ -520,6 +520,8 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
     value.parent = parent;
     if (value.is_html() && value.name.as_str() == "selectedcontent"_str)
         has_selected_content_ = true;
+    if (value.is_html() && value.name.as_str() == "iframe"_str)
+        has_iframes_ = true;
     if (parent != no_node)
         value.document = node(parent).document;
     if (auto slot = free_.pop()) {

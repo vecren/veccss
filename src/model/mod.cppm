@@ -183,6 +183,7 @@ class Document {
     NameCase names_;
     rstd::uint64_t radio_revision_ {};
     bool has_selected_content_ {};
+    bool has_iframes_ {};
     usize pending_scripts_ {};
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
@@ -305,6 +306,7 @@ class Document {
     void clear_force_async(NodeId script) { nodes_[usize(script)].force_async = false; }
     auto has_pending_scripts() const -> bool { return pending_scripts_ != usize(); }
     auto has_selected_content() const -> bool { return has_selected_content_; }
+    auto has_iframes() const -> bool { return has_iframes_; }
     auto select_options(NodeId id) const -> Vec<NodeId>;
     auto select_size(NodeId id) const -> unsigned;
     auto selected_option(NodeId id) const -> NodeId;
