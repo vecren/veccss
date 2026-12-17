@@ -403,14 +403,10 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
 }
 
 auto any_word(ref<str> input, auto accept) -> bool {
-    Tokenizer cursor { input };
-    while (cursor.skip_space(), !cursor.end()) {
-        const auto start = cursor.position();
-        while (!cursor.end() && !space(cursor.peek()))
-            cursor.advance();
-        if (accept(cursor.view(start, cursor.position())))
+    AttributeTokens cursor(input);
+    while (auto word = cursor.next())
+        if (accept(*word))
             return true;
-    }
     return false;
 }
 auto includes_word(ref<str> input, ref<str> target) -> bool {
@@ -3627,6 +3623,7 @@ struct StyleCache::State {
     Option<Scalar> width, height;
     Vec<Sheet> sources;
     Vec<NodeHandle> scopes;
+    Vec<bool> applicability;
     IndexMap tags, classes, ids;
     Bucket universal;
     unsigned adjacent {};
@@ -3665,7 +3662,8 @@ struct StyleCache::State {
         if (width != viewport_width || sources.len() != sheets.len())
             return false;
         for (usize i {}; i < sheets.len(); ++i)
-            if (!Sheet::ptr_eq(sources[i], sheets[i].state_) || scopes[i] != sheets[i].scope())
+            if (!Sheet::ptr_eq(sources[i], sheets[i].state_) || scopes[i] != sheets[i].scope() ||
+                applicability[i] != sheets[i].applies())
                 return false;
         return true;
     }
@@ -3748,6 +3746,7 @@ struct StyleCache::State {
         universal.clear();
         sources.clear();
         scopes.clear();
+        applicability.clear();
         adjacent = 0;
         first_child = last_child = empty_selector = indexed_children = false;
         validity_selector = focus_selector = within_selector = false;
@@ -3760,6 +3759,9 @@ struct StyleCache::State {
         for (const auto &sheet : sheets) {
             sources.push(sheet.state_.clone());
             scopes.push(sheet.scope());
+            applicability.push(sheet.applies());
+            if (!sheet.applies())
+                continue;
             const auto &contents = *sheet.state_->contents;
             const auto origin = contents.origin == StyleOrigin::Author ? 2u : 0u;
             for (usize i {}; i < contents.rules.len(); ++i) {

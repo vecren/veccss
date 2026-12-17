@@ -164,6 +164,56 @@ auto Document::tag_name(NodeId id) const -> String {
     return item.is_html() && is_html_document(id) ? ascii_case(name, true) : String::make(name);
 }
 
+auto AttributeTokens::next() -> Option<ref<str>> {
+    const auto bytes = input_->as_bytes();
+    auto space = [](u8 ch) {
+        return ch == u8(' ') || ch == u8('\t') || ch == u8('\n') || ch == u8('\r') || ch == u8('\f');
+    };
+    while (position_ < bytes.len() && space(bytes[position_]))
+        ++position_;
+    const auto start = position_;
+    while (position_ < bytes.len() && !space(bytes[position_]))
+        ++position_;
+    if (position_ == start)
+        return None();
+    return Some(input_[Range<usize>{start, position_}]);
+}
+
+auto Document::elements_by_class(NodeId root, ref<str> names) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    Vec<ref<str>> required;
+    AttributeTokens query(names);
+    while (auto token = query.next())
+        required.push(rstd::move(token).unwrap());
+    if (required.is_empty())
+        return result;
+    const bool quirks = compatibility_mode(root) == CompatibilityMode::Quirks;
+    auto contains = [&](ref<str> value, ref<str> name) {
+        AttributeTokens classes(value);
+        while (auto word = classes.next())
+            if (quirks ? names_equal(*word, name) : *word == name)
+                return true;
+        return false;
+    };
+    auto walk = subtree(root);
+    while (auto id = walk.next()) {
+        if (*id == root || node(*id).kind != NodeKind::Element)
+            continue;
+        auto attr = unqualified_attribute(*id, "class"_str);
+        if (!attr)
+            continue;
+        bool matches = true;
+        for (auto name : required)
+            if (!contains(*attr, name)) {
+                matches = false;
+                break;
+            }
+        if (matches)
+            result.push(NodeId(*id));
+    }
+    return result;
+}
+
 auto Document::elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> uri) const -> Vec<NodeId> {
     Vec<NodeId> result;
     const bool html = !uri && is_html_document(root);

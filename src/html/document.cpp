@@ -504,10 +504,12 @@ auto position(const auto &list, NodeId id) -> usize {
     return list.len();
 }
 
+auto css_type(const Node &node) -> bool {
+    const auto type = node.attribute("type"_str).unwrap_or(""_str);
+    return type->is_empty() || same_ascii(type, "text/css"_str);
+}
+
 auto screen_style(const Node &node) -> bool {
-    const auto type = trim(node.attribute("type"_str).unwrap_or(""_str));
-    if (!type->is_empty() && !same_ascii(type, "text/css"_str))
-        return false;
     const auto media = trim(node.attribute("media"_str).unwrap_or(""_str));
     bool screen = media->is_empty();
     for (usize begin {}; begin < size(media) && !screen;) {
@@ -1060,8 +1062,12 @@ class TreeBuilder {
     }
 
     auto stylesheet(NodeId id, bool linked) -> Result<empty, Error> {
-        const auto screen = screen_style(result_.tree.node(id));
-        if (screen && linked) {
+        const auto &node = result_.tree.node(id);
+        if (!css_type(node))
+            return Ok(empty {});
+        if (linked) {
+            if (!screen_style(node))
+                return Ok(empty {});
             auto rel = attr(id, "rel"_str);
             bool style {};
             for (usize i {}; i < size(rel);) {
@@ -1079,10 +1085,9 @@ class TreeBuilder {
             }
             if (style && !attr(id, "href"_str)->is_empty() && !result_.tree.attribute(id, "disabled"_str))
                 result_.linked_styles.push({ id, result_.sheets.len() });
-        } else if (screen) {
-            auto sheet = StyleSheet::parse(element_text(result_.tree.node(id)));
+        } else {
+            auto sheet = result_.inline_sheet(id);
             if (sheet.is_ok()) {
-                sheet->set_owner(result_.tree.handle(id));
                 result_.sheets.push(rstd::move(sheet).unwrap());
             } else if (sheet.unwrap_err() == Error::Limit)
                 return Err(Error::Limit);
@@ -1986,52 +1991,109 @@ auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode, ShadowOptions opt
     return tree.attach_shadow(host, mode, options);
 }
 
-void HtmlDocument::refresh_shadow_styles() {
-    if (tree.shadow_roots().is_empty() && shadow_sources_.is_empty())
-        return;
+auto HtmlDocument::inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previous) -> Result<StyleSheet, Error> {
+    String text;
+    for (auto child : tree.node(id).children)
+        if (tree.node(child).is_text())
+            text.push_str(tree.node(child).text.as_str());
+    auto source = style_sources_.get_mut(text);
+    if (!source) {
+        auto parsed = StyleSheet::parse(text.as_str());
+        if (!parsed)
+            return Err(parsed.unwrap_err());
+        style_sources_.insert(text.clone(), StyleSource { rstd::move(parsed).unwrap() });
+        source = style_sources_.get_mut(text);
+    }
+    (*source)->used = true;
+    // Only the owning element keeps CSSOM edits when source text is shared.
+    if (previous && !changed_styles_.contains(id) && previous->shares_contents((*source)->sheet)) {
+        previous->set_matching(screen_style(tree.node(id)));
+        return Ok(rstd::move(*previous));
+    }
+    auto sheet = (*source)->sheet.in_shadow(scope);
+    sheet.associate(tree.handle(id), scope, ++next_sheet_);
+    sheet.set_matching(screen_style(tree.node(id)));
+    return Ok(rstd::move(sheet));
+}
+
+void HtmlDocument::insert_loaded_sheet(usize index, StyleSheet sheet, NodeHandle owner, bool imported) {
+    sheet.associate(imported ? NodeHandle{} : owner, {}, ++next_sheet_);
+    if (imported)
+        sheet.set_import_owner(owner);
+    sheets.insert(index, rstd::move(sheet));
+}
+
+auto HtmlDocument::invalidate_style_block(NodeId id) -> bool {
+    if (!tree.contains(id) || !tree.node(id).is_html() || tree.node(id).name.as_str() != "style"_str)
+        return false;
+    changed_styles_.insert(NodeId(id));
+    return true;
+}
+
+void HtmlDocument::refresh_style_sheets() {
     rstd::collections::HashMap<NodeId, StyleSheet> previous;
+    rstd::collections::HashMap<NodeId, Vec<StyleSheet>> imports;
     auto old = rstd::exchange(sheets, Vec<StyleSheet>{});
     sheets.reserve(old.len());
     for (auto &sheet : old) {
         const auto owner = sheet.owner();
-        if (sheet.scope().id == no_node)
-            sheets.push(rstd::move(sheet));
-        else
+        const auto importer = sheet.import_owner();
+        if (importer.id != no_node) {
+            if (!imports.contains_key(importer.id))
+                imports.insert(NodeId(importer.id), Vec<StyleSheet>{});
+            imports.get_mut(importer.id).unwrap()->push(rstd::move(sheet));
+        } else if (owner.id != no_node) {
             previous.insert(NodeId(owner.id), rstd::move(sheet));
-    }
-    for (auto id : tree.shadow_roots()) {
-        const auto root = tree.handle(id);
-        if (tree.tree_root(root.id, true) != tree.root())
-            continue;
-        auto nodes = tree.subtree(root.id);
-        while (auto id = nodes.next()) {
-            const auto &node = tree.node(*id);
-            if (!node.is_html() || node.name.as_str() != "style"_str || !screen_style(node))
-                continue;
-            String source;
-            for (auto child : node.children)
-                if (tree.node(child).is_text())
-                    source.push_str(tree.node(child).text.as_str());
-            auto found = shadow_sources_.get_mut(source);
-            if (!found) {
-                auto parsed = StyleSheet::parse(source.as_str());
-                if (!parsed)
-                    continue;
-                shadow_sources_.insert(source.clone(), ShadowSheet { parsed.unwrap() });
-                found = shadow_sources_.get_mut(source);
-            }
-            (*found)->used = true;
-            const auto owner = tree.handle(*id);
-            // CSSOM edits belong to one style element, even when its source text is shared.
-            const auto existing = previous.get(*id);
-            const auto &sheet = existing && (*existing)->owner() == owner && (*existing)->shares_contents((*found)->sheet)
-                ? **existing : (*found)->sheet;
-            auto scoped = sheet.in_shadow(root);
-            scoped.set_owner(owner);
-            sheets.push(rstd::move(scoped));
+        } else {
+            sheets.push(rstd::move(sheet));
         }
     }
-    shadow_sources_.retain([](const String &, ShadowSheet &entry) { return rstd::exchange(entry.used, false); });
+    auto append = [&](StyleSheet sheet, bool keep_imports) {
+        const auto owner = sheet.owner();
+        if (keep_imports) {
+            if (auto loaded = imports.get_mut(owner.id)) {
+                for (auto &dependency : **loaded) {
+                    if (dependency.import_owner() != owner)
+                        continue;
+                    dependency.set_matching(sheet.applies());
+                    sheets.push(rstd::move(dependency));
+                }
+            }
+        }
+        sheets.push(rstd::move(sheet));
+    };
+    auto collect = [&](NodeId root, NodeHandle scope) {
+        auto nodes = tree.subtree(root);
+        while (auto id = nodes.next()) {
+            const auto &node = tree.node(*id);
+            if (!node.is_html())
+                continue;
+            const auto name = node.name.as_str();
+            if ((name != "style"_str && name != "link"_str) || !css_type(node))
+                continue;
+            auto existing = previous.remove(*id);
+            const bool same_owner = existing && existing->owner() == tree.handle(*id) && existing->scope() == scope;
+            if (name == "link"_str) {
+                if (same_owner) {
+                    existing->set_matching(screen_style(node));
+                    append(rstd::move(existing).unwrap(), true);
+                }
+                continue;
+            }
+            const auto association = same_owner ? existing->association() : 0;
+            auto current = inline_sheet(*id, scope, same_owner ? &*existing : nullptr);
+            if (!current)
+                continue;
+            const bool keep = current->association() == association;
+            append(rstd::move(current).unwrap(), keep);
+        }
+    };
+    collect(tree.root(), {});
+    for (auto id : tree.shadow_roots())
+        if (tree.tree_root(id, true) == tree.root())
+            collect(id, tree.handle(id));
+    changed_styles_.clear();
+    style_sources_.retain([](const String &, StyleSource &entry) { return rstd::exchange(entry.used, false); });
 }
 
 void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace ns) {

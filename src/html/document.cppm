@@ -32,7 +32,11 @@ struct HtmlDocument {
     void disable_shadow(String name) { shadow_disabled_.insert(rstd::move(name)); }
     auto allows_shadow(ref<str> name) const -> bool;
     auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;
-    void refresh_shadow_styles();
+    auto inline_sheet(NodeId id) -> Result<StyleSheet, Error> { return inline_sheet(id, {}, nullptr); }
+    void insert_loaded_sheet(usize index, StyleSheet sheet, NodeHandle owner, bool imported);
+    auto invalidate_style_block(NodeId id) -> bool;
+    void refresh_style_sheets();
+    void refresh_shadow_styles() { refresh_style_sheets(); }
     void set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace ns = Namespace::None);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
@@ -53,17 +57,20 @@ struct HtmlDocument {
     auto outer_html(NodeId id) const -> String;
 
   private:
+    auto inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previous) -> Result<StyleSheet, Error>;
     struct Selection {
         NodeHandle target, owner, option;
         auto operator==(const Selection &) const -> bool = default;
     };
     rstd::collections::HashMap<NodeId, Selection> selected_contents_;
-    struct ShadowSheet {
+    struct StyleSource {
         StyleSheet sheet;
         bool used {};
     };
     rstd::collections::HashSet<String> shadow_disabled_;
-    rstd::collections::HashMap<String, ShadowSheet> shadow_sources_;
+    rstd::collections::HashMap<String, StyleSource> style_sources_;
+    rstd::collections::HashSet<NodeId> changed_styles_;
+    rstd::uint64_t next_sheet_{};
 };
 
 struct ParseOptions {

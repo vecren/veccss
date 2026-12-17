@@ -232,7 +232,9 @@ struct FontFace {
 class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
-    NodeHandle scope_, owner_;
+    NodeHandle scope_, owner_, import_owner_;
+    bool matching_{true}, disabled_{};
+    rstd::uint64_t association_{};
     explicit StyleSheet(rstd::sync::Arc<State> state);
     friend class StyleCache;
 
@@ -258,6 +260,18 @@ class StyleSheet {
     auto scope() const -> NodeHandle { return scope_; }
     auto owner() const -> NodeHandle { return owner_; }
     void set_owner(NodeHandle owner) { owner_ = owner; }
+    auto import_owner() const -> NodeHandle { return import_owner_; }
+    void set_import_owner(NodeHandle owner) { import_owner_ = owner; }
+    auto association() const -> rstd::uint64_t { return association_; }
+    void associate(NodeHandle owner, NodeHandle scope, rstd::uint64_t association) {
+        owner_ = owner;
+        scope_ = scope;
+        association_ = association;
+    }
+    auto applies() const -> bool { return matching_ && !disabled_; }
+    void set_matching(bool matching) { matching_ = matching; }
+    auto disabled() const -> bool { return disabled_; }
+    void set_disabled(bool disabled) { disabled_ = disabled; }
 };
 
 class StyleDeclaration {
