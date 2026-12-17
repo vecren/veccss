@@ -125,6 +125,8 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
 auto Document::append(NodeId parent, Node value) -> NodeId {
     auto id = static_cast<NodeId>(nodes_.len().to_primitive());
     value.parent = parent;
+    if (parent != no_node)
+        value.document = node(parent).document;
     if (auto slot = free_.pop()) {
         id = *slot;
         value.generation = nodes_[usize(id)].generation;
@@ -137,39 +139,51 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
     return id;
 }
 
-auto Document::create_element(ref<str> name, ContentRole role) -> NodeId {
-    return append_element(no_node, name, role);
+auto Document::create_document() -> NodeId {
+    const auto id = append(no_node, {});
+    nodes_[usize(id)].document = id;
+    return id;
 }
 
-auto Document::create_text(ref<str> text) -> NodeId {
-    return append_text(no_node, text);
+auto Document::create_document_type(NodeId document, ref<str> name) -> NodeId {
+    return append(no_node, { .kind = NodeKind::DocumentType, .document = document, .name = String::make(name) });
 }
 
-auto Document::create_fragment() -> NodeId {
-    return append(no_node, { .kind = NodeKind::DocumentFragment });
+auto Document::create_element(ref<str> name, ContentRole role, NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::Element, .document = document, .name = String::make(name), .role = role });
+}
+
+auto Document::create_text(ref<str> text, NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::Text, .document = document, .text = String::make(text) });
+}
+
+auto Document::create_fragment(NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::DocumentFragment, .document = document });
 }
 
 auto Document::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
     if (!contains(host) || node(host).kind != NodeKind::Element || node(host).shadow_root != no_node)
         return None();
-    const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .host = host, .mode = mode });
+    const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host, .mode = mode });
     nodes_[usize(host)].shadow_root = id;
     return Some(NodeId(id));
 }
 
-auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
-    if (!contains(parent) || !contains(child) || child == root() ||
-        node(parent).kind == NodeKind::Text || node(child).kind == NodeKind::DocumentFragment)
-        return false;
-    if (reference != no_node && (usize(reference) >= nodes_.len() || node(reference).parent != parent))
-        return false;
-    if (host_including_contains(child, parent))
-        return false;
+void Document::adopt(NodeId id, NodeId document) {
+    if (node(id).document == document)
+        return;
+    auto cursor = shadow_including_subtree(id);
+    while (auto child = cursor.next())
+        nodes_[usize(*child)].document = document;
+}
+
+void Document::reparent(NodeId parent, NodeId child, NodeId reference) {
     if (child == reference)
-        return true;
+        return;
     const auto previous = node(child).parent;
-    if (previous != no_node && !remove_child(previous, child))
-        return false;
+    if (previous != no_node)
+        remove_child(previous, child);
+    adopt(child, node(parent).document);
     auto &children = nodes_[usize(parent)].children;
     if (reference == no_node)
         children.push(NodeId(child));
@@ -180,6 +194,60 @@ auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> b
         children.insert(i, NodeId(child));
     }
     nodes_[usize(child)].parent = parent;
+}
+
+auto Document::pre_insert(NodeId parent, NodeId child, NodeId reference) -> Result<empty, InsertionError> {
+    if (!contains(parent) || !contains(child) || host_including_contains(child, parent))
+        return Err(InsertionError::Hierarchy);
+    const auto target = node(parent).kind;
+    if (target != NodeKind::Document && target != NodeKind::Element && target != NodeKind::DocumentFragment)
+        return Err(InsertionError::Hierarchy);
+    if (reference != no_node && (!contains(reference) || node(reference).parent != parent))
+        return Err(InsertionError::NotFound);
+    const auto kind = node(child).kind;
+    if (kind == NodeKind::Document || (kind == NodeKind::DocumentType && target != NodeKind::Document))
+        return Err(InsertionError::Hierarchy);
+    const bool fragment = kind == NodeKind::DocumentFragment;
+    if (target == NodeKind::Document) {
+        if (fragment && node(child).children.is_empty())
+            return Ok(empty {});
+        if (kind == NodeKind::Text || (fragment && (node(child).children.len() != usize(1) ||
+                node(node(child).children[usize()]).kind != NodeKind::Element)))
+            return Err(InsertionError::Hierarchy);
+        const bool doctype = kind == NodeKind::DocumentType;
+        bool before = true;
+        for (auto sibling : node(parent).children) {
+            if (sibling == reference)
+                before = false;
+            const auto existing = node(sibling).kind;
+            if ((existing == NodeKind::DocumentType && (doctype || !before)) ||
+                (existing == NodeKind::Element && (!doctype || before)))
+                return Err(InsertionError::Hierarchy);
+        }
+    }
+    if (fragment) {
+        const auto moved = rstd::move(nodes_[usize(child)].children);
+        for (auto item : moved) {
+            nodes_[usize(item)].parent = no_node;
+            reparent(parent, item, reference);
+        }
+    } else {
+        reparent(parent, child, reference);
+    }
+    return Ok(empty {});
+}
+
+auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
+    if (!contains(parent) || !contains(child) || node(child).kind == NodeKind::Document ||
+        node(parent).kind == NodeKind::Text || node(parent).kind == NodeKind::DocumentType ||
+        node(child).kind == NodeKind::DocumentFragment ||
+        (node(child).kind == NodeKind::DocumentType && node(parent).kind != NodeKind::Document))
+        return false;
+    if (reference != no_node && (!contains(reference) || node(reference).parent != parent))
+        return false;
+    if (host_including_contains(child, parent))
+        return false;
+    reparent(parent, child, reference);
     return true;
 }
 
@@ -203,14 +271,20 @@ auto Document::remove_child(NodeId parent, NodeId child) -> bool {
 
 auto Document::move_children(NodeId from, NodeId to) -> bool {
     if (!contains(from) || !contains(to) ||
-        node(from).kind == NodeKind::Text || node(to).kind == NodeKind::Text)
+        node(from).kind == NodeKind::Text || node(to).kind == NodeKind::Text ||
+        node(from).kind == NodeKind::DocumentType || node(to).kind == NodeKind::DocumentType)
         return false;
     if (host_including_contains(from, to))
         return false;
     auto &children = nodes_[usize(from)].children;
+    if (node(to).kind != NodeKind::Document)
+        for (auto child : children)
+            if (node(child).kind == NodeKind::DocumentType)
+                return false;
     auto &destination = nodes_[usize(to)].children;
     destination.reserve(children.len());
     for (auto child : children) {
+        adopt(child, node(to).document);
         nodes_[usize(child)].parent = to;
         destination.push(NodeId(child));
     }
@@ -451,7 +525,14 @@ void Document::set_control_value(NodeId id, ref<str> value) {
 
 void Document::set_hint(NodeId node, ref<str> css) { nodes_[usize(node)].hint = String::make(css); }
 void Document::set_link(NodeId node, ref<str> target) { nodes_[usize(node)].link = String::make(target); }
-void Document::set_resource(NodeId node, ref<str> source) { nodes_[usize(node)].resource = String::make(source); }
+void Document::set_resource(NodeId node, ref<str> source) {
+    nodes_[usize(node)].resource = String::make(source);
+    nodes_[usize(node)].local_image = None();
+}
+void Document::set_local_image(NodeId node, Size intrinsic) {
+    nodes_[usize(node)].resource = String {};
+    nodes_[usize(node)].local_image = Some(intrinsic);
+}
 void Document::set_list_start(NodeId node, int start) { nodes_[usize(node)].list_start = start; }
 void Document::set_list_value(NodeId node, int value) { set_list_value(node, Some(value)); }
 void Document::set_list_value(NodeId node, Option<int> value) { nodes_[usize(node)].list_value = value; }

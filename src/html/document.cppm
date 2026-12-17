@@ -19,7 +19,8 @@ struct HtmlDocument {
     Vec<LinkedStyle> linked_styles;
 
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
-    auto create_element(ref<str> name) -> NodeId;
+    auto create_element(ref<str> name, NodeId document = 0) -> NodeId;
+    auto create_html_document(Option<ref<str>> title, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     void set_attribute(NodeId id, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;

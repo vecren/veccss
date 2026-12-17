@@ -40,10 +40,12 @@ struct TextRange {
 };
 
 enum class NodeKind { Document,
+                      DocumentType,
                       Element,
                       Text,
                       DocumentFragment,
                       Vacant };
+enum class InsertionError { Hierarchy, NotFound };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
 enum class ShadowMode { Open, Closed };
@@ -59,7 +61,9 @@ struct Attribute {
 struct Node {
     NodeKind kind { NodeKind::Document };
     NodeId parent { no_node };
+    NodeId document {};
     String name, text, hint, link, resource;
+    Option<Size> local_image;
     Vec<Attribute> attributes;
     Vec<NodeId> children;
     // Shadow roots are fragments. Neither edge participates in ordinary DOM traversal.
@@ -75,6 +79,7 @@ struct Node {
     rstd::uint64_t generation {};
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto has_image() const -> bool { return role == ContentRole::Image && (local_image || !resource.is_empty()); }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
 };
 
@@ -85,6 +90,8 @@ class Document {
     Vec<NodeId> free_;
     NameCase names_;
     auto append(NodeId parent, Node value) -> NodeId;
+    void adopt(NodeId id, NodeId document);
+    void reparent(NodeId parent, NodeId child, NodeId reference);
 
   public:
     explicit Document(NameCase names = NameCase::Sensitive);
@@ -108,11 +115,15 @@ class Document {
     auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
     auto layout_parent(NodeId id) const -> NodeId;
 
-    // The parent and target IDs refer to nodes in this document.
-    auto create_element(ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
-    auto create_text(ref<str> text) -> NodeId;
-    auto create_fragment() -> NodeId;
+    // All documents in this arena share node identities, including after adoption.
+    auto create_document() -> NodeId;
+    auto create_document_type(NodeId document, ref<str> name) -> NodeId;
+    auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0) -> NodeId;
+    auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
+    auto create_fragment(NodeId document = 0) -> NodeId;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
+    // DOM insertion validates a complete fragment and enforces document structure.
+    auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
@@ -138,6 +149,7 @@ class Document {
     void set_hint(NodeId node, ref<str> css);
     void set_link(NodeId node, ref<str> target);
     void set_resource(NodeId node, ref<str> source);
+    void set_local_image(NodeId node, Size intrinsic);
     void set_list_start(NodeId node, int start);
     void set_list_value(NodeId node, int value);
     void set_list_value(NodeId node, Option<int> value);

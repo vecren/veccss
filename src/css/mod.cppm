@@ -9,6 +9,7 @@ enum class Display { None,
                      Inline,
                      Block,
                      Flex,
+                     Grid,
                      ListItem,
                      Table,
                      TableRowGroup,
@@ -21,6 +22,7 @@ enum class LengthUnit { Px,
                         Percent,
                         Auto };
 enum class BoxPosition { Static, Relative, Absolute };
+enum class Overflow { Visible, Hidden, Scroll, Auto };
 enum class BorderStyle { None, Solid, Dashed };
 enum class FloatSide { None, Left, Right };
 enum class FlexDirection { Row, Column };
@@ -64,6 +66,7 @@ enum class ListStyle { None,
 struct Length {
     Scalar value {};
     LengthUnit unit { LengthUnit::Px };
+    Scalar pixel_offset {};
     auto operator==(const Length &) const -> bool = default;
 };
 struct Edges {
@@ -80,13 +83,25 @@ struct BackgroundSize {
     ObjectFit fit { ObjectFit::None };
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
 };
-struct FlexStyle {
-    FlexDirection direction { FlexDirection::Row };
-    bool wrap {};
+struct BoxAlignment {
     FlexAlign justify { FlexAlign::Start }, align { FlexAlign::Stretch };
     Length row_gap, column_gap;
+};
+struct FlexStyle : BoxAlignment {
+    FlexDirection direction { FlexDirection::Row };
+    bool wrap {};
     Scalar grow {}, shrink { 1 };
     Length basis { 0, LengthUnit::Auto };
+};
+struct GridTrack {
+    Length size { 0, LengthUnit::Auto };
+    Scalar fraction {};
+};
+struct GridStyle {
+    static constexpr Index track_limit = 16384;
+    // Positive line numbers are one-based. Zero leaves the position automatic.
+    Index row {}, column {};
+    Vec<GridTrack> rows, columns;
 };
 struct ComputedStyle {
     Display display { Display::Inline };
@@ -96,7 +111,13 @@ struct ComputedStyle {
     bool clears_floats_after {};
     Edges inset { { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto } };
     int z_index {};
+    Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
+    Scalar opacity { 1 };
+    bool transformed {};
+    Length translate_x, translate_y;
     FlexStyle flex;
+    GridStyle grid;
+    auto alignment() const -> const BoxAlignment & { return flex; }
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
     Edges margin {}, padding {}, border_width {};
     BorderStyle border_style[4] {};
@@ -105,6 +126,7 @@ struct ComputedStyle {
     Option<Length> max_width;
     Length min_height;
     Option<Scalar> aspect_ratio;
+    bool aspect_ratio_fallback {};
     ObjectFit object_fit { ObjectFit::Fill };
     ObjectPosition object_position;
     ImageRendering image_rendering { ImageRendering::Auto };
@@ -124,6 +146,15 @@ struct ComputedStyle {
     ListStyle list_style { ListStyle::Disc };
 };
 
+struct Font {
+    String family;
+    Scalar size;
+    unsigned weight;
+    bool italic;
+};
+auto parse_font(ref<str> value) -> Option<Font>;
+auto parse_color(ref<str> value, Color current = { 0, 0, 0, 255 }) -> Option<Color>;
+
 class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
@@ -141,6 +172,23 @@ class StyleSheet {
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
 };
 
+class StyleDeclaration {
+    struct State;
+    Box<State> state_;
+    explicit StyleDeclaration(ref<str> text);
+    friend class StyleCache;
+
+  public:
+    ~StyleDeclaration();
+    StyleDeclaration(StyleDeclaration &&) noexcept;
+    auto operator=(StyleDeclaration &&) noexcept -> StyleDeclaration &;
+    auto len() const -> usize;
+    auto item(usize index) const -> ref<str>;
+    auto css_text() const -> String;
+    auto property_value(ref<str> name) const -> String;
+    auto property_important(ref<str> name) const -> bool;
+};
+
 class StyleCache {
     struct State;
     Box<State> state_;
@@ -156,6 +204,10 @@ class StyleCache {
     void invalidate(NodeId id);
     // Notify both old and new parents of child list mutations.
     void children_changed(NodeId parent);
+    // Mutating inline styles updates the attribute and invalidates the corresponding subtree.
+    auto inline_style(const Document &, NodeId) -> const StyleDeclaration &;
+    void set_inline_text(Document &, NodeId, ref<str> text);
+    auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
     void clear();
     // Returns the number of nodes whose styles were recomputed.
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {}) -> Result<usize, Error>;

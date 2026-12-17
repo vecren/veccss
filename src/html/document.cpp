@@ -151,12 +151,33 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
     hint(css, property, normalized.as_str());
 }
 
+// Only absolute dimensions participate in an image's aspect-ratio hint.
+auto hint_image_dimension(String &css, ref<str> property, ref<str> value) -> Option<ref<str>> {
+    value = trim(value);
+    usize position {};
+    while (digit(byte(value, position)))
+        ++position;
+    if (position == usize())
+        return None();
+    auto end = position;
+    if (byte(value, position) == '.') {
+        ++position;
+        while (digit(byte(value, position)))
+            end = ++position;
+    }
+    const auto number = cut(value, {}, end);
+    const bool percentage = byte(value, position) == '%';
+    auto dimension = rstd::format("{}{}", number, percentage ? "%"_str : "px"_str);
+    hint(css, property, dimension.as_str());
+    return percentage ? None<ref<str>>() : Some(ref<str>(number));
+}
+
 auto role_for(ref<str> name) -> ContentRole {
     if (name == "input"_str)
         return ContentRole::TextInput;
     if (name == "select"_str)
         return ContentRole::Select;
-    if (name == "img"_str)
+    if (name == "img"_str || name == "canvas"_str)
         return ContentRole::Image;
     if (name == "br"_str)
         return ContentRole::LineBreak;
@@ -169,6 +190,16 @@ auto is_void(ref<str> tag) -> bool {
                         "source"_str, "track"_str, "wbr"_str });
 }
 
+auto canvas_dimension(ref<str> value, int fallback) -> Scalar {
+    value = trim(value);
+    const auto first = usize(byte(value, {}) == '+' || byte(value, {}) == '-');
+    auto end = first;
+    while (digit(byte(value, end)))
+        ++end;
+    auto parsed = integer(cut(value, {}, end));
+    return parsed && *parsed >= 0 ? *parsed : fallback;
+}
+
 void update_element(Document &tree, NodeId id) {
     const auto tag = tree.node(id).name.as_str();
     auto attr = [&](ref<str> key) {
@@ -178,6 +209,9 @@ void update_element(Document &tree, NodeId id) {
         tree.set_link(id, attr("href"_str));
     } else if (tag == "img"_str) {
         tree.set_resource(id, attr("src"_str));
+    } else if (tag == "canvas"_str) {
+        tree.set_local_image(id, { canvas_dimension(attr("width"_str), 300),
+                                   canvas_dimension(attr("height"_str), 150) });
     } else if (tag == "ol"_str) {
         tree.set_list_start(id, integer(attr("start"_str)).unwrap_or(1));
     } else if (tag == "li"_str) {
@@ -205,7 +239,14 @@ void update_element(Document &tree, NodeId id) {
     hint(css, "background-color"_str, attr("bgcolor"_str));
     if (tag == "body"_str)
         hint(css, "color"_str, attr("text"_str));
-    if (among(tag, { "img"_str, "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
+    if (tag == "img"_str) {
+        const auto width = hint_image_dimension(css, "width"_str, attr("width"_str));
+        const auto height = hint_image_dimension(css, "height"_str, attr("height"_str));
+        if (width && height) {
+            auto ratio = rstd::format("auto {} / {}", *width, *height);
+            hint(css, "aspect-ratio"_str, ratio.as_str());
+        }
+    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
         hint_length(css, "width"_str, attr("width"_str));
         hint_length(css, "height"_str, attr("height"_str));
     }
@@ -963,7 +1004,7 @@ auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeI
     };
     for (auto id : tree.node(tree.root()).children) {
         const auto &root = tree.node(id);
-        if (root.name.as_str() != "html"_str)
+        if (root.kind != NodeKind::Element || root.name.as_str() != "html"_str)
             continue;
         if (styles[usize(id)].display == Display::None)
             return no_node;
@@ -977,9 +1018,28 @@ auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeI
     return no_node;
 }
 
-auto HtmlDocument::create_element(ref<str> name) -> NodeId {
+auto HtmlDocument::create_element(ref<str> name, NodeId document) -> NodeId {
     const auto normalized = lower_name(name);
-    return tree.create_element(normalized.as_str(), role_for(normalized.as_str()));
+    const auto id = tree.create_element(normalized.as_str(), role_for(normalized.as_str()), document);
+    if (normalized.as_str() == "canvas"_str)
+        update_element(tree, id);
+    return id;
+}
+
+auto HtmlDocument::create_html_document(Option<ref<str>> name, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
+    const auto count = name ? usize(7) : usize(5);
+    if (tree.node_count() + count > limit && reclaim)
+        (**reclaim)();
+    if (tree.node_count() + count > limit)
+        return Err(Error::Limit);
+    const auto document = tree.create_document();
+    tree.append_child(document, tree.create_document_type(document, "html"_str));
+    const auto html = tree.append_element(document, "html"_str);
+    const auto head = tree.append_element(html, "head"_str);
+    if (name)
+        tree.append_text(tree.append_element(head, "title"_str), *name);
+    tree.append_element(html, "body"_str);
+    return Ok(NodeId(document));
 }
 
 auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
@@ -1018,13 +1078,20 @@ auto HtmlDocument::remove_attribute(NodeId id, ref<str> name) -> bool {
 
 namespace {
 auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep) -> NodeId {
+    auto document = &target == &source ? source.node(root).document : target.root();
     auto copy = [&](NodeId id) {
         const auto &node = source.node(id);
+        if (node.kind == NodeKind::Document) {
+            document = target.create_document();
+            return document;
+        }
+        if (node.kind == NodeKind::DocumentType)
+            return target.create_document_type(document, node.name.as_str());
         if (node.kind == NodeKind::DocumentFragment)
-            return target.create_fragment();
+            return target.create_fragment(document);
         if (node.kind == NodeKind::Text)
-            return target.create_text(node.text.as_str());
-        const auto result = target.create_element(node.name.as_str(), node.role);
+            return target.create_text(node.text.as_str(), document);
+        const auto result = target.create_element(node.name.as_str(), node.role, document);
         // Appending to the same document can move the node storage.
         for (const auto &attr : source.node(id).attributes)
             target.set_attribute(result, attr.name.as_str(), attr.value.as_str());
@@ -1073,7 +1140,7 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
 } // namespace
 
 auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
-    if (!tree.contains(id) || id == tree.root() || tree.node(id).host != no_node)
+    if (!tree.contains(id) || tree.node(id).host != no_node)
         return Err(Error::InvalidInput);
     auto walk = tree.subtree(id);
     usize count {};
@@ -1133,6 +1200,12 @@ auto HtmlDocument::inner_html(NodeId id) const -> String {
         }
         const auto child = node.children[frame.index++];
         const auto &item = tree.node(child);
+        if (item.kind == NodeKind::DocumentType) {
+            out.push_str("<!DOCTYPE "_str);
+            out.push_str(item.name.as_str());
+            out.push_ascii('>');
+            continue;
+        }
         if (item.kind == NodeKind::Text) {
             if (text_mode(node.name.as_str()) == TextMode::RawText)
                 out.push_str(item.text.as_str());

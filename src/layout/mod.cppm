@@ -86,6 +86,8 @@ struct ImagePaint {
     // Normalized source rectangle, relative to the decoded image.
     Rect crop { 0, 0, 1, 1 };
     ImageRendering rendering { ImageRendering::Auto };
+    Scalar opacity { 1 };
+    Option<NodeHandle> local;
 };
 
 struct PaintSink {
@@ -104,6 +106,17 @@ struct LinkBox {
     String target;
     Rect bounds;
     NodeId id { no_node };
+    Option<Rect> clip;
+};
+struct ScrollOffset {
+    NodeHandle node;
+    Scalar top;
+};
+struct BoxGeometry {
+    Rect padding_box;
+    Point layout_origin;
+    Scalar scroll_height, scroll_top;
+    Size content_size;
 };
 struct LinkOccurrence {
     NodeId id;
@@ -115,6 +128,10 @@ class Layout {
         NodeId id;
         Rect bounds;
         Point border {};
+        Point trailing {}, visual_offset {};
+        Size content_size {};
+        Scalar scroll_height {}, scroll_top {};
+        Option<Rect> clip;
     };
     enum class Kind { Fill,
                       Dashed,
@@ -131,8 +148,11 @@ class Layout {
         ImageRendering rendering { ImageRendering::Auto };
         Scalar radius {};
         NodeId editor { no_node };
+        Option<Rect> clip;
+        Scalar opacity { 1 };
+        Option<NodeHandle> local;
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local };
         }
     };
     Size size_;
@@ -161,6 +181,7 @@ class Layout {
     auto bounds(NodeId id) const -> Option<Rect>;
     // Origin of the first fragment's padding edge, in document coordinates.
     auto padding_origin(NodeId id) const -> Option<Point>;
+    auto geometry(NodeId id) const -> Option<BoxGeometry>;
     auto hit_test(Point point) const -> Option<NodeId>;
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto caret() const -> Option<Rect>;
@@ -200,6 +221,7 @@ struct LayoutOptions {
     Scalar scroll_y {};
     Option<ref<str>> editing_text;
     ParagraphCache *paragraphs {};
+    slice<ScrollOffset> scroll_offsets {};
 };
 
 // Retains local table cell fragments. Clear when fonts or the text backend change.
