@@ -25,7 +25,11 @@ enum class LengthUnit { Px,
                         Vh,
                         Percent,
                         Auto };
-enum class BoxPosition { Static, Relative, Absolute };
+enum class BoxPosition { Static, Relative, Absolute, Fixed };
+
+constexpr auto out_of_flow(BoxPosition position) -> bool {
+    return position == BoxPosition::Absolute || position == BoxPosition::Fixed;
+}
 enum class Overflow { Visible, Hidden, Scroll, Auto };
 enum class BorderStyle { None, Solid, Dashed };
 enum class FloatSide { None, Left, Right };
@@ -121,6 +125,7 @@ struct ComputedStyle {
     Display display { Display::Inline };
     bool border_box {};
     BoxPosition position { BoxPosition::Static };
+    bool pointer_events { true };
     FloatSide floating { FloatSide::None };
     ClearSide clear { ClearSide::None };
     bool clears_floats_after {};

@@ -394,6 +394,7 @@ enum class Property {
     Clear,
     BoxSizing,
     Position,
+    PointerEvents,
     Float,
     MinHeight,
     Top,
@@ -487,6 +488,7 @@ constexpr Keyword<Property> properties[] {
     { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
     { "position"_str, P::Position },
+    { "pointer-events"_str, P::PointerEvents },
     { "float"_str, P::Float },
     { "min-height"_str, P::MinHeight },
     { "top"_str, P::Top },
@@ -581,6 +583,7 @@ constexpr Keyword<BoxPosition> positions[] {
     { "static"_str, BoxPosition::Static },
     { "relative"_str, BoxPosition::Relative },
     { "absolute"_str, BoxPosition::Absolute },
+    { "fixed"_str, BoxPosition::Fixed },
 };
 constexpr Keyword<FloatSide> float_sides[] {
     { "none"_str, FloatSide::None },
@@ -718,7 +721,7 @@ constexpr Keyword<Scalar> physical_units[] {
 };
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::ImageRendering ||
+    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
 }
 
@@ -1094,6 +1097,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, clear_sides).is_some();
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
+    case P::PointerEvents:
+        return same_keyword(value, "auto"_str) || same_keyword(value, "none"_str);
     case P::Position:
         return lookup(value, positions).is_some();
     case P::Float:
@@ -1962,6 +1967,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BoxSizing:
         style.border_box = other.border_box;
         break;
+    case P::PointerEvents:
+        style.pointer_events = other.pointer_events;
+        break;
     case P::Position:
         style.position = other.position;
         break;
@@ -2210,6 +2218,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::BoxSizing:
         style.border_box = lookup(value, box_sizing).unwrap();
+        break;
+    case P::PointerEvents:
+        style.pointer_events = !same_keyword(value, "none"_str);
         break;
     case P::Position:
         style.position = lookup(value, positions).unwrap();
@@ -3143,7 +3154,7 @@ struct StyleCache::State {
             style.display = Display::None;
         else if (node.kind == NodeKind::Text)
             style.vertical_align = parent.vertical_align;
-        else if (style.display == Display::Inline && (style.position == BoxPosition::Absolute ||
+        else if (style.display == Display::Inline && (out_of_flow(style.position) ||
                      style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
             style.display = Display::Block;
         // An inline descendant cannot remove an ancestor's propagated decoration.

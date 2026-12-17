@@ -113,6 +113,7 @@ struct LinkBox {
     Rect bounds;
     NodeId id { no_node };
     Option<Rect> clip;
+    bool pointer_events { true };
 };
 struct ScrollOffset {
     NodeHandle node;
@@ -140,6 +141,7 @@ class Layout {
         Point content_offset {};
         Scalar scroll_height {}, scroll_top {};
         Option<Rect> clip;
+        bool pointer_events { true };
     };
     enum class Kind { Fill,
                       Dashed,
@@ -168,6 +170,8 @@ class Layout {
     Size size_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
+    bool has_fixed_ {};
+    Scalar scroll_height_ {};
     NodeId modal_ { no_node };
     usize modal_boxes_ {}, modal_links_ {};
     Vec<Option<Rect>> bounds_;
@@ -180,6 +184,8 @@ class Layout {
     friend class TableCache;
 
   public:
+    auto scroll_height() const -> Scalar { return scroll_height_; }
+    auto has_fixed() const -> bool { return has_fixed_; }
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
     auto measured_cells() const -> usize { return measured_cells_; }
