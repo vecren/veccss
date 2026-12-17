@@ -20,6 +20,7 @@ struct HtmlDocument {
 
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
     auto create_element(ref<str> name) -> NodeId;
+    auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     void set_attribute(NodeId id, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
     auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;

@@ -2017,45 +2017,58 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
 }
 
 namespace {
-auto query(const Document &document, NodeId scope, ref<str> selector, Vec<NodeId> *all) -> Option<NodeId> {
+auto query(const Document &document, NodeId scope, ref<str> selector, Vec<NodeId> *all) -> Result<Option<NodeId>, Error> {
     const auto normalized = css::without_comments(selector);
     const auto selectors = parse_selector_list(normalized ? normalized->as_str() : selector);
     if (selectors.is_empty())
-        return None();
+        return Err(Error::InvalidInput);
     auto cursor = document.subtree(scope);
     while (auto id = cursor.next()) {
         if (*id != scope)
             for (const auto &candidate : selectors)
                 if (matches(candidate, document, *id)) {
                     if (!all)
-                        return id;
+                        return Ok(rstd::move(id));
                     all->push(NodeId(*id));
                     break;
                 }
     }
-    return None();
+    return Ok(None<NodeId>());
 }
 } // namespace
 
-auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId> {
+auto try_query_selector(const Document &document, NodeId scope, ref<str> selector) -> Result<Option<NodeId>, Error> {
     return query(document, scope, selector, nullptr);
 }
 
-auto query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Vec<NodeId> {
+auto try_query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Result<Vec<NodeId>, Error> {
     Vec<NodeId> result;
-    query(document, scope, selector, &result);
-    return result;
+    if (auto matched = query(document, scope, selector, &result); !matched)
+        return Err(matched.unwrap_err());
+    return Ok(rstd::move(result));
+}
+
+auto try_matches_selector(const Document &document, NodeId id, ref<str> selector) -> Result<bool, Error> {
+    const auto normalized = css::without_comments(selector);
+    const auto selectors = parse_selector_list(normalized ? normalized->as_str() : selector);
+    if (selectors.is_empty() || !document.contains(id))
+        return Err(Error::InvalidInput);
+    for (const auto &candidate : selectors)
+        if (matches(candidate, document, id))
+            return Ok(true);
+    return Ok(false);
+}
+
+auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId> {
+    return try_query_selector(document, scope, selector).unwrap_or(None<NodeId>());
+}
+
+auto query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Vec<NodeId> {
+    return try_query_selector_all(document, scope, selector).unwrap_or(Vec<NodeId> {});
 }
 
 auto matches_selector(const Document &document, NodeId id, ref<str> selector) -> bool {
-    if (usize(id) >= document.nodes().len())
-        return false;
-    const auto normalized = css::without_comments(selector);
-    const auto selectors = parse_selector_list(normalized ? normalized->as_str() : selector);
-    for (const auto &candidate : selectors)
-        if (matches(candidate, document, id))
-            return true;
-    return false;
+    return try_matches_selector(document, id, selector).unwrap_or(false);
 }
 
 struct StyleCache::State {
@@ -2072,7 +2085,7 @@ struct StyleCache::State {
         LineHeight line;
         rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {};
         NodeId parent { no_node }, previous { no_node };
-        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {};
+        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, in_shadow {};
     };
     const Document *owner {};
     rstd::uint64_t revision {};
@@ -2164,7 +2177,7 @@ struct StyleCache::State {
     void match_rules(const Document &document, NodeId id, Cascade &cascade) const {
         auto consider = [&](const Bucket &bucket) {
             for (const auto &entry : bucket)
-                if (matches_subject(*entry.selector, document, id))
+                if ((!flags[usize(id)].in_shadow || entry.origin == 0) && matches_subject(*entry.selector, document, id))
                     offer(cascade, entry.rule->declarations, entry.origin, entry.selector->weight, false,
                           entry.order, entry.selector->pseudo);
         };
@@ -2194,8 +2207,13 @@ struct StyleCache::State {
     void resolve(const Document &document, NodeId id) {
         const LineHeight default_flags;
         const auto &node = document.node(id);
-        const auto &parent = node.parent == no_node ? defaults : styles[usize(node.parent)];
-        const auto &parent_flags = node.parent == no_node ? default_flags : flags[usize(node.parent)].line;
+        flags[usize(id)].in_shadow = node.host != no_node ||
+                                      (node.parent != no_node && flags[usize(node.parent)].in_shadow);
+        auto parent_id = node.parent_or_host();
+        if (parent_id != no_node && document.node(parent_id).host != no_node)
+            parent_id = document.node(parent_id).host;
+        const auto &parent = parent_id == no_node ? defaults : styles[usize(parent_id)];
+        const auto &parent_flags = parent_id == no_node ? default_flags : flags[usize(parent_id)].line;
         Vec<Declaration> hints, in_line;
         Cascade cascade;
         if (node.kind == NodeKind::Element) {
@@ -2316,9 +2334,9 @@ struct StyleCache::State {
     }
 
     auto uncovered(const Document &document, NodeId id) const -> bool {
-        auto parent = document.node(id).parent;
+        auto parent = document.node(id).parent_or_host();
         while (parent != no_node && parent != document.root() && !flags[usize(parent)].dirty)
-            parent = document.node(parent).parent;
+            parent = document.node(parent).parent_or_host();
         return parent == document.root();
     }
 
@@ -2387,7 +2405,7 @@ struct StyleCache::State {
             if (stamp == revision)
                 break;
             stamp = revision;
-            id = document.node(id).parent;
+            id = document.node(id).parent_or_host();
         }
     }
 
@@ -2408,7 +2426,7 @@ struct StyleCache::State {
             expand(document);
         usize computed {};
         auto resolve_subtree = [&](NodeId start) {
-            auto cursor = document.subtree(start);
+            auto cursor = document.shadow_including_subtree(start);
             while (auto id = cursor.next()) {
                 resolve(document, *id);
                 if (!detached) {
@@ -2444,7 +2462,7 @@ struct StyleCache::State {
         if (detached)
             for (usize i { 1 }; i < nodes.len(); ++i) {
                 const auto id = static_cast<NodeId>(i.to_primitive());
-                if (nodes[i].parent == no_node && document.contains(id))
+                if (nodes[i].parent_or_host() == no_node && document.contains(id))
                     resolve_subtree(id);
             }
         return computed;

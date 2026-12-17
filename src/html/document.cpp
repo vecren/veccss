@@ -982,6 +982,27 @@ auto HtmlDocument::create_element(ref<str> name) -> NodeId {
     return tree.create_element(normalized.as_str(), role_for(normalized.as_str()));
 }
 
+auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
+    if (!tree.contains(host) || tree.node(host).kind != NodeKind::Element)
+        return None();
+    const auto name = tree.node(host).name.as_str();
+    if (!among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str,
+                       "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str,
+                       "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str })) {
+        const auto first = byte(name, {});
+        if (first < 'a' || first > 'z' || !name->contains("-"_str) ||
+            among(name, { "annotation-xml"_str, "color-profile"_str, "font-face"_str, "font-face-src"_str,
+                          "font-face-uri"_str, "font-face-format"_str, "font-face-name"_str, "missing-glyph"_str }))
+            return None();
+        for (usize i {}; i < size(name); ++i) {
+            const auto c = byte(name, i);
+            if (!c || white(c) || c == '/' || c == '>' || c != lower(c))
+                return None();
+        }
+    }
+    return tree.attach_shadow(host, mode);
+}
+
 void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value) {
     const auto normalized = lower_name(name);
     tree.set_attribute(id, normalized.as_str(), value);
@@ -1052,7 +1073,7 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
 } // namespace
 
 auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
-    if (!tree.contains(id) || id == tree.root())
+    if (!tree.contains(id) || id == tree.root() || tree.node(id).host != no_node)
         return Err(Error::InvalidInput);
     auto walk = tree.subtree(id);
     usize count {};
@@ -1070,9 +1091,12 @@ auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Recl
 }
 
 auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim) -> Result<empty, Error> {
-    if (usize(id) >= tree.nodes().len() || tree.node(id).kind != NodeKind::Element)
+    if (!tree.contains(id))
         return Err(Error::InvalidInput);
-    auto parsed = parse_fragment(markup, tree.node(id).name.as_str());
+    const auto context = tree.node(id).host != no_node ? tree.node(id).host : id;
+    if (tree.node(context).kind != NodeKind::Element)
+        return Err(Error::InvalidInput);
+    auto parsed = parse_fragment(markup, tree.node(context).name.as_str());
     if (!parsed)
         return Err(parsed.unwrap_err());
     const auto &fragment = parsed->tree;

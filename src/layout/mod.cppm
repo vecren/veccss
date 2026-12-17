@@ -114,6 +114,7 @@ class Layout {
     struct Box {
         NodeId id;
         Rect bounds;
+        Point border {};
     };
     enum class Kind { Fill,
                       Dashed,
@@ -158,6 +159,8 @@ class Layout {
     auto link_at(Point point) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Union of the node's fragments, in document coordinates.
     auto bounds(NodeId id) const -> Option<Rect>;
+    // Origin of the first fragment's padding edge, in document coordinates.
+    auto padding_origin(NodeId id) const -> Option<Point>;
     auto hit_test(Point point) const -> Option<NodeId>;
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto caret() const -> Option<Rect>;

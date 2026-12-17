@@ -483,7 +483,7 @@ class DocumentLayout {
         }
         if (display != Display::Inline)
             label.pending_space = true;
-        for (auto child : node.children)
+        for (auto child : document_.layout_children(id))
             append_link_label(label, child, owner, depth + 1);
         if (display != Display::Inline)
             label.pending_space = true;
@@ -561,7 +561,7 @@ class DocumentLayout {
             bounds.x += origin.x;
             bounds.y += origin.y - border.top - padding.top;
             bounds.height += border.vertical() + padding.vertical();
-            result_.boxes_.push({ id, bounds });
+            result_.boxes_.push({ id, bounds, { border.left, border.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, format);
         }
         result_.draws_.push({ .kind = Layout::Kind::Text,
@@ -584,7 +584,7 @@ class DocumentLayout {
             const auto border = resolve_edges(format.border_width, width, format.font_size);
             const auto padding = resolve_edges(format.padding, width, format.font_size);
             bounds = inset(bounds, resolve_edges(format.margin, width, format.font_size));
-            result_.boxes_.push({ placed.id, bounds });
+            result_.boxes_.push({ placed.id, bounds, { border.left, border.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, format);
             draw_image(node, format, inset(inset(bounds, border), padding), intrinsic_size(node.resource.as_str()));
         }
@@ -787,7 +787,7 @@ class DocumentLayout {
                 paragraph.inlines.push({ { begin, begin }, id });
                 paragraph.spacing(padding.left + border.left, format, link);
             }
-            for (auto child : node.children) {
+            for (auto child : document_.layout_children(id)) {
                 auto visited = inline_content(paragraph, child, width, link, depth + 1);
                 if (visited.is_err())
                     return Err(visited.unwrap_err());
@@ -837,7 +837,7 @@ class DocumentLayout {
             previous_margin = 0;
             return Ok(empty {});
         };
-        for (auto child : parent.children) {
+        for (auto child : document_.layout_children(id)) {
             const auto &child_style = style(child);
             if (child_style.display == Display::None)
                 continue;
@@ -997,7 +997,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto box_width = content_width + border.horizontal() + padding.horizontal();
     const Point content { x + border.left + padding.left, y + border.top + padding.top };
     const auto box = result_.boxes_.len();
-    result_.boxes_.push({ id, {} });
+    result_.boxes_.push({ id, {}, { border.left, border.top } });
     const auto first_draw = reserve_decoration(border, format);
     const auto first_absolute = positioned_.len();
 
@@ -1091,7 +1091,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth) -> Re
         // Percentage gutters have no definite basis during intrinsic sizing.
         const auto gap = used(format.flex.column_gap, 0, format.font_size);
         bool first = true;
-        for (auto child : node.children) {
+        for (auto child : document_.layout_children(id)) {
             if (flex_child(document_.node(child), style(child)) != FlexChild::Item)
                 continue;
             auto item = preferred_width(child, width, depth + 1);
@@ -1101,7 +1101,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth) -> Re
             first = false;
         }
     } else {
-        for (auto child : node.children) {
+        for (auto child : document_.layout_children(id)) {
             const auto &child_style = style(child);
             if (child_style.display == Display::None || child_style.position == BoxPosition::Absolute)
                 continue;
@@ -1266,7 +1266,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     const auto main_gap = row ? column_gap : row_gap;
     const auto cross_gap = row ? row_gap : column_gap;
     Vec<FlexItem> items;
-    for (auto child : document_.node(id).children) {
+    for (auto child : document_.layout_children(id)) {
         const auto &node = document_.node(child);
         const auto &format = style(child);
         switch (flex_child(node, format)) {
@@ -1420,7 +1420,7 @@ auto DocumentLayout::measure_cell(NodeId id, Scalar width, Link link, Index dept
         return measured;
 
     // Links, controls, image sizes and absolute positioning can depend on state outside the cell.
-    auto walk = document_.subtree(id);
+    auto walk = document_.shadow_including_subtree(id);
     while (auto child = walk.next()) {
         const auto &node = document_.node(*child);
         const auto &format = style(*child);
@@ -1444,7 +1444,7 @@ auto DocumentLayout::measure_cell(NodeId id, Scalar width, Link link, Index dept
 auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Index depth)
     -> Result<Scalar, Error> {
     Vec<NodeId> rows, captions;
-    for (auto child : document_.node(id).children) {
+    for (auto child : document_.layout_children(id)) {
         switch (style(child).display) {
         case Display::TableCaption:
             captions.push(NodeId(child));
@@ -1453,7 +1453,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
             rows.push(NodeId(child));
             break;
         case Display::TableRowGroup:
-            for (auto row : document_.node(child).children)
+            for (auto row : document_.layout_children(child))
                 if (style(row).display == Display::TableRow)
                     rows.push(NodeId(row));
             break;
@@ -1482,7 +1482,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
     Vec<usize> occupied;
     for (usize row {}; row < rows.len(); ++row) {
         Index column {};
-        for (auto child : document_.node(rows[row]).children) {
+        for (auto child : document_.layout_children(rows[row])) {
             if (style(child).display != Display::TableCell)
                 continue;
             const auto &node = document_.node(child);
@@ -1646,6 +1646,13 @@ void Layout::index_bounds(usize first) {
 
 auto Layout::bounds(NodeId id) const -> Option<Rect> {
     return usize(id) < bounds_.len() ? bounds_[usize(id)] : None<Rect>();
+}
+
+auto Layout::padding_origin(NodeId id) const -> Option<Point> {
+    for (const auto &box : boxes_)
+        if (box.id == id)
+            return Some(Point { box.bounds.x + box.border.x, box.bounds.y + box.border.y });
+    return None();
 }
 
 auto Layout::hit_test(Point point) const -> Option<NodeId> {

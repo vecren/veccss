@@ -46,6 +46,7 @@ enum class NodeKind { Document,
                       Vacant };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
+enum class ShadowMode { Open, Closed };
 enum class ContentRole { Normal,
                          LineBreak,
                          Image,
@@ -61,6 +62,9 @@ struct Node {
     String name, text, hint, link, resource;
     Vec<Attribute> attributes;
     Vec<NodeId> children;
+    // Shadow roots are fragments. Neither edge participates in ordinary DOM traversal.
+    NodeId shadow_root { no_node }, host { no_node };
+    ShadowMode mode { ShadowMode::Open };
     ContentRole role { ContentRole::Normal };
     int list_start { 1 };
     Option<int> list_value;
@@ -71,6 +75,7 @@ struct Node {
     rstd::uint64_t generation {};
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
 };
 
 class TreeCursor;
@@ -97,11 +102,17 @@ class Document {
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Preorder including the start node. Structural changes invalidate the cursor.
     auto subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
+    auto shadow_including_subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
+    auto tree_root(NodeId start, bool composed = false) const -> NodeId;
+    auto host_including_contains(NodeId ancestor, NodeId descendant) const -> bool;
+    auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
+    auto layout_parent(NodeId id) const -> NodeId;
 
     // The parent and target IDs refer to nodes in this document.
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
     auto create_text(ref<str> text) -> NodeId;
     auto create_fragment() -> NodeId;
+    auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
@@ -141,8 +152,10 @@ class TreeCursor {
     const Document *document_;
     Vec<Frame> path_;
     NodeId pending_;
+    bool include_shadow_;
     friend class Document;
-    TreeCursor(const Document &document, NodeId start) : document_(&document), pending_(start) {}
+    TreeCursor(const Document &document, NodeId start, bool include_shadow)
+        : document_(&document), pending_(start), include_shadow_(include_shadow) {}
 
   public:
     auto next() -> Option<NodeId>;

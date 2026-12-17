@@ -165,6 +165,10 @@ class StyleCache {
     auto subtree_revision(NodeId id) const -> rstd::uint64_t;
 };
 
+// Fallible queries distinguish an invalid selector from an empty match.
+auto try_query_selector(const Document &document, NodeId scope, ref<str> selector) -> Result<Option<NodeId>, Error>;
+auto try_query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Result<Vec<NodeId>, Error>;
+auto try_matches_selector(const Document &document, NodeId id, ref<str> selector) -> Result<bool, Error>;
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;
 auto query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Vec<NodeId>;
 auto matches_selector(const Document &document, NodeId id, ref<str> selector) -> bool;

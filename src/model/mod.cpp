@@ -36,7 +36,45 @@ auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
 }
 
 auto Document::subtree(NodeId start) const -> TreeCursor {
-    return TreeCursor(*this, contains(start) ? start : no_node);
+    return TreeCursor(*this, contains(start) ? start : no_node, false);
+}
+
+auto Document::shadow_including_subtree(NodeId start) const -> TreeCursor {
+    return TreeCursor(*this, contains(start) ? start : no_node, true);
+}
+
+auto Document::tree_root(NodeId start, bool composed) const -> NodeId {
+    if (!contains(start))
+        return no_node;
+    for (;;) {
+        const auto &current = node(start);
+        const auto parent = composed ? current.parent_or_host() : current.parent;
+        if (parent == no_node)
+            return start;
+        start = parent;
+    }
+}
+
+auto Document::host_including_contains(NodeId ancestor, NodeId descendant) const -> bool {
+    if (!contains(descendant))
+        return false;
+    for (auto id = descendant; id != no_node; id = node(id).parent_or_host())
+        if (id == ancestor)
+            return true;
+    return false;
+}
+
+auto Document::layout_children(NodeId id) const -> slice<NodeId> {
+    const auto shadow = node(id).shadow_root;
+    return node(shadow == no_node ? id : shadow).children.as_slice();
+}
+
+auto Document::layout_parent(NodeId id) const -> NodeId {
+    const auto parent = node(id).parent;
+    if (parent == no_node || node(parent).shadow_root != no_node)
+        return no_node;
+    const auto host = node(parent).host;
+    return host == no_node ? parent : host;
 }
 
 auto TreeCursor::next() -> Option<NodeId> {
@@ -46,6 +84,10 @@ auto TreeCursor::next() -> Option<NodeId> {
     const auto &node = document_->node(id);
     if (!node.children.is_empty())
         path_.push({ id });
+    if (include_shadow_ && node.shadow_root != no_node) {
+        pending_ = node.shadow_root;
+        return Some(NodeId(id));
+    }
     pending_ = no_node;
     while (!path_.is_empty()) {
         auto &frame = path_[path_.len() - usize(1)];
@@ -62,10 +104,10 @@ auto TreeCursor::next() -> Option<NodeId> {
 auto Document::release_detached(slice<NodeId> roots) -> usize {
     auto before = free_.len();
     for (auto id : roots) {
-        if (id == root() || !contains(id) || node(id).parent != no_node)
+        if (id == root() || !contains(id) || node(id).parent_or_host() != no_node)
             continue;
         const auto start = free_.len();
-        auto cursor = subtree(id);
+        auto cursor = shadow_including_subtree(id);
         while (auto item = cursor.next())
             free_.push(NodeId(*item));
         for (auto i = start; i < free_.len(); ++i) {
@@ -107,15 +149,22 @@ auto Document::create_fragment() -> NodeId {
     return append(no_node, { .kind = NodeKind::DocumentFragment });
 }
 
+auto Document::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
+    if (!contains(host) || node(host).kind != NodeKind::Element || node(host).shadow_root != no_node)
+        return None();
+    const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .host = host, .mode = mode });
+    nodes_[usize(host)].shadow_root = id;
+    return Some(NodeId(id));
+}
+
 auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
     if (!contains(parent) || !contains(child) || child == root() ||
         node(parent).kind == NodeKind::Text || node(child).kind == NodeKind::DocumentFragment)
         return false;
     if (reference != no_node && (usize(reference) >= nodes_.len() || node(reference).parent != parent))
         return false;
-    for (auto ancestor = parent; ancestor != no_node; ancestor = node(ancestor).parent)
-        if (ancestor == child)
-            return false;
+    if (host_including_contains(child, parent))
+        return false;
     if (child == reference)
         return true;
     const auto previous = node(child).parent;
@@ -156,9 +205,8 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
     if (!contains(from) || !contains(to) ||
         node(from).kind == NodeKind::Text || node(to).kind == NodeKind::Text)
         return false;
-    for (auto ancestor = to; ancestor != no_node; ancestor = node(ancestor).parent)
-        if (ancestor == from)
-            return false;
+    if (host_including_contains(from, to))
+        return false;
     auto &children = nodes_[usize(from)].children;
     auto &destination = nodes_[usize(to)].children;
     destination.reserve(children.len());
