@@ -155,7 +155,8 @@ struct ImageSize {
 };
 
 auto text_style(const ComputedStyle &style) -> TextStyle {
-    return { style.font_family.as_str(), style.color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align };
+    const auto color = style.visibility == Visibility::Visible ? style.color : Color {};
+    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align };
 }
 
 auto byte_index(const String &text) -> Index { return static_cast<Index>(text.len().to_primitive()); }
@@ -226,13 +227,14 @@ struct Paragraph {
     Vec<LinkRange> links;
     Vec<InlineRange> inlines;
     Vec<InlineSpace> spaces;
-    bool pending_space {}, line_start { true };
+    bool pending_space {}, line_start { true }, has_visible_text {};
     TextStyle pending_style;
     Link pending_link;
 
     void add(ref<str> source, TextStyle style, Link link) {
         if (source->is_empty())
             return;
+        has_visible_text |= style.color.alpha != 0;
         const auto begin = byte_index(text);
         text.push_str(source);
         const auto end = byte_index(text);
@@ -577,7 +579,7 @@ class DocumentLayout {
     }
 
     void draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural) {
-        if (natural && (!natural->width || !natural->height))
+        if (format.visibility != Visibility::Visible || (natural && (!natural->width || !natural->height)))
             return;
         const auto &node = document_.node(id);
         const auto tile = image_tile(box, natural, format.object_fit, format.object_position, format.font_size);
@@ -596,6 +598,8 @@ class DocumentLayout {
     }
 
     void reserve_background(const ComputedStyle &style) {
+        if (style.visibility != Visibility::Visible)
+            return;
         if (style.background.alpha)
             result_.draws_.push({ Layout::Kind::Fill, {}, style.background });
         background_images(style, [&](const BackgroundImage &image) {
@@ -606,6 +610,8 @@ class DocumentLayout {
     }
 
     auto update_background(usize index, Rect bounds, Rect area, const ComputedStyle &style, Scalar radius = 0) -> usize {
+        if (style.visibility != Visibility::Visible)
+            return index;
         if (style.background.alpha) {
             auto &draw = result_.draws_[index++];
             draw.bounds = bounds;
@@ -628,6 +634,8 @@ class DocumentLayout {
 
     auto reserve_decoration(BoxEdges border, const ComputedStyle &style) -> usize {
         const auto first = result_.draws_.len();
+        if (style.visibility != Visibility::Visible)
+            return first;
         if (&style != canvas_background_)
             reserve_background(style);
         if (style.border_color.alpha) {
@@ -644,6 +652,8 @@ class DocumentLayout {
     }
 
     void update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style) {
+        if (style.visibility != Visibility::Visible)
+            return;
         auto index = first_draw;
         if (&style != canvas_background_) {
             const auto background = inset(bounds, border);
@@ -687,7 +697,8 @@ class DocumentLayout {
         auto &link = result_.link_occurrences_[occurrence];
         if (bounds.width > 0 && bounds.height > 0)
             link.boxes.push(static_cast<Index>(result_.links_.len().to_primitive()));
-        result_.links_.push({ String::make(target), bounds, link.id, {}, style(link.id).pointer_events });
+        result_.links_.push({ String::make(target), bounds, link.id, {}, style(link.id).pointer_events &&
+                                  style(link.id).visibility == Visibility::Visible });
         return true;
     }
 
@@ -795,14 +806,15 @@ class DocumentLayout {
             result_.boxes_.push({ id, bounds, { border.left, border.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
         }
-        result_.draws_.push({ .kind = Layout::Kind::Text,
-                              .bounds = { origin.x, origin.y, max(size.width, width), size.height },
-                              .paragraph = Some(rstd::sync::Arc<ParagraphLayout>::make(rstd::move(paragraph))) });
-        // Use the placements from the same layout retained by the text operation.
-        const auto index = result_.draws_.len() - usize(1);
-        const auto count = (*result_.draws_[index].paragraph)->images.len();
-        for (usize i {}; i < count; ++i) {
-            const auto image = (*result_.draws_[index].paragraph)->images[i];
+        const auto *placements = &paragraph.images;
+        if (source.has_visible_text) {
+            auto retained = rstd::sync::Arc<ParagraphLayout>::make(rstd::move(paragraph));
+            placements = &retained->images;
+            result_.draws_.push({ .kind = Layout::Kind::Text,
+                                  .bounds = { origin.x, origin.y, max(size.width, width), size.height },
+                                  .paragraph = Some(rstd::move(retained)) });
+        }
+        for (const auto &image : *placements) {
             if (usize(image.index) >= source.images.len() || !valid_extent(image.bounds.width) ||
                 !valid_extent(image.bounds.height) || !__builtin_isfinite(image.bounds.x) || !__builtin_isfinite(image.bounds.y))
                 return Err(Error::Backend);
@@ -828,7 +840,7 @@ class DocumentLayout {
         result_.draws_.push({ .kind = Layout::Kind::Fill, .bounds = bounds, .color = color, .radius = radius });
     }
 
-    auto control_line(const TextRequest &request, Point origin, Option<Scalar> height, NodeId editor = no_node)
+    auto control_line(const TextRequest &request, Point origin, Option<Scalar> height, NodeId editor = no_node, bool visible = true)
         -> Result<Scalar, Error> {
         ParagraphLayout line;
         if (!request.text->is_empty()) {
@@ -844,6 +856,8 @@ class DocumentLayout {
         if (line.size.height == 0)
             line.size.height = line_height;
         const auto extent = height.unwrap_or(Scalar(line.size.height));
+        if (!visible)
+            return Ok(Scalar(extent));
         const bool multiline = editor != no_node && document_.node(editor).role == ContentRole::TextArea;
         auto top = multiline ? 0. : (extent - line.size.height) / 2;
         const bool active = editor != no_node && editor == options_.focus;
@@ -881,7 +895,7 @@ class DocumentLayout {
         const auto kind = document_.control_kind(id);
         if (kind == ControlKind::Checkbox || kind == ControlKind::Radio) {
             const auto extent = height.unwrap_or(Scalar(width));
-            if (document_.control_checked(id)) {
+            if (format.visibility == Visibility::Visible && document_.control_checked(id)) {
                 const auto side = min(width, extent);
                 const auto x = origin.x + (width - side) / 2, y = origin.y + (extent - side) / 2;
                 const auto color = document_.control_disabled(id) ? disabled_ : accent_;
@@ -916,8 +930,8 @@ class DocumentLayout {
                                    .direction = format.direction,
                                    .editable = editor != no_node && !placeholder && length != 0,
                                    .cursor = end, .selection = { min(start, end), max(start, end) } },
-                                 origin, height, editor);
-        if (line && arrow > 0) {
+                                 origin, height, editor, format.visibility == Visibility::Visible);
+        if (line && arrow > 0 && format.visibility == Visibility::Visible) {
             const auto unit = min(arrow / 14, *line / 4);
             for (unsigned i {}; i < 4; ++i) {
                 const auto half = (4 - i) * unit;
@@ -932,7 +946,9 @@ class DocumentLayout {
     static constexpr Color disabled_ { 128, 128, 128, 255 };
 
     auto controls(Scalar width) -> Result<empty, Error> {
-        if (options_.focus != no_node) {
+        if (options_.focus != no_node && document_.contains(options_.focus) &&
+            style(options_.focus).visibility == Visibility::Visible &&
+            (options_.focus != document_.focused_element() || document_.focus_visible())) {
             if (auto box = result_.bounds(options_.focus); box && box->width > 0 && box->height > 0) {
                 const auto [x, y, w, h] = *box;
                 fill({ x - 2, y - 2, w + 4, 2 }, accent_);
@@ -942,7 +958,8 @@ class DocumentLayout {
             }
         }
         const auto id = options_.open_select;
-        if (document_.control_kind(id) != ControlKind::Select || document_.control_disabled(id))
+        if (document_.control_kind(id) != ControlKind::Select || document_.control_disabled(id) ||
+            style(id).visibility != Visibility::Visible)
             return Ok(empty {});
         const auto box = result_.bounds(id);
         if (!box || box->width <= 0 || width <= 0)
@@ -1295,7 +1312,7 @@ class DocumentLayout {
             return Err(placed.unwrap_err());
         result_.index_bounds(before_controls);
         for (auto &box : result_.boxes_)
-            box.pointer_events = style(box.id).pointer_events;
+            box.pointer_events = style(box.id).pointer_events && style(box.id).visibility == Visibility::Visible;
         result_.size_ = { width, height.unwrap() };
         if (options_.paragraphs)
             options_.paragraphs->entries_.retain([](usize, ParagraphCache::Entry &entry) {
@@ -2429,6 +2446,14 @@ void Layout::index_bounds(usize first) {
 
 auto Layout::bounds(NodeId id) const -> Option<Rect> {
     return usize(id) < bounds_.len() ? bounds_[usize(id)] : None<Rect>();
+}
+
+auto Layout::fragments(NodeId id) const -> Vec<Rect> {
+    Vec<Rect> rects;
+    for (const auto &box : boxes_)
+        if (box.id == id)
+            rects.push(Rect(box.bounds));
+    return rects;
 }
 
 auto Layout::padding_origin(NodeId id) const -> Option<Point> {

@@ -52,7 +52,12 @@ enum class Match { Tag,
                    Empty,
                    Modal,
                    PopoverOpen,
+                   Focus,
+                   FocusVisible,
+                   FocusWithin,
                    Checked,
+                   Valid,
+                   Invalid,
                    Disabled,
                    Enabled,
                    Root,
@@ -336,6 +341,16 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     compound.conditions.push({ Match::Modal });
                 else if (same_keyword(word, "popover-open"_str))
                     compound.conditions.push({ Match::PopoverOpen });
+                else if (same_keyword(word, "valid"_str))
+                    compound.conditions.push({ Match::Valid });
+                else if (same_keyword(word, "invalid"_str))
+                    compound.conditions.push({ Match::Invalid });
+                else if (same_keyword(word, "focus"_str))
+                    compound.conditions.push({ Match::Focus });
+                else if (same_keyword(word, "focus-visible"_str))
+                    compound.conditions.push({ Match::FocusVisible });
+                else if (same_keyword(word, "focus-within"_str))
+                    compound.conditions.push({ Match::FocusWithin });
                 else if (same_keyword(word, "checked"_str))
                     compound.conditions.push({ Match::Checked });
                 else if (same_keyword(word, "disabled"_str))
@@ -438,6 +453,13 @@ auto matches_attribute(Match match, ref<str> value, ref<str> wanted) -> bool {
     }
 }
 
+// :focus crosses tree scopes at their hosts. :focus-within follows the flat tree up to the top layer.
+auto focus_parent(const Document &doc, NodeId id, bool within) -> NodeId {
+    if (within)
+        return doc.node(id).top_layer == TopLayerKind::None ? doc.layout_parent(id) : no_node;
+    return doc.node(doc.tree_root(id)).host;
+}
+
 auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId scope) -> bool {
     const auto &node = doc.node(id);
     const auto name = condition.name.as_str();
@@ -480,6 +502,25 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
         return node.top_layer == TopLayerKind::Modal;
     case Match::PopoverOpen:
         return node.top_layer == TopLayerKind::Popover;
+    case Match::Valid:
+    case Match::Invalid:
+        if (auto valid = doc.validity(id))
+            return *valid == (condition.match == Match::Valid);
+        return false;
+    case Match::FocusVisible:
+        if (!doc.focus_visible())
+            return false;
+        [[fallthrough]];
+    case Match::Focus:
+    case Match::FocusWithin: {
+        const bool within = condition.match == Match::FocusWithin;
+        if (!within && node.shadow_root == no_node)
+            return id == doc.focused_element();
+        for (auto at = doc.focused_element(); at != no_node; at = focus_parent(doc, at, within))
+            if (at == id)
+                return true;
+        return false;
+    }
     case Match::Checked:
         if (auto kind = doc.control_kind(id); kind == ControlKind::Checkbox || kind == ControlKind::Radio)
             return doc.control_checked(id);
@@ -720,6 +761,7 @@ enum class Property {
     BorderCollapse,
     Position,
     PointerEvents,
+    Visibility,
     Float,
     MinWidth,
     MinHeight,
@@ -820,6 +862,7 @@ constexpr Keyword<Property> properties[] {
     { "border-collapse"_str, P::BorderCollapse },
     { "position"_str, P::Position },
     { "pointer-events"_str, P::PointerEvents },
+    { "visibility"_str, P::Visibility },
     { "float"_str, P::Float },
     { "min-width"_str, P::MinWidth },
     { "min-height"_str, P::MinHeight },
@@ -939,6 +982,11 @@ constexpr Keyword<ClearSide> clear_sides[] {
     { "both"_str, ClearSide::Both },
     { "inline-start"_str, ClearSide::InlineStart },
     { "inline-end"_str, ClearSide::InlineEnd },
+};
+constexpr Keyword<Visibility> visibilities[] {
+    { "visible"_str, Visibility::Visible },
+    { "hidden"_str, Visibility::Hidden },
+    { "collapse"_str, Visibility::Collapse },
 };
 constexpr Keyword<Overflow> overflows[] {
     { "visible"_str, Overflow::Visible },
@@ -1074,7 +1122,8 @@ constexpr Keyword<Scalar> physical_units[] {
 };
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents || property == P::BorderCollapse ||
+    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents ||
+           property == P::Visibility || property == P::BorderCollapse ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
 }
 
@@ -1493,6 +1542,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, border_collapse).is_some();
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
+    case P::Visibility:
+        return lookup(value, visibilities).is_some();
     case P::PointerEvents:
         return same_keyword(value, "auto"_str) || same_keyword(value, "none"_str);
     case P::Position:
@@ -2550,6 +2601,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BoxSizing:
         style.border_box = other.border_box;
         break;
+    case P::Visibility:
+        style.visibility = other.visibility;
+        break;
     case P::PointerEvents:
         style.pointer_events = other.pointer_events;
         break;
@@ -2822,6 +2876,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::BoxSizing:
         style.border_box = lookup(value, box_sizing).unwrap();
+        break;
+    case P::Visibility:
+        style.visibility = lookup(value, visibilities).unwrap();
         break;
     case P::PointerEvents:
         style.pointer_events = !same_keyword(value, "none"_str);
@@ -3200,6 +3257,10 @@ auto StyleSheet::set_selector_text(usize index, ref<str> selector) -> bool {
     return true;
 }
 
+auto StyleSheet::shares_contents(const StyleSheet &other) const -> bool {
+    return rstd::sync::Arc<State::Contents>::ptr_eq(state_->contents, other.state_->contents);
+}
+
 auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
     StyleSheet result(state_.clone());
     result.scope_ = root;
@@ -3558,6 +3619,7 @@ struct StyleCache::State {
         NodeId parent { no_node }, previous { no_node };
         NodeId shadow { no_node };
         bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, checked_radio {};
+        Option<bool> validity;
     };
     const Document *owner {};
     rstd::uint64_t radio_revision {};
@@ -3569,6 +3631,9 @@ struct StyleCache::State {
     Bucket universal;
     unsigned adjacent {};
     bool first_child {}, last_child {}, empty_selector {}, indexed_children {};
+    bool validity_selector {};
+    bool focus_selector {}, within_selector {}, focus_visible {};
+    Vec<NodeHandle> focus_chain, within_chain;
     Vec<const Compound *> descendant_anchors, sibling_anchors, filtered_siblings;
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
@@ -3616,6 +3681,9 @@ struct StyleCache::State {
                 first_child |= condition.match == Match::FirstChild;
                 last_child |= condition.match == Match::LastChild;
                 empty_selector |= condition.match == Match::Empty;
+                focus_selector |= condition.match == Match::Focus || condition.match == Match::FocusVisible;
+                within_selector |= condition.match == Match::FocusWithin;
+                validity_selector |= condition.match == Match::Valid || condition.match == Match::Invalid;
             }
             for (const auto &predicate : part.predicates) {
                 if (predicate.kind == Function::Nth) {
@@ -3682,6 +3750,9 @@ struct StyleCache::State {
         scopes.clear();
         adjacent = 0;
         first_child = last_child = empty_selector = indexed_children = false;
+        validity_selector = focus_selector = within_selector = false;
+        focus_chain.clear();
+        within_chain.clear();
         descendant_anchors.clear();
         sibling_anchors.clear();
         filtered_siblings.clear();
@@ -3833,7 +3904,9 @@ struct StyleCache::State {
         const auto &node = document.node(id);
         flags[usize(id)].shadow = node.host != no_node ? id :
                                   node.parent == no_node ? no_node : flags[usize(node.parent)].shadow;
-        auto parent_id = node.parent_or_host();
+        auto parent_id = document.assigned_slot(id);
+        if (parent_id == no_node)
+            parent_id = node.parent_or_host();
         if (parent_id != no_node && document.node(parent_id).host != no_node)
             parent_id = document.node(parent_id).host;
         const auto &parent = parent_id == no_node ? defaults : styles[usize(parent_id)];
@@ -4108,10 +4181,43 @@ struct StyleCache::State {
                 }
             }
         }
+        if (document.has_slots()) {
+            // Light children inherit through assigned slots outside their DOM ancestry.
+            auto invalidate_host = [&](NodeId id) {
+                if (document.contains(id))
+                    invalidate(document.node(document.tree_root(id)).host);
+            };
+            for (auto parent : groups_changed)
+                invalidate_host(parent);
+            for (usize i{}; i < pending.len(); ++i)
+                invalidate_host(pending[i]);
+        }
         for (auto parent : groups_changed) {
             if (document.contains(parent) && !flags[usize(parent)].dirty && uncovered(document, parent))
                 track_children(document, parent, true);
         }
+    }
+
+    void update_focus(const Document &document, Vec<NodeHandle> &previous, bool within) {
+        Vec<NodeHandle> current;
+        for (auto id = document.focused_element(); id != no_node && document.node(id).kind == NodeKind::Element;
+             id = focus_parent(document, id, within))
+            current.push(document.handle(id));
+
+        // Shared ancestors keep their state even when a focused subtree moves.
+        auto old_end = previous.len(), new_end = current.len();
+        if (within || focus_visible == document.focus_visible()) {
+            while (old_end > usize() && new_end > usize() && previous[old_end - usize(1)] == current[new_end - usize(1)]) {
+                --old_end;
+                --new_end;
+            }
+        }
+        for (usize i {}; i < old_end; ++i)
+            if (document.handle(previous[i].id) == previous[i])
+                invalidate(previous[i].id);
+        for (usize i {}; i < new_end; ++i)
+            invalidate(current[i].id);
+        previous = rstd::move(current);
     }
 
     void mark_changed(const Document &document, NodeId id) {
@@ -4139,6 +4245,19 @@ struct StyleCache::State {
             prepare(document, sheets, viewport_width);
             invalidate(document.root());
         }
+        // A form and its radio groups can span otherwise unrelated branches.
+        if (validity_selector && !flags[usize(document.root())].dirty && (!pending.is_empty() || !groups_changed.is_empty())) {
+            for (usize i {}; i < nodes.len(); ++i) {
+                const auto id = NodeId(i.to_primitive());
+                if (nodes[i].is_html() && flags[i].validity != document.validity(id))
+                    invalidate(id);
+            }
+        }
+        if (focus_selector)
+            update_focus(document, focus_chain, false);
+        if (within_selector)
+            update_focus(document, within_chain, true);
+        focus_visible = document.focus_visible();
         // Selecting one radio can silently clear :checked on a different branch.
         if (!flags[usize(document.root())].dirty && radio_revision != document.radio_revision()) {
             for (usize i {}; i < nodes.len(); ++i) {
@@ -4157,6 +4276,8 @@ struct StyleCache::State {
             while (auto id = cursor.next()) {
                 resolve(document, *id, relative);
                 if (!detached) {
+                    if (validity_selector)
+                        flags[usize(*id)].validity = document.validity(*id);
                     flags[usize(*id)].checked_radio = document.control_kind(*id) == ControlKind::Radio && document.control_checked(*id);
                     flags[usize(*id)].subtree_revision = revision;
                     track_children(document, *id, false);
@@ -4253,6 +4374,8 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return keyword(box_sizing, border_box);
     if (name == "overflow-x"_str || name == "overflow-y"_str)
         return keyword(overflows, name == "overflow-x"_str ? overflow_x : overflow_y);
+    if (name == "visibility"_str)
+        return keyword(visibilities, visibility);
     if (name == "pointer-events"_str)
         return String::make(pointer_events ? "auto"_str : "none"_str);
     if (name == "object-fit"_str)

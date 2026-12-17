@@ -22,12 +22,16 @@ struct HtmlDocument {
     Vec<LinkedStyle> linked_styles;
     bool scripting {};
 
+    auto tab_index(NodeId id) const -> Option<int>;
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
     auto create_element(ref<str> name, NodeId document = 0, Namespace ns = Namespace::Html, bool preserve_case = false) -> NodeId;
     auto create_element_ns(QualifiedName name, NodeId document = 0) -> NodeId;
-    auto parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
+    auto parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {},
+                        bool declarative_shadow_roots = false) -> Result<NodeId, Error>;
     auto create_html_document(Option<ref<str>> title, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
-    auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
+    void disable_shadow(String name) { shadow_disabled_.insert(rstd::move(name)); }
+    auto allows_shadow(ref<str> name) const -> bool;
+    auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;
     void refresh_shadow_styles();
     void set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace ns = Namespace::None);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
@@ -43,8 +47,9 @@ struct HtmlDocument {
         return refresh_selected_content(root, limit, reclaim, force ? SelectionUpdate::Force : SelectionUpdate::Changed,
                                         replaced, pending_option);
     }
-    auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}, NodeId context_id = no_node) -> Result<empty, Error>;
-    auto inner_html(NodeId id) const -> String;
+    auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {},
+                        NodeId context_id = no_node, bool declarative_shadow_roots = false) -> Result<empty, Error>;
+    auto inner_html(NodeId id, bool serializable_roots = false, slice<NodeId> shadow_roots = {}) const -> String;
     auto outer_html(NodeId id) const -> String;
 
   private:
@@ -57,7 +62,7 @@ struct HtmlDocument {
         StyleSheet sheet;
         bool used {};
     };
-    Vec<NodeHandle> shadow_roots_;
+    rstd::collections::HashSet<String> shadow_disabled_;
     rstd::collections::HashMap<String, ShadowSheet> shadow_sources_;
 };
 
@@ -66,6 +71,7 @@ struct ParseOptions {
     bool scripting {};
     Namespace context_namespace { Namespace::Html };
     CompatibilityMode context_mode { CompatibilityMode::NoQuirks };
+    Option<bool> declarative_shadow_roots;
 };
 struct ParserObservation {
     bool child_list {}, character_data {}, old_text {};

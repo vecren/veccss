@@ -19,7 +19,7 @@ article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
 head, title, style, script, meta, base, link, frame, param, col, colgroup, template { display:none; }
 input, textarea, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
-input[type=hidden] { display:none; }
+input[type=hidden], [hidden] { display:none; }
 input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; padding:0; }
 input[type=radio] { border-radius:50%; }
 select, button { box-sizing:border-box; }
@@ -202,13 +202,17 @@ auto is_void(ref<str> tag) -> bool {
                         "source"_str, "track"_str, "wbr"_str });
 }
 
-auto canvas_dimension(ref<str> value, int fallback) -> Scalar {
+auto leading_integer(ref<str> value) -> Option<int> {
     value = trim(value);
     const auto first = usize(byte(value, {}) == '+' || byte(value, {}) == '-');
     auto end = first;
     while (digit(byte(value, end)))
         ++end;
-    auto parsed = integer(cut(value, {}, end));
+    return integer(cut(value, {}, end));
+}
+
+auto canvas_dimension(ref<str> value, int fallback) -> Scalar {
+    auto parsed = leading_integer(value);
     return parsed && *parsed >= 0 ? *parsed : fallback;
 }
 
@@ -493,7 +497,7 @@ auto special(ref<str> tag) -> bool {
                         "track"_str, "wbr"_str, "xmp"_str });
 }
 
-auto position(const Vec<NodeId> &list, NodeId id) -> usize {
+auto position(const auto &list, NodeId id) -> usize {
     for (auto i = list.len(); i > usize();)
         if (list[--i] == id)
             return i;
@@ -525,11 +529,13 @@ class TreeBuilder {
 
     struct TemplateState {
         NodeId id;
+        bool inert { true };
         ref<str> context { ""_str };
     };
 
     HtmlDocument &result_;
-    bool collect_styles_, pause_scripts_;
+    const HtmlDocument &registry_;
+    bool collect_styles_, pause_scripts_, declarative_shadow_roots_;
     bool titled_ {};
     NodeId script_ { no_node };
     Vec<NodeId> inert_;
@@ -567,19 +573,24 @@ class TreeBuilder {
     }
     auto in_head() const -> bool { return body_ == no_node && !stack_.is_empty() && stack_[usize()] == head_; }
     auto in_template() const -> bool { return !templates_.is_empty(); }
+    auto in_inert_template() const -> bool { return in_template() && template_state().inert; }
     auto in_frameset() const -> bool {
         return (body_ != no_node && name(body_) == "frameset"_str) || (!foreign_context() && context_.as_str() == "frameset"_str);
     }
     // HTML insertion modes must not treat foreign names as HTML stack entries.
     auto name(NodeId id) const -> ref<str> {
         const auto &node = result_.tree.node(id);
+        // A declarative root occupies the template stack entry and receives its children directly.
+        if (node.host != no_node)
+            return "template"_str;
         return node.is_html() ? node.name.as_str() : ""_str;
     }
     auto foreign_context() const -> bool { return fragment_ && options_.context_namespace != Namespace::Html; }
     auto adjusted_namespace() const -> Namespace {
         if (stack_.is_empty())
             return foreign_context() ? options_.context_namespace : Namespace::Html;
-        return result_.tree.node(parent()).ns;
+        const auto &node = result_.tree.node(parent());
+        return node.host == no_node ? node.ns : Namespace::Html;
     }
     auto adjusted_name() const -> ref<str> {
         return stack_.is_empty() ? context_.as_str() : result_.tree.node(parent()).name.as_str();
@@ -641,7 +652,7 @@ class TreeBuilder {
         }
         for (auto i = stack_.len(); i > usize();) {
             const auto &node = result_.tree.node(stack_[--i]);
-            if (node.is_html())
+            if (node.is_html() || node.host != no_node)
                 return false;
             if (same_ascii(node.name.as_str(), tag)) {
                 pop_to(i);
@@ -675,7 +686,7 @@ class TreeBuilder {
     }
 
     auto mutation(NodeId target, bool character_data = false) -> ParserMutation * {
-        if (observed_.is_empty() || in_template())
+        if (observed_.is_empty() || in_inert_template())
             return nullptr;
         ParserMutation event { target };
         event.character_data = character_data;
@@ -752,7 +763,7 @@ class TreeBuilder {
 
     void selected_option_changed(NodeId option) {
         auto &tree = result_.tree;
-        if (!pause_scripts_ || !tree.has_selected_content() || in_template())
+        if (!pause_scripts_ || !tree.has_selected_content() || in_inert_template())
             return;
         const auto owner = tree.option_select(option);
         if (owner != no_node && !tree.attribute(owner, "multiple"_str) && tree.selected_option(owner) == option)
@@ -760,7 +771,7 @@ class TreeBuilder {
     }
 
     void finish_element(NodeId id) {
-        if (!result_.tree.has_selected_content() || in_template())
+        if (!result_.tree.has_selected_content() || in_inert_template())
             return;
         if (name(id) == "option"_str)
             selected_option_changed(id);
@@ -787,7 +798,7 @@ class TreeBuilder {
         for (auto i = stack_.len(); i > usize(fragment_ ? 0 : 1);) {
             const auto tag = name(stack_[--i]);
             const auto &node = result_.tree.node(stack_[i]);
-            if (!node.is_html()) {
+            if (!node.is_html() && node.host == no_node) {
                 if (scope != Scope::Table && ((node.ns == Namespace::MathML && node.name.as_str() == "annotation-xml"_str) ||
                     integration_point(node.ns, node.name.as_str(), ""_str)))
                     break;
@@ -1099,7 +1110,7 @@ class TreeBuilder {
             text_element_ = None();
             if (collect_styles_ && !in_template() && (name(id) == "title"_str || name(id) == "style"_str))
                 metadata_nodes_.insert(usize(id));
-            if (closed && pause_scripts_ && !in_template() && name(id) == "script"_str)
+            if (closed && pause_scripts_ && !in_inert_template() && name(id) == "script"_str)
                 script_ = id;
         }
     }
@@ -1110,6 +1121,31 @@ class TreeBuilder {
 
     auto template_state() -> TemplateState & { return templates_[templates_.len() - usize(1)]; }
     auto template_state() const -> const TemplateState & { return templates_[templates_.len() - usize(1)]; }
+
+    auto declarative_root(NodeId host, const Token &token) -> Option<NodeId> {
+        if (!declarative_shadow_roots_ || stack_.is_empty())
+            return None();
+        auto attribute = [&](ref<str> name) -> Option<ref<str>> {
+            for (const auto &entry : token.attributes)
+                if (entry.name.as_str() == name)
+                    return Some(entry.value.as_str());
+            return None();
+        };
+        const auto mode = attribute("shadowrootmode"_str);
+        if (!mode || (!same_ascii(*mode, "open"_str) && !same_ascii(*mode, "closed"_str)))
+            return None();
+        ShadowOptions options {
+            .clonable = attribute("shadowrootclonable"_str).is_some(),
+            .serializable = attribute("shadowrootserializable"_str).is_some(),
+            .delegates_focus = attribute("shadowrootdelegatesfocus"_str).is_some(),
+            .manual_slot_assignment = same_ascii(attribute("shadowrootslotassignment"_str).unwrap_or(""_str), "manual"_str),
+            .declarative = true,
+            .available_to_internals = true,
+        };
+        if (!registry_.allows_shadow(name(host)))
+            return None();
+        return result_.tree.attach_shadow(host, same_ascii(*mode, "open"_str) ? ShadowMode::Open : ShadowMode::Closed, options);
+    }
 
     // A template's first non-metadata start tag chooses its insertion mode.
     void choose_template_context(ref<str> tag) {
@@ -1304,8 +1340,10 @@ class TreeBuilder {
 
   public:
     TreeBuilder(HtmlDocument &output, Option<ref<str>> context, ParseOptions options, ref<str> encoding,
-                bool collect_styles, bool pause_scripts)
-        : result_(output), collect_styles_(collect_styles), pause_scripts_(pause_scripts), options_(options), fragment_(context && (options.context_namespace != Namespace::Html || !same_ascii(*context, "html"_str))),
+                bool collect_styles, bool pause_scripts, const HtmlDocument *registry = nullptr)
+        : result_(output), registry_(registry ? *registry : output), collect_styles_(collect_styles), pause_scripts_(pause_scripts),
+          declarative_shadow_roots_(options.declarative_shadow_roots.unwrap_or(!context)), options_(options),
+          fragment_(context && (options.context_namespace != Namespace::Html || !same_ascii(*context, "html"_str))),
           context_(options.context_namespace == Namespace::Html ? lower_name(context.unwrap_or(""_str)) : String::make(context.unwrap_or(""_str))),
           context_encoding_(String::make(encoding)) {
         result_.scripting = options.scripting;
@@ -1418,6 +1456,14 @@ class TreeBuilder {
                               "iframe"_str, "select"_str }))
             frameset_ok_ = false;
         const auto at = location(target == Route::Head && !in_head() ? head_ : parent(), foster);
+        if (tag_name == "template"_str) {
+            if (auto root = declarative_root(at.parent, tag)) {
+                stack_.push(NodeId(*root));
+                templates_.push({ *root, in_inert_template() });
+                formatting_.push(NodeId(no_node));
+                return TextMode::Data;
+            }
+        }
         // Radio grouping depends on all of type, name, form and checked, in any order.
         const bool detached = at.before != no_node || tag_name == "input"_str;
         const auto id = append_element(detached ? no_node : at.parent, tag_name, role_for(tag_name));
@@ -1427,7 +1473,7 @@ class TreeBuilder {
         update_element(result_.tree, id);
         if (tag_name == "option"_str)
             selected_option_changed(id);
-        else if (pause_scripts_ && tag_name == "selectedcontent"_str && !in_template()) {
+        else if (pause_scripts_ && tag_name == "selectedcontent"_str && !in_inert_template()) {
             const auto owner = result_.tree.selected_content_select(id);
             if (owner != no_node && !result_.tree.attribute(owner, "multiple"_str))
                 refresh_selection(owner, SelectionUpdate::Force);
@@ -1710,11 +1756,11 @@ auto pump(TreeBuilder &builder, Tokenizer &tokenizer) -> Result<NodeId, Error> {
 }
 
 auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options = {}, bool collect_styles = true,
-                ref<str> encoding = ""_str) -> Result<HtmlDocument, Error> {
+                ref<str> encoding = ""_str, const HtmlDocument *registry = nullptr) -> Result<HtmlDocument, Error> {
     if (size(input) > max_input)
         return Err(Error::Limit);
     HtmlDocument result;
-    TreeBuilder builder(result, context, options, encoding, collect_styles, false);
+    TreeBuilder builder(result, context, options, encoding, collect_styles, false, registry);
     Tokenizer tokenizer(input);
     tokenizer.enter_text(builder.initial_text_mode());
     if (auto parsed = pump(builder, tokenizer); !parsed)
@@ -1832,6 +1878,27 @@ auto DocumentParser::write(ref<str> markup, ref<InsertedScript> execute) -> Resu
     return Ok(empty{});
 }
 
+auto HtmlDocument::tab_index(NodeId id) const -> Option<int> {
+    if (!tree.contains(id) || tree.node(id).kind != NodeKind::Element)
+        return None();
+    if (auto value = tree.unqualified_attribute(id, "tabindex"_str))
+        if (auto index = leading_integer(*value))
+            return index;
+    const auto &element = tree.node(id);
+    const auto tag = element.name.as_str();
+    if ((element.is_html() || element.ns == Namespace::Svg) && (tag == "a"_str || tag == "area"_str) &&
+        tree.unqualified_attribute(id, "href"_str))
+        return Some(0);
+    if (!element.is_html())
+        return None();
+    if (tree.control_kind(id) != ControlKind::None || tag == "iframe"_str)
+        return Some(0);
+    if (auto value = tree.unqualified_attribute(id, "contenteditable"_str);
+        value && (value->is_empty() || same_ascii(*value, "true"_str) || same_ascii(*value, "plaintext-only"_str)))
+        return Some(0);
+    return None();
+}
+
 auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeId {
     if (styles.len() != tree.nodes().len())
         return no_node;
@@ -1906,26 +1973,34 @@ auto is_custom_element_name(ref<str> name) -> bool {
     return true;
 }
 
-auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
-    if (!tree.contains(host) || !tree.node(host).is_html())
+auto HtmlDocument::allows_shadow(ref<str> name) const -> bool {
+    return among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str,
+                         "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str,
+                         "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str }) ||
+           (is_custom_element_name(name) && (shadow_disabled_.is_empty() || !shadow_disabled_.contains(String::make(name))));
+}
+
+auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options) -> Option<NodeId> {
+    if (!tree.contains(host) || !allows_shadow(tree.node(host).name.as_str()))
         return None();
-    const auto name = tree.node(host).name.as_str();
-    if (!among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str,
-                       "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str,
-                       "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str }) && !is_custom_element_name(name))
-        return None();
-    auto root = tree.attach_shadow(host, mode);
-    if (root)
-        shadow_roots_.push(tree.handle(*root));
-    return root;
+    return tree.attach_shadow(host, mode, options);
 }
 
 void HtmlDocument::refresh_shadow_styles() {
-    if (shadow_roots_.is_empty())
+    if (tree.shadow_roots().is_empty() && shadow_sources_.is_empty())
         return;
-    sheets.retain([](const StyleSheet &sheet) { return sheet.scope().id == no_node; });
-    shadow_roots_.retain([&](NodeHandle root) { return tree.handle(root.id) == root; });
-    for (auto root : shadow_roots_) {
+    rstd::collections::HashMap<NodeId, StyleSheet> previous;
+    auto old = rstd::exchange(sheets, Vec<StyleSheet>{});
+    sheets.reserve(old.len());
+    for (auto &sheet : old) {
+        const auto owner = sheet.owner();
+        if (sheet.scope().id == no_node)
+            sheets.push(rstd::move(sheet));
+        else
+            previous.insert(NodeId(owner.id), rstd::move(sheet));
+    }
+    for (auto id : tree.shadow_roots()) {
+        const auto root = tree.handle(id);
         if (tree.tree_root(root.id, true) != tree.root())
             continue;
         auto nodes = tree.subtree(root.id);
@@ -1937,15 +2012,23 @@ void HtmlDocument::refresh_shadow_styles() {
             for (auto child : node.children)
                 if (tree.node(child).is_text())
                     source.push_str(tree.node(child).text.as_str());
-            if (source.is_empty())
-                continue;
-            if (auto found = shadow_sources_.get_mut(source)) {
-                (*found)->used = true;
-                sheets.push((*found)->sheet.in_shadow(root));
-            } else if (auto parsed = StyleSheet::parse(source.as_str())) {
-                sheets.push(parsed->in_shadow(root));
-                shadow_sources_.insert(rstd::move(source), ShadowSheet { parsed.unwrap(), true });
+            auto found = shadow_sources_.get_mut(source);
+            if (!found) {
+                auto parsed = StyleSheet::parse(source.as_str());
+                if (!parsed)
+                    continue;
+                shadow_sources_.insert(source.clone(), ShadowSheet { parsed.unwrap() });
+                found = shadow_sources_.get_mut(source);
             }
+            (*found)->used = true;
+            const auto owner = tree.handle(*id);
+            // CSSOM edits belong to one style element, even when its source text is shared.
+            const auto existing = previous.get(*id);
+            const auto &sheet = existing && (*existing)->owner() == owner && (*existing)->shares_contents((*found)->sheet)
+                ? **existing : (*found)->sheet;
+            auto scoped = sheet.in_shadow(root);
+            scoped.set_owner(owner);
+            sheets.push(rstd::move(scoped));
         }
     }
     shadow_sources_.retain([](const String &, ShadowSheet &entry) { return rstd::exchange(entry.used, false); });
@@ -1990,7 +2073,62 @@ auto omit_from_selection(const Node &item) -> bool {
     return item.is_html() && among(name, { "script"_str, "iframe"_str, "frame"_str, "embed"_str, "object"_str });
 }
 
-auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep, bool selection = false,
+enum class CopyKind { Clone, Selection, Parsed };
+enum class CopyEdge { Child, Template, Shadow };
+
+// Counting and copying must follow the same edges before replacing any existing content.
+auto copy_descendants(const Document &source, NodeId root, NodeId result, bool deep, CopyKind kind, auto visit) -> bool {
+    struct Frame {
+        NodeId src, dst;
+        usize index {};
+    };
+    Vec<Frame> path;
+    auto descend = [&](NodeId src, NodeId dst, bool children) {
+        if (children) {
+            path.push({ src, dst });
+            const auto content = source.node(src).template_contents;
+            if (content != no_node) {
+                const auto fragment = visit(CopyEdge::Template, content, dst);
+                if (fragment == no_node)
+                    return false;
+                path.push({ content, fragment });
+            }
+        }
+        const auto shadow = source.node(src).shadow_root;
+        if (shadow != no_node && (kind == CopyKind::Parsed || source.node(shadow).shadow_options.clonable)) {
+            const auto copy = visit(CopyEdge::Shadow, shadow, dst);
+            if (copy == no_node)
+                return false;
+            // A shallow host clone still includes the entire clonable shadow tree.
+            path.push({ shadow, copy });
+        }
+        return true;
+    };
+    if (!descend(root, result, deep))
+        return false;
+    while (!path.is_empty()) {
+        auto &frame = path[path.len() - usize(1)];
+        if (frame.index == source.node(frame.src).children.len()) {
+            path.pop_back();
+            continue;
+        }
+        const auto child = source.node(frame.src).children[frame.index++];
+        if (kind == CopyKind::Selection && omit_from_selection(source.node(child)))
+            continue;
+        const auto next = visit(CopyEdge::Child, child, frame.dst);
+        if (next == no_node || !descend(child, next, true))
+            return false;
+    }
+    return true;
+}
+
+auto count_descendants(const Document &source, NodeId root, bool deep, CopyKind kind, usize &count, usize limit) -> bool {
+    return copy_descendants(source, root, root, deep, kind, [&](CopyEdge, NodeId child, NodeId) {
+        return ++count > limit ? no_node : child;
+    });
+}
+
+auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep, CopyKind kind,
                   NodeId document = no_node) -> NodeId {
     if (document == no_node)
         document = &target == &source ? source.node(root).document : target.root();
@@ -2027,33 +2165,17 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
         return result;
     };
     const auto result = copy(root);
-    if (deep) {
-        struct Frame {
-            NodeId src, dst;
-            usize index {};
-        };
-        Vec<Frame> path;
-        auto descend = [&](NodeId src, NodeId dst) {
-            path.push({ src, dst });
-            const auto content = source.node(src).template_contents;
-            if (content != no_node)
-                path.push({ content, target.ensure_template_contents(dst) });
-        };
-        descend(root, result);
-        while (!path.is_empty()) {
-            auto &frame = path[path.len() - usize(1)];
-            if (frame.index == source.node(frame.src).children.len()) {
-                path.pop_back();
-                continue;
-            }
-            const auto child = source.node(frame.src).children[frame.index++];
-            if (selection && omit_from_selection(source.node(child)))
-                continue;
-            const auto next = copy(child);
-            target.append_child(frame.dst, next);
-            descend(child, next);
+    copy_descendants(source, root, result, deep, kind, [&](CopyEdge edge, NodeId src, NodeId parent) {
+        if (edge == CopyEdge::Template)
+            return target.ensure_template_contents(parent);
+        if (edge == CopyEdge::Shadow) {
+            const auto &shadow = source.node(src);
+            return target.attach_shadow(parent, shadow.mode, shadow.shadow_options).unwrap();
         }
-    }
+        const auto next = copy(src);
+        target.append_child(parent, next);
+        return next;
+    });
     return result;
 }
 
@@ -2103,13 +2225,8 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
         Selection next { tree.handle(*id), tree.handle(owner), tree.handle(option) };
         if (auto previous = selected_contents_.get(*id); mode != SelectionUpdate::Force && previous && **previous == next)
             continue;
-        if (option != no_node) {
-            auto nodes = tree.subtree(option, true);
-            nodes.next();
-            while (nodes.next())
-                if (++needed > limit)
-                    return Err(Error::Limit);
-        }
+        if (option != no_node && !count_descendants(tree, option, true, CopyKind::Selection, needed, limit))
+            return Err(Error::Limit);
         changes.push(rstd::move(next));
     }
     if (changes.is_empty())
@@ -2129,7 +2246,7 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
             const auto children = tree.node(source).children.clone();
             for (auto child : children)
                 if (!omit_from_selection(tree.node(child)))
-                    tree.append_child(id, copy_subtree(tree, tree, child, true, true));
+                    tree.append_child(id, copy_subtree(tree, tree, child, true, CopyKind::Selection));
         }
         selected_contents_.insert(NodeId(id), Selection(entry));
         if (replaced && (!removed.is_empty() || !tree.node(id).children.is_empty()))
@@ -2138,8 +2255,9 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
     return Ok(empty {});
 }
 
-auto HtmlDocument::parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
-    auto parsed = parse_html(markup, None(), {}, false);
+auto HtmlDocument::parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim, bool declarative_shadow_roots)
+    -> Result<NodeId, Error> {
+    auto parsed = parse_html(markup, None(), { .declarative_shadow_roots = Some(bool(declarative_shadow_roots)) }, false);
     if (!parsed)
         return Err(parsed.unwrap_err());
     const auto count = parsed->tree.node_count();
@@ -2149,7 +2267,7 @@ auto HtmlDocument::parse_document(ref<str> markup, usize limit, Option<ref<Recla
         (**reclaim)();
     if (tree.node_count() > limit - count)
         return Err(Error::Limit);
-    return Ok(copy_subtree(tree, parsed->tree, parsed->tree.root(), true));
+    return Ok(copy_subtree(tree, parsed->tree, parsed->tree.root(), true, CopyKind::Parsed));
 }
 
 auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim, NodeId document)
@@ -2158,22 +2276,18 @@ auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Recl
         (document != no_node && (!tree.contains(document) || tree.node(document).kind != NodeKind::Document ||
                                  tree.node(id).kind == NodeKind::Document)))
         return Err(Error::InvalidInput);
-    auto walk = tree.subtree(id, true);
-    usize count {};
-    while (walk.next()) {
-        if (++count > limit)
-            return Err(Error::Limit);
-        if (!deep)
-            break;
-    }
+    usize count { 1 };
+    if (count > limit || !count_descendants(tree, id, deep, CopyKind::Clone, count, limit))
+        return Err(Error::Limit);
     if (tree.node_count() > limit - count && reclaim)
         (**reclaim)();
     if (tree.node_count() > limit - count || !tree.contains(id) || (document != no_node && !tree.contains(document)))
         return Err(Error::Limit);
-    return Ok(copy_subtree(tree, tree, id, deep, false, document));
+    return Ok(copy_subtree(tree, tree, id, deep, CopyKind::Clone, document));
 }
 
-auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim, NodeId context_id)
+auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim,
+                                  NodeId context_id, bool declarative_shadow_roots)
     -> Result<empty, Error> {
     if (!tree.contains(id) || (tree.node(id).kind != NodeKind::DocumentFragment && tree.node(id).kind != NodeKind::Element))
         return Err(Error::InvalidInput);
@@ -2182,8 +2296,10 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
     if (!tree.contains(context_id) || tree.node(context_id).kind != NodeKind::Element)
         return Err(Error::InvalidInput);
     const auto &context = tree.node(context_id);
-    const ParseOptions options { .scripting = scripting, .context_namespace = context.ns, .context_mode = tree.compatibility_mode(context_id) };
-    auto parsed = parse_html(markup, Some(context.name.as_str()), options, false, context.attribute("encoding"_str).unwrap_or(""_str));
+    const ParseOptions options { .scripting = scripting, .context_namespace = context.ns,
+                                 .context_mode = tree.compatibility_mode(context_id),
+                                 .declarative_shadow_roots = Some(bool(declarative_shadow_roots)) };
+    auto parsed = parse_html(markup, Some(context.name.as_str()), options, false, context.attribute("encoding"_str).unwrap_or(""_str), this);
     if (!parsed)
         return Err(parsed.unwrap_err());
     const auto &fragment = parsed->tree;
@@ -2198,7 +2314,7 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
         id = tree.ensure_template_contents(id);
     tree.set_text_content(id, ""_str);
     for (auto child : fragment.node(fragment.root()).children)
-        tree.append_child(id, copy_subtree(tree, fragment, child, true));
+        tree.append_child(id, copy_subtree(tree, fragment, child, true, CopyKind::Parsed));
     return Ok(empty {});
 }
 
@@ -2208,13 +2324,36 @@ auto serialized_element_name(const Node &node) -> ref<str> {
         ? node.name.as_str() : node.qualified_name();
 }
 
-auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> String {
+auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
+               bool serializable_roots = false, slice<NodeId> shadow_roots = {}) -> String {
     String out;
     struct Frame {
         NodeId id;
         usize index {};
     };
     Vec<Frame> path;
+    auto descend = [&](NodeId element) {
+        path.push({ element });
+        const auto shadow = tree.node(element).shadow_root;
+        if (shadow == no_node)
+            return;
+        const auto &root = tree.node(shadow);
+        const auto &options = root.shadow_options;
+        if (!(serializable_roots && options.serializable) && position(shadow_roots, shadow) == shadow_roots.len())
+            return;
+        out.push_str(root.mode == ShadowMode::Open ? "<template shadowrootmode=\"open\""_str
+                                                   : "<template shadowrootmode=\"closed\""_str);
+        if (options.delegates_focus)
+            out.push_str(" shadowrootdelegatesfocus=\"\""_str);
+        if (options.serializable)
+            out.push_str(" shadowrootserializable=\"\""_str);
+        if (options.manual_slot_assignment)
+            out.push_str(" shadowrootslotassignment=\"manual\""_str);
+        if (options.clonable)
+            out.push_str(" shadowrootclonable=\"\""_str);
+        out.push_ascii('>');
+        path.push({ shadow });
+    };
     auto visit = [&](NodeId child) {
         const auto &item = tree.node(child);
         if (item.kind == NodeKind::DocumentType) {
@@ -2251,13 +2390,13 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> S
             }
             out.push_ascii('>');
             if (!item.is_html() || !is_void(item.name.as_str()))
-                path.push({ child });
+                descend(child);
         }
     };
     if (outer)
         visit(id);
     else
-        path.push({ id });
+        descend(id);
     while (!path.is_empty()) {
         auto &frame = path[path.len() - usize(1)];
         const auto &node = tree.node(frame.id);
@@ -2268,7 +2407,7 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> S
         }
         if (outer || frame.id != id) {
             out.push_str("</"_str);
-            out.push_str(serialized_element_name(node));
+            out.push_str(node.host != no_node ? "template"_str : serialized_element_name(node));
             out.push_ascii('>');
         }
         path.pop_back();
@@ -2277,7 +2416,9 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> S
 }
 } // namespace
 
-auto HtmlDocument::inner_html(NodeId id) const -> String { return serialize(tree, id, scripting, false); }
+auto HtmlDocument::inner_html(NodeId id, bool serializable_roots, slice<NodeId> shadow_roots) const -> String {
+    return serialize(tree, id, scripting, false, serializable_roots, shadow_roots);
+}
 auto HtmlDocument::outer_html(NodeId id) const -> String { return serialize(tree, id, scripting, true); }
 
 auto parse(ref<str> input, ParseOptions options) -> Result<HtmlDocument, Error> {

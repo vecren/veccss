@@ -198,6 +198,7 @@ class Layout {
     auto link_at(Point point) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Union of the node's fragments, in document coordinates.
     auto bounds(NodeId id) const -> Option<Rect>;
+    auto fragments(NodeId id) const -> Vec<Rect>;
     // Origin of the first fragment's padding edge, in document coordinates.
     auto padding_origin(NodeId id) const -> Option<Point>;
     auto geometry(NodeId id) const -> Option<BoxGeometry>;

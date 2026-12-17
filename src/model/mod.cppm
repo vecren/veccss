@@ -53,6 +53,9 @@ enum class InsertionError { Hierarchy, NotFound };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
 enum class ShadowMode { Open, Closed };
+struct ShadowOptions {
+    bool clonable {}, serializable {}, delegates_focus {}, manual_slot_assignment {}, declarative {}, available_to_internals {};
+};
 enum class TopLayerKind { None, Modal, Popover };
 enum class ContentRole { Normal,
                          LineBreak,
@@ -107,14 +110,17 @@ struct Node {
     // Template contents share the arena without participating in the composed tree.
     NodeId template_contents { no_node }, template_owner { no_node };
     ShadowMode mode { ShadowMode::Open };
+    ShadowOptions shadow_options;
     TopLayerKind top_layer { TopLayerKind::None };
     ContentRole role { ContentRole::Normal };
     int list_start { 1 };
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
     Option<String> control_value;
+    Option<Box<String>> custom_validity;
     Option<bool> control_checked;
     bool dirty_checked {};
+    bool form_associated {};
     bool pending_script {};
     Option<NodeId> control_selection;
     Option<bool> detached_selected;
@@ -122,6 +128,7 @@ struct Node {
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
     auto is_text() const -> bool { return kind == NodeKind::Text || kind == NodeKind::CDataSection; }
+    auto is_slottable() const -> bool { return kind == NodeKind::Element || is_text(); }
     auto is_character_data() const -> bool {
         return is_text() || kind == NodeKind::Comment || kind == NodeKind::ProcessingInstruction;
     }
@@ -143,8 +150,22 @@ class TreeCursor;
 class Document {
     Vec<Node> nodes_;
     Vec<NodeId> free_;
-    Vec<NodeId> top_layer_;
-    void clear_top_layer(NodeId subtree);
+    Vec<NodeId> top_layer_, shadow_roots_;
+    struct Slot {
+        Vec<NodeHandle> manual;
+        Vec<NodeId> assigned;
+        NodeId root { no_node };
+        bool fallback_changed {}, manual_changed {}, signaled {};
+    };
+    mutable rstd::collections::HashMap<NodeId, Slot> slots_;
+    mutable rstd::collections::HashMap<NodeId, NodeId> assignments_;
+    mutable Vec<NodeId> signaled_slots_;
+    mutable bool slots_dirty_ {};
+    void invalidate_slots(NodeId parent);
+    void update_slots() const;
+    NodeId focused_ { no_node };
+    bool focus_visible_ {};
+    void clear_interaction_state(NodeId subtree);
     NameCase names_;
     rstd::uint64_t radio_revision_ {};
     bool has_selected_content_ {};
@@ -153,7 +174,7 @@ class Document {
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
     void options_removed(NodeId parent, NodeId child);
-    void control_attribute_changed(NodeId id, ref<str> name);
+    void attribute_changed(NodeId id, ref<str> name);
     void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
     void reconcile_inserted(NodeId id);
@@ -191,8 +212,16 @@ class Document {
     auto shadow_including_subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
     auto tree_root(NodeId start, bool composed = false) const -> NodeId;
     auto host_including_contains(NodeId ancestor, NodeId descendant) const -> bool;
+    auto has_slots() const -> bool { return !slots_.is_empty(); }
+    auto assigned_slot(NodeId id, bool open_only = false) const -> NodeId;
+    auto assigned_nodes(NodeId slot, bool flatten = false) const -> Vec<NodeId>;
+    auto assign_slot(NodeId slot, slice<NodeId> nodes) -> bool;
+    auto take_slot_changes() -> Vec<NodeId>;
     auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
     auto layout_parent(NodeId id) const -> NodeId;
+    auto focused_element() const -> NodeId { return focused_; }
+    auto focus_visible() const -> bool { return focus_visible_; }
+    void set_focused_element(NodeId id, bool visible);
     auto top_layer() const [[clang::lifetimebound]] -> slice<NodeId> { return top_layer_.as_slice(); }
     auto set_top_layer(NodeId id, TopLayerKind kind) -> bool;
 
@@ -212,7 +241,8 @@ class Document {
     auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_fragment(NodeId document = 0) -> NodeId;
     auto ensure_template_contents(NodeId id, bool transfer_children = false) -> NodeId;
-    auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
+    auto shadow_roots() const [[clang::lifetimebound]] -> slice<NodeId> { return shadow_roots_.as_slice(); }
+    auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;
     // DOM insertion validates a complete fragment and enforces document structure.
     auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
     auto replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError>;
@@ -222,6 +252,7 @@ class Document {
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
+    auto adopt_node(NodeId document, NodeId child) -> bool;
     auto move_children(NodeId from, NodeId to) -> bool;
     auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal, Namespace ns = Namespace::Html) -> NodeId;
     auto append_text(NodeId parent, ref<str> text) -> NodeId;
@@ -233,7 +264,19 @@ class Document {
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
     auto form_owner(NodeId id) const -> NodeId;
+    void set_form_associated(NodeId id, bool associated);
     auto form_controls(NodeId form) const -> Vec<NodeId>;
+    auto form_elements(NodeId container) const -> Vec<NodeId>;
+    auto submit_button(NodeId id) const -> bool;
+    auto will_validate(NodeId id) const -> bool;
+    auto value_missing(NodeId id) const -> bool;
+    auto validity(NodeId id) const -> Option<bool>;
+    void set_custom_validity(NodeId id, ref<str> message);
+    struct FormEntry {
+        String name, value;
+        bool empty_file {};
+    };
+    auto form_entries(NodeId form, NodeId submitter = no_node) const -> Result<Vec<FormEntry>, Error>;
     void reset_control(NodeId id);
     auto control_disabled(NodeId id) const -> bool;
     auto control_checked(NodeId id) const -> bool;

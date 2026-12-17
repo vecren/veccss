@@ -32,6 +32,7 @@ constexpr auto out_of_flow(BoxPosition position) -> bool {
     return position == BoxPosition::Absolute || position == BoxPosition::Fixed;
 }
 enum class Overflow { Visible, Hidden, Scroll, Auto };
+enum class Visibility { Visible, Hidden, Collapse };
 enum class BorderStyle { None, Solid, Dashed, Dotted };
 enum class FloatSide { None, Left, Right };
 enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
@@ -144,6 +145,7 @@ struct ComputedStyle {
     bool border_box {}, border_collapse {};
     BoxPosition position { BoxPosition::Static };
     bool pointer_events { true };
+    Visibility visibility { Visibility::Visible };
     FloatSide floating { FloatSide::None };
     ClearSide clear { ClearSide::None };
     bool clears_floats_after {};
@@ -251,6 +253,7 @@ class StyleSheet {
     auto style_rule_text(usize index) const -> String;
     auto selector_text(usize index) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto set_selector_text(usize index, ref<str> selector) -> bool;
+    auto shares_contents(const StyleSheet &other) const -> bool;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
     auto owner() const -> NodeHandle { return owner_; }
