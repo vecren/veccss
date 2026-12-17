@@ -67,6 +67,7 @@ enum class Relation { Descendant,
 struct Condition {
     Match match;
     String name, value;
+    bool any_namespace {};
 };
 struct Selector;
 enum class Function { Is, Where, Not, Has, Nth, Host, HostContext };
@@ -103,12 +104,15 @@ struct Selector {
 
 auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
     cursor.skip_space();
+    const bool any_namespace = cursor.take('*');
+    if (!cursor.take('|') && any_namespace)
+        return None();
     auto name = cursor.identifier();
     if (!name)
         return None();
     cursor.skip_space();
     if (cursor.take(']'))
-        return Some(Condition { Match::Attribute, rstd::move(name).unwrap() });
+        return Some(Condition { Match::Attribute, rstd::move(name).unwrap(), {}, any_namespace });
     auto match = Match::Exact;
     if (cursor.take('~'))
         match = Match::Includes;
@@ -129,7 +133,7 @@ auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
     cursor.skip_space();
     if (!cursor.take(']'))
         return None();
-    return Some(Condition { match, rstd::move(name).unwrap(), rstd::move(value).unwrap() });
+    return Some(Condition { match, rstd::move(name).unwrap(), rstd::move(value).unwrap(), any_namespace });
 }
 
 auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
@@ -419,6 +423,21 @@ auto previous_element(const Document &doc, NodeId id) -> NodeId {
     }
     return no_node;
 }
+auto matches_attribute(Match match, ref<str> value, ref<str> wanted) -> bool {
+    switch (match) {
+    case Match::Attribute: return true;
+    case Match::Exact: return value == wanted;
+    case Match::Includes: return includes_word(value, wanted);
+    case Match::Prefix: return !wanted->is_empty() && value->starts_with(wanted);
+    case Match::Suffix: return !wanted->is_empty() && value->ends_with(wanted);
+    case Match::Substring: return !wanted->is_empty() && value->contains(wanted);
+    case Match::Dash:
+        return value == wanted || (value->len() > wanted->len() && byte_at(value, wanted->len()) == '-' &&
+                                   part(value, {}, wanted->len()) == wanted);
+    default: return false;
+    }
+}
+
 auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId scope) -> bool {
     const auto &node = doc.node(id);
     const auto name = condition.name.as_str();
@@ -435,34 +454,16 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
             return *value == name;
         return false;
     case Match::Attribute:
-        return doc.unqualified_attribute(id, name).is_some();
     case Match::Exact:
-        if (auto value = doc.unqualified_attribute(id, name))
-            return *value == wanted;
-        return false;
     case Match::Includes:
-        if (auto value = doc.unqualified_attribute(id, name))
-            return includes_word(*value, wanted);
-        return false;
     case Match::Prefix:
     case Match::Suffix:
-    case Match::Substring: {
-        const auto value = doc.unqualified_attribute(id, name);
-        if (!value || wanted->is_empty())
-            return false;
-        if (condition.match == Match::Prefix)
-            return (*value)->starts_with(wanted);
-        if (condition.match == Match::Suffix)
-            return (*value)->ends_with(wanted);
-        return (*value)->contains(wanted);
-    }
+    case Match::Substring:
     case Match::Dash:
-        if (auto value = doc.unqualified_attribute(id, name)) {
-            if (*value == wanted)
+        for (const auto &attr : node.attributes)
+            if ((condition.any_namespace || attr.namespace_uri()->is_empty()) &&
+                doc.names_equal(id, attr.local_name(), name) && matches_attribute(condition.match, attr.value.as_str(), wanted))
                 return true;
-            return (*value)->len() > wanted->len() && byte_at(*value, wanted->len()) == '-' &&
-                   part(*value, {}, wanted->len()) == wanted;
-        }
         return false;
     case Match::FirstChild:
         return node.parent == no_node || edge_child(doc, node.parent, false) == id;
@@ -500,7 +501,7 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
     case Match::Root:
         return node.parent != no_node && doc.node(node.parent).kind == NodeKind::Document;
     case Match::NoNamespace:
-        return node.ns == Namespace::None;
+        return node.namespace_uri()->is_empty();
     case Match::Visited:
         // Query APIs must not expose navigation history. The cascade computes unvisited styles.
         return false;
@@ -514,9 +515,16 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
     return false;
 }
 
+struct RelativeMatch {
+    NodeId anchor, shadow;
+    bool result;
+};
+using RelativeMatches = rstd::collections::HashMap<const Selector *, RelativeMatch>;
+
 struct MatchingContext {
     const Document &doc;
     NodeId scope, shadow;
+    RelativeMatches *relative {};
     unsigned remaining { 65536 };
 
     auto matches(const Selector &selector, NodeId id, NodeId anchor = no_node) -> bool {
@@ -536,7 +544,7 @@ struct MatchingContext {
             const auto &sibling = doc.node(item);
             if (sibling.kind != NodeKind::Element)
                 return false;
-            if (test.of_type && (node.ns != sibling.ns || node.name != sibling.name))
+            if (test.of_type && !node.same_element_type(sibling))
                 return false;
             return test.arguments.is_empty() || any(test.arguments, item);
         };
@@ -585,6 +593,19 @@ struct MatchingContext {
     }
 
     auto has(const Selector &selector, NodeId anchor) -> bool {
+        if (!relative)
+            return search(selector, anchor);
+        // Consecutive descendants frequently test the same :has() on a common ancestor.
+        if (auto cached = relative->get(&selector);
+            cached && (*cached)->anchor == anchor && (*cached)->shadow == shadow)
+            return (*cached)->result;
+        const bool result = search(selector, anchor);
+        if (remaining)
+            relative->insert(&selector, RelativeMatch { anchor, shadow, result });
+        return result;
+    }
+
+    auto search(const Selector &selector, NodeId anchor) -> bool {
         const auto relation = selector.compounds[usize()].relation;
         const bool sibling = relation == Relation::Adjacent || relation == Relation::Subsequent;
         const auto root = sibling ? doc.node(anchor).parent : anchor;
@@ -683,8 +704,9 @@ struct MatchingContext {
     }
 };
 
-auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId shadow = no_node) -> bool {
-    return MatchingContext { doc, no_node, shadow }.matches(selector, id);
+auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId shadow,
+                     RelativeMatches &relative) -> bool {
+    return MatchingContext { doc, no_node, shadow, &relative }.matches(selector, id);
 }
 auto matches(const Selector &selector, const Document &doc, NodeId id, NodeId scope) -> bool {
     return selector.pseudo == PseudoElement::None && MatchingContext { doc, scope, no_node }.matches(selector, id);
@@ -2234,10 +2256,19 @@ auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery>
     }
 }
 
-struct Rule {
+struct SelectorList {
     Vec<Selector> selectors;
+    String text;
+};
+
+struct Rule {
+    SelectorList prelude;
     Vec<Declaration> declarations;
     MediaQuery query;
+};
+struct SheetRule {
+    StyleSheet::RuleType type;
+    usize style_index {};
 };
 
 auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
@@ -2338,13 +2369,19 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
     return Some(rstd::move(face));
 }
 
-void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQuery query, unsigned depth, Vec<String> *imports = nullptr) {
+void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQuery query, unsigned depth,
+                Vec<SheetRule> *order = nullptr, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
     while (cursor.skip_space(), !cursor.end()) {
         const auto prelude = cursor.read_components("{;}"_str);
         if (!cursor.take('{')) {
-            if (imports && (cursor.peek() == '}' || !read_import(*imports, prelude)))
-                imports = nullptr;
+            if (imports) {
+                const auto before = imports->len();
+                if (cursor.peek() == '}' || !read_import(*imports, prelude))
+                    imports = nullptr;
+                else if (order && imports->len() != before)
+                    order->push({ StyleSheet::RuleType::Import });
+            }
             cursor.advance();
             continue;
         }
@@ -2357,13 +2394,19 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
             condition.take('@');
             auto name = condition.identifier();
             if (depth < 16 && name && same_keyword(name->as_str(), "media"_str)) {
-                if (auto nested = media_conditions(condition, query))
+                if (auto nested = media_conditions(condition, query)) {
+                    if (order)
+                        order->push({ StyleSheet::RuleType::Media });
                     read_rules(rules, faces, content, *nested, depth + 1);
+                }
             } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
                 condition.skip_space();
                 if (condition.end())
-                    if (auto face = read_font_face(content, query))
+                    if (auto face = read_font_face(content, query)) {
+                        if (order)
+                            order->push({ StyleSheet::RuleType::FontFace });
                         faces.push(face.unwrap());
+                    }
             }
             continue;
         }
@@ -2375,15 +2418,16 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
         }
 
         auto properties = declarations(cursor, true);
-        if (!properties.is_empty())
-            rules.push({ rstd::move(selectors), rstd::move(properties), query });
+        if (order)
+            order->push({ StyleSheet::RuleType::Style, rules.len() });
+        rules.push({ { rstd::move(selectors), String::make(trim(prelude)) }, rstd::move(properties), query });
     }
 }
 
-auto parse_rules(ref<str> source, Vec<String> &imports, Vec<FontFace> &faces) -> Vec<Rule> {
+auto parse_rules(ref<str> source, Vec<String> &imports, Vec<FontFace> &faces, Vec<SheetRule> &order) -> Vec<Rule> {
     const auto normalized = css::without_comments(source);
     Vec<Rule> rules;
-    read_rules(rules, faces, normalized ? normalized->as_str() : source, {}, 0, &imports);
+    read_rules(rules, faces, normalized ? normalized->as_str() : source, {}, 0, &order, &imports);
     return rules;
 }
 
@@ -3101,18 +3145,61 @@ auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) c
 }
 
 struct StyleSheet::State {
-    StyleOrigin origin;
-    Vec<Rule> rules;
-    Vec<String> imports;
-    Vec<FontFace> faces;
+    struct Contents {
+        StyleOrigin origin;
+        Vec<Rule> rules;
+        Vec<String> imports;
+        Vec<FontFace> faces;
+        Vec<SheetRule> order;
+    };
+    rstd::sync::Arc<Contents> contents;
+    rstd::collections::HashMap<usize, rstd::sync::Arc<SelectorList>> edits;
+
+    auto prelude(usize index) const -> const SelectorList & {
+        if (!edits.is_empty())
+            if (auto edited = edits.get(index))
+                return ***edited;
+        return contents->rules[index].prelude;
+    }
 };
 
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
 StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
-auto StyleSheet::imports() const -> slice<String> { return state_->imports.as_slice(); }
-auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->faces.as_slice(); }
+auto StyleSheet::imports() const -> slice<String> { return state_->contents->imports.as_slice(); }
+auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->contents->faces.as_slice(); }
+auto StyleSheet::rule_count() const -> usize { return state_->contents->order.len(); }
+auto StyleSheet::rule_type(usize index) const -> Option<RuleType> {
+    if (index >= rule_count())
+        return None();
+    return Some(RuleType(state_->contents->order[index].type));
+}
+auto StyleSheet::selector_text(usize index) const -> Option<ref<str>> {
+    if (index >= rule_count() || state_->contents->order[index].type != RuleType::Style)
+        return None();
+    return Some(state_->prelude(state_->contents->order[index].style_index).text.as_str());
+}
+
+auto StyleSheet::set_selector_text(usize index, ref<str> selector) -> bool {
+    if (index >= rule_count() || state_->contents->order[index].type != RuleType::Style)
+        return false;
+    const auto normalized = css::without_comments(selector);
+    const auto text = trim(normalized ? normalized->as_str() : selector);
+    const auto rule = state_->contents->order[index].style_index;
+    if (text == state_->prelude(rule).text.as_str())
+        return false;
+    auto parsed = parse_selector_list(text);
+    if (parsed.is_empty())
+        return false;
+    auto entry = rstd::sync::Arc<SelectorList>::make(SelectorList { rstd::move(parsed), String::make(text) });
+    // StyleCache keeps pointers into the indexed selectors until the next update.
+    if (!state_.get_mut())
+        state_ = rstd::sync::Arc<State>::make(State { state_->contents.clone(), state_->edits.clone() });
+    state_.get_mut().unwrap()->edits.insert(usize(rule), rstd::move(entry));
+    return true;
+}
+
 auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
     StyleSheet result(state_.clone());
     result.scope_ = root;
@@ -3122,7 +3209,8 @@ auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
 auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url) -> Result<StyleSheet, Error> {
     Vec<String> imports;
     Vec<FontFace> faces;
-    auto rules = parse_rules(css, imports, faces);
+    Vec<SheetRule> order;
+    auto rules = parse_rules(css, imports, faces, order);
     if (resolve_url) {
         auto resolve = *resolve_url;
         for (auto &source : imports)
@@ -3140,7 +3228,9 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
                     if (image.has_url())
                         image.source = (*resolve)(image.source.as_str()).unwrap_or(String {});
     }
-    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { origin, rstd::move(rules), rstd::move(imports), rstd::move(faces) })));
+    auto contents = rstd::sync::Arc<State::Contents>::make(State::Contents {
+        origin, rstd::move(rules), rstd::move(imports), rstd::move(faces), rstd::move(order) });
+    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { rstd::move(contents) })));
 }
 
 namespace {
@@ -3384,13 +3474,20 @@ auto StyleDeclaration::item(usize index) const -> ref<str> {
     const auto &entry = state_->entries[index];
     return entry.property == P::Custom ? entry.name.as_str() : property_name(entry.property);
 }
-auto StyleDeclaration::css_text() const -> String {
+namespace {
+auto serialize_declarations(slice<Declaration> entries) -> String {
     String result;
     auto previous = ""_str;
-    const auto *x = state_->get(P::OverflowX), *y = state_->get(P::OverflowY);
+    const Declaration *x {}, *y {};
+    for (const auto &entry : entries) {
+        if (entry.property == P::OverflowX)
+            x = &entry;
+        if (entry.property == P::OverflowY)
+            y = &entry;
+    }
     const bool combine = x && y && x->important == y->important && x->resolved == y->resolved &&
                          x->name.is_empty() && y->name.is_empty();
-    for (const auto &entry : state_->entries) {
+    for (const auto &entry : entries) {
         if (combine && &entry == y)
             continue;
         if (!entry.name.is_empty() && previous == entry.name.as_str())
@@ -3412,6 +3509,24 @@ auto StyleDeclaration::css_text() const -> String {
     }
     return result;
 }
+} // namespace
+
+auto StyleSheet::style_rule_text(usize index) const -> String {
+    auto selector = selector_text(index);
+    if (!selector)
+        return {};
+    const auto rule = state_->contents->order[index].style_index;
+    const auto body = serialize_declarations(state_->contents->rules[rule].declarations.as_slice());
+    auto result = String::make(*selector);
+    result.push_str(" { "_str);
+    if (!body.is_empty()) {
+        result.push_str(body.as_str());
+        result.push_ascii(' ');
+    }
+    result.push_ascii('}');
+    return result;
+}
+auto StyleDeclaration::css_text() const -> String { return serialize_declarations(state_->entries.as_slice()); }
 auto StyleDeclaration::property_value(ref<str> name) const -> String {
     String result;
     state_->read(name, &result);
@@ -3574,18 +3689,20 @@ struct StyleCache::State {
         for (const auto &sheet : sheets) {
             sources.push(sheet.state_.clone());
             scopes.push(sheet.scope());
-            const auto origin = sheet.state_->origin == StyleOrigin::Author ? 2u : 0u;
-            for (const auto &rule : sheet.state_->rules) {
-                if (!rule.query.matches(width))
+            const auto &contents = *sheet.state_->contents;
+            const auto origin = contents.origin == StyleOrigin::Author ? 2u : 0u;
+            for (usize i {}; i < contents.rules.len(); ++i) {
+                const auto &rule = contents.rules[i];
+                if (!rule.query.matches(width) || rule.declarations.is_empty())
                     continue;
-                for (const auto &selector : rule.selectors)
+                for (const auto &selector : sheet.state_->prelude(i).selectors)
                     index({ &rule, &selector, origin, order, sheet.scope() });
                 ++order;
             }
         }
     }
 
-    void match_rules(const Document &document, NodeId id, Cascade &cascade) const {
+    void match_rules(const Document &document, NodeId id, Cascade &cascade, RelativeMatches &relative) const {
         auto consider = [&](const Bucket &bucket) {
             for (const auto &entry : bucket) {
                 const auto &parts = entry.selector->compounds;
@@ -3595,7 +3712,7 @@ struct StyleCache::State {
                     if (entry.scope.id != root || (root != no_node && document.handle(root) != entry.scope))
                         continue;
                 }
-                if (matches_subject(*entry.selector, document, id, entry.scope.id))
+                if (matches_subject(*entry.selector, document, id, entry.scope.id, relative))
                     offer(cascade, entry.rule->declarations, host ? 3u : entry.origin, entry.selector->weight, false,
                           entry.order, entry.selector->pseudo);
             }
@@ -3711,7 +3828,7 @@ struct StyleCache::State {
         }
     };
 
-    void resolve(const Document &document, NodeId id) {
+    void resolve(const Document &document, NodeId id, RelativeMatches &relative) {
         const LineHeight default_flags;
         const auto &node = document.node(id);
         flags[usize(id)].shadow = node.host != no_node ? id :
@@ -3724,7 +3841,7 @@ struct StyleCache::State {
         Vec<Declaration> hints;
         Cascade cascade;
         if (node.kind == NodeKind::Element) {
-            match_rules(document, id, cascade);
+            match_rules(document, id, cascade, relative);
             if (!node.hint.is_empty()) {
                 hints = inline_declarations(node.hint.as_str());
                 offer(cascade, hints, 1);
@@ -4034,10 +4151,11 @@ struct StyleCache::State {
         if (!flags[usize(document.root())].dirty)
             expand(document);
         usize computed {};
+        RelativeMatches relative;
         auto resolve_subtree = [&](NodeId start) {
             auto cursor = document.shadow_including_subtree(start);
             while (auto id = cursor.next()) {
-                resolve(document, *id);
+                resolve(document, *id, relative);
                 if (!detached) {
                     flags[usize(*id)].checked_radio = document.control_kind(*id) == ControlKind::Radio && document.control_checked(*id);
                     flags[usize(*id)].subtree_revision = revision;

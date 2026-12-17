@@ -204,6 +204,9 @@ Tokenizer::Tokenizer(ref<str> input, bool skip_bom) : input_(text_input(input)),
         (void)consume_literal(cursor_, "\uFEFF"_str);
 }
 
+Tokenizer::Tokenizer(ref<str> input, Context state, bool final)
+    : input_(text_input(input)), cursor_(input_), mode_(state.mode), end_tag_(rstd::move(state.end_tag)), final_(final) {}
+
 void Tokenizer::enter_text(TextMode mode, ref<str> end_tag) {
     mode_ = mode;
     end_tag_ = mode == TextMode::PlainText ? String {} : String::make(end_tag);
@@ -262,6 +265,8 @@ auto Tokenizer::read_doctype() -> Token {
         token.force_quirks = true;
     }
     (void)consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    if (cursor_.is_eof() && !final_)
+        return { TokenKind::Boundary };
     if (cursor_.is_eof())
         token.force_quirks = true;
     (void)cursor_.take();
@@ -270,6 +275,8 @@ auto Tokenizer::read_doctype() -> Token {
 
 auto Tokenizer::read_bogus_comment() -> Token {
     const auto data = consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    if (cursor_.is_eof() && !final_)
+        return { TokenKind::Boundary };
     (void)cursor_.take();
     return { TokenKind::Comment, decode(input_.text(data).unwrap(), DecodeMode::Raw) };
 }
@@ -282,6 +289,8 @@ auto Tokenizer::read_comment() -> Token {
         (void)cursor_.take();
     auto data = input_.text(cursor_.span_from(start)).unwrap();
     if (cursor_.is_eof()) {
+        if (!final_)
+            return { TokenKind::Boundary };
         for (auto pending : { "--!"_str, "--"_str, "-"_str })
             if (auto text = data->strip_suffix(pending)) {
                 data = *text;
@@ -333,6 +342,8 @@ auto Tokenizer::read_cdata(bool replace_null) -> Token {
     while (!cursor_.is_eof() && !starts("]]>"_str))
         (void)cursor_.take();
     const auto data = input_.text(cursor_.span_from(start)).unwrap();
+    if (cursor_.is_eof() && !final_)
+        return { TokenKind::Boundary };
     (void)consume_literal(cursor_, "]]>"_str);
     return { TokenKind::Text, decode(data, replace_null ? DecodeMode::ForeignCdata : DecodeMode::Cdata) };
 }
@@ -417,11 +428,50 @@ auto Tokenizer::read_text(bool foreign) -> Token {
         while (!cursor_.is_eof() && !at_text_end())
             (void)cursor_.take();
     }
+    if (!final_ && cursor_.is_eof()) {
+        // Keep a possible closing tag or script escape sequence until its token is complete.
+        if (mode_ == TextMode::RawText || mode_ == TextMode::Rcdata)
+            return { TokenKind::Boundary };
+        const auto span = cursor_.span_from(start);
+        const auto data = input_.text(span).unwrap();
+        auto count = data.len();
+        if (data.ends_with("\r"_str))
+            --count;
+        else if (mode_ == TextMode::Data) {
+            auto i = count;
+            while (i > usize()) {
+                const auto c = data[i - usize(1)].to_primitive();
+                if (c == '&') {
+                    count = i - usize(1);
+                    break;
+                }
+                if (!letter(c) && !digit(c) && c != '#')
+                    break;
+                --i;
+            }
+        }
+        if (count == usize())
+            return { TokenKind::Boundary };
+        cursor_.rewind(start);
+        (void)cursor_.advance(count);
+    }
     const auto content = input_.text(cursor_.span_from(start)).unwrap();
     return { TokenKind::Text, decode(content, decoding) };
 }
 
 auto Tokenizer::next(ForeignMode mode) -> Result<Token, Error> {
+    if (final_)
+        return read_next(mode);
+    const auto start = cursor_.checkpoint();
+    auto next = read_next(mode);
+    if (next && (next->kind == TokenKind::Boundary || next->kind == TokenKind::Eof)) {
+        cursor_.rewind(start);
+        return Ok(Token { TokenKind::Boundary });
+    }
+    return next;
+}
+
+auto Tokenizer::read_next(ForeignMode mode) -> Result<Token, Error> {
     while (!cursor_.is_eof()) {
         if (mode_ != TextMode::Data) {
             if (!at_text_end())
@@ -430,6 +480,8 @@ auto Tokenizer::next(ForeignMode mode) -> Result<Token, Error> {
             if (tag.is_err())
                 return Err(tag.unwrap_err());
             if (tag->is_some()) {
+                if (!final_ && (**tag).kind == TokenKind::Eof)
+                    return Ok(Token { TokenKind::Boundary });
                 mode_ = TextMode::Data;
                 return Ok(rstd::move(tag).unwrap().unwrap());
             }
@@ -437,6 +489,9 @@ auto Tokenizer::next(ForeignMode mode) -> Result<Token, Error> {
         }
         if (peek(cursor_) == '<') {
             const auto following = peek(cursor_, usize(1));
+            if (!final_ && (cursor_.remaining() == usize(1) ||
+                            (following == '/' && cursor_.remaining() == usize(2))))
+                return Ok(Token { TokenKind::Boundary });
             if (following == '!' && starts("<!doctype"_str, {}, true))
                 return Ok(read_doctype());
             if (following == '!') {

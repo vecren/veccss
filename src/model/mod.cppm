@@ -66,6 +66,15 @@ enum class Namespace { None, Html, Svg, MathML, XLink, Xml, Xmlns };
 auto namespace_uri(Namespace ns) -> ref<str>;
 auto namespace_from_uri(ref<str> uri) -> Option<Namespace>;
 
+enum class NameError { InvalidCharacter, Namespace };
+enum class NameKind { Element, Attribute };
+struct QualifiedName {
+    Namespace ns;
+    ref<str> local, prefix { ""_str }, custom_uri { ""_str };
+};
+auto valid_element_name(ref<str> name) -> bool;
+auto parse_qualified_name(ref<str> uri, ref<str> name, NameKind kind) -> Result<QualifiedName, NameError>;
+
 struct Attribute {
     String name, value;
     Namespace ns { Namespace::None };
@@ -76,6 +85,10 @@ struct Attribute {
 struct DocumentTypeIds {
     String public_id, system_id;
 };
+struct ElementNamespace {
+    String uri, qualified;
+    usize prefix_length {};
+};
 struct Node {
     NodeKind kind { NodeKind::Document };
     Namespace ns { Namespace::None };
@@ -85,6 +98,7 @@ struct Node {
     NodeId document {};
     String name, text, hint, link, resource;
     Option<Box<DocumentTypeIds>> document_type_ids;
+    Option<Box<ElementNamespace>> element_namespace;
     Option<Size> local_image;
     Vec<Attribute> attributes;
     Vec<NodeId> children;
@@ -101,7 +115,9 @@ struct Node {
     Option<String> control_value;
     Option<bool> control_checked;
     bool dirty_checked {};
+    bool pending_script {};
     Option<NodeId> control_selection;
+    Option<bool> detached_selected;
     rstd::uint64_t generation {};
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
@@ -109,6 +125,11 @@ struct Node {
     auto is_character_data() const -> bool {
         return is_text() || kind == NodeKind::Comment || kind == NodeKind::ProcessingInstruction;
     }
+    auto namespace_uri() const [[clang::lifetimebound]] -> ref<str>;
+    auto qualified_name() const [[clang::lifetimebound]] -> ref<str>;
+    auto prefix() const [[clang::lifetimebound]] -> ref<str>;
+    auto element_name() const [[clang::lifetimebound]] -> QualifiedName;
+    auto same_element_type(const Node &other) const -> bool;
     auto public_id() const [[clang::lifetimebound]] -> ref<str>;
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
@@ -127,6 +148,7 @@ class Document {
     NameCase names_;
     rstd::uint64_t radio_revision_ {};
     bool has_selected_content_ {};
+    usize pending_scripts_ {};
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
@@ -137,8 +159,12 @@ class Document {
     void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
     void adopt(NodeId id, NodeId document);
-    auto insert_nodes(NodeId parent, NodeId child, NodeId reference, bool replacing) -> Result<empty, InsertionError>;
-    void reparent(NodeId parent, NodeId child, NodeId reference);
+    enum class Insertion { Insert, Replace, ReplaceAll, Move };
+    auto validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode) const -> Result<empty, InsertionError>;
+    auto insert_nodes(NodeId parent, NodeId child, NodeId reference, Insertion mode) -> Result<empty, InsertionError>;
+    void reparent(NodeId parent, NodeId child, NodeId reference, bool moving = false);
+    auto detach_child(NodeId parent, NodeId child, bool moving) -> bool;
+    void detach_children(NodeId parent);
 
   public:
     explicit Document(NameCase names = NameCase::Sensitive);
@@ -155,6 +181,8 @@ class Document {
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
     auto names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool;
     auto matches_name(NodeId id, ref<str> name) const -> bool;
+    auto tag_name(NodeId id) const -> String;
+    auto elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> namespace_uri = {}) const -> Vec<NodeId>;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto unqualified_attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) const [[clang::lifetimebound]] -> Option<ref<str>>;
@@ -177,6 +205,7 @@ class Document {
                               ref<str> system_id = ""_str) -> NodeId;
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0,
                         Namespace ns = Namespace::Html) -> NodeId;
+    auto create_element_ns(QualifiedName name, ContentRole role = ContentRole::Normal, NodeId document = 0) -> NodeId;
     auto create_cdata_section(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_comment(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_processing_instruction(ref<str> target, ref<str> data, NodeId document = 0) -> NodeId;
@@ -187,6 +216,9 @@ class Document {
     // DOM insertion validates a complete fragment and enforces document structure.
     auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
     auto replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError>;
+    auto replace_children(NodeId parent, NodeId child = no_node) -> Result<empty, InsertionError>;
+    // Queued selectedcontent updates follow an atomic move, after the option state has changed.
+    auto move_before(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<Vec<NodeId>, InsertionError>;
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
@@ -211,11 +243,14 @@ class Document {
     auto option_select(NodeId option) const -> NodeId;
     auto containing_select(NodeId id) const -> NodeId;
     auto selected_content_select(NodeId id) const -> NodeId;
+    void set_pending_script(NodeId script, bool pending);
+    auto has_pending_scripts() const -> bool { return pending_scripts_ != usize(); }
     auto has_selected_content() const -> bool { return has_selected_content_; }
     auto select_options(NodeId id) const -> Vec<NodeId>;
     auto select_size(NodeId id) const -> unsigned;
     auto selected_option(NodeId id) const -> NodeId;
     auto set_selected_option(NodeId id, NodeId option) -> bool;
+    auto option_selected(NodeId option) const -> bool;
     auto set_option_selected(NodeId option, bool selected) -> bool;
     auto option_label(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto option_text(NodeId option) const [[clang::lifetimebound]] -> ref<str>;

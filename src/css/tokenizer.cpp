@@ -50,8 +50,9 @@ auto Tokenizer::skip_space() -> bool {
 }
 
 auto Tokenizer::starts_identifier() const -> bool {
-    const auto byte = peek();
-    return (ident_char(byte) && !digit(byte)) || byte == '\\';
+    const usize offset(peek() == '-' ? 1 : 0);
+    const auto byte = peek(offset);
+    return (ident_char(byte) && !digit(byte)) || (byte == '\\' && !newline(peek(offset + usize(1))));
 }
 
 auto Tokenizer::consume_escape(String *output, bool in_string) -> bool {

@@ -244,6 +244,13 @@ class StyleSheet {
     // Leading, unconditional @import URLs in source order.
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
     auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
+    // CSSOM type numbers, in source order. Nested rules stay inside their group.
+    enum class RuleType : unsigned { Style = 1, Import = 3, Media = 4, FontFace = 5 };
+    auto rule_count() const -> usize;
+    auto rule_type(usize index) const -> Option<RuleType>;
+    auto style_rule_text(usize index) const -> String;
+    auto selector_text(usize index) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto set_selector_text(usize index, ref<str> selector) -> bool;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
     auto owner() const -> NodeHandle { return owner_; }

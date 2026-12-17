@@ -13,6 +13,7 @@ enum class TokenKind {
     Comment,
     ProcessingInstruction,
     Text,
+    Boundary,
     Eof,
 };
 
@@ -38,6 +39,8 @@ class Tokenizer {
     rstd::parse::Cursor<u8> cursor_;
     TextMode mode_ { TextMode::Data };
     String end_tag_;
+    bool final_ { true };
+    auto read_next(ForeignMode mode) -> Result<Token, Error>;
 
     auto starts(ref<str> value, usize offset = {}, bool ignore_case = false) const -> bool;
     auto at_text_end() const -> bool;
@@ -51,6 +54,12 @@ class Tokenizer {
 
   public:
     explicit Tokenizer(ref<str> input, bool skip_bom = true);
+    struct Context {
+        TextMode mode { TextMode::Data };
+        String end_tag;
+    };
+    Tokenizer(ref<str> input, Context state, bool final);
+    auto release() -> Context { return { mode_, rstd::move(end_tag_) }; }
     auto position() const -> usize { return cursor_.position(); }
     void enter_text(TextMode mode, ref<str> end_tag = ""_str);
     auto next(ForeignMode mode) -> Result<Token, Error>;

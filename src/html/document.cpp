@@ -533,6 +533,12 @@ class TreeBuilder {
     bool titled_ {};
     NodeId script_ { no_node };
     Vec<NodeId> inert_;
+    struct Observations {
+        ParserObservation direct, subtree;
+    };
+    rstd::collections::HashMap<NodeId, Observations> observed_;
+    Vec<ParserMutation> mutations_;
+    usize old_text_bytes_{};
     rstd::collections::HashSet<usize> metadata_nodes_;
     rstd::collections::HashMap<usize, Node> format_tokens_;
     Vec<TemplateState> templates_;
@@ -588,7 +594,7 @@ class TreeBuilder {
         auto tag = token.value.as_str();
         if (ns == Namespace::Svg)
             tag = svg_case(tag, false);
-        const auto id = tree.append_element(at.before == no_node ? at.parent : no_node, tag, ContentRole::Normal, ns);
+        const auto id = append_element(at.before == no_node ? at.parent : no_node, tag, ContentRole::Normal, ns);
         for (const auto &entry : token.attributes) {
             auto key = entry.name.as_str();
             if (ns == Namespace::Svg)
@@ -648,7 +654,7 @@ class TreeBuilder {
     void start_body(ref<str> tag = "body"_str) {
         if (body_ == no_node) {
             pop_to(usize());
-            body_ = result_.tree.append_element(html_, tag);
+            body_ = append_element(html_, tag);
         }
         if (stack_.is_empty())
             stack_.push(NodeId(body_));
@@ -668,9 +674,105 @@ class TreeBuilder {
                 break;
     }
 
+    auto mutation(NodeId target, bool character_data = false) -> ParserMutation * {
+        if (observed_.is_empty() || in_template())
+            return nullptr;
+        ParserMutation event { target };
+        event.character_data = character_data;
+        bool old_text {};
+        // A later token can reparent the target before the next script checkpoint.
+        for (auto node = target; node != no_node; node = result_.tree.node(node).parent) {
+            const auto entry = observed_.get(node);
+            if (!entry)
+                continue;
+            const auto &config = node == target ? (**entry).direct : (**entry).subtree;
+            if (!(character_data ? config.character_data : config.child_list))
+                continue;
+            event.observed.push(NodeId(node));
+            old_text |= character_data && config.old_text;
+        }
+        if (event.observed.is_empty())
+            return nullptr;
+        if (mutations_.len() >= max_nodes) {
+            failure_ = Some(Error::Limit);
+            return nullptr;
+        }
+        if (old_text) {
+            const auto &text = result_.tree.node(target).text;
+            old_text_bytes_ += text.len();
+            if (old_text_bytes_ > max_input) {
+                failure_ = Some(Error::Limit);
+                return nullptr;
+            }
+            event.previous_text = Some(text.clone());
+        }
+        mutations_.push(rstd::move(event));
+        return &mutations_[mutations_.len() - usize(1)];
+    }
+
+    void child_change(NodeId id, bool added = true, bool appended = true) {
+        if (observed_.is_empty())
+            return;
+        auto &tree = result_.tree;
+        const auto parent = tree.node(id).parent;
+        if (parent == no_node)
+            return;
+        if (auto record = mutation(parent)) {
+            const auto &children = tree.node(parent).children;
+            const auto i = appended ? children.len() - usize(1) : position(children, id);
+            if (i > usize())
+                record->previous = children[i - usize(1)];
+            if (i + usize(1) < children.len())
+                record->next = children[i + usize(1)];
+            (added ? record->added : record->removed).push(NodeId(id));
+        }
+    }
+
+    auto append_element(NodeId parent, ref<str> tag, ContentRole role = ContentRole::Normal,
+                        Namespace ns = Namespace::Html) -> NodeId {
+        const auto id = result_.tree.append_element(parent, tag, role, ns);
+        if (parent != no_node)
+            child_change(id);
+        return id;
+    }
+
+    using SelectionUpdate = HtmlDocument::SelectionUpdate;
+    void refresh_selection(NodeId root, SelectionUpdate mode, NodeId pending = no_node) {
+        auto replaced = [&](NodeId target, slice<NodeId> removed) {
+            if (auto record = mutation(target)) {
+                record->removed = Vec<NodeId>::from(removed);
+                record->added = result_.tree.node(target).children.clone();
+            }
+        };
+        auto changed = result_.refresh_selected_content(root, max_nodes, {}, mode,
+            Some(HtmlDocument::ContentReplaced::from_ref(replaced).as_ref()), pending);
+        if (!changed)
+            failure_ = Some(changed.unwrap_err());
+    }
+
+    void selected_option_changed(NodeId option) {
+        auto &tree = result_.tree;
+        if (!pause_scripts_ || !tree.has_selected_content() || in_template())
+            return;
+        const auto owner = tree.option_select(option);
+        if (owner != no_node && !tree.attribute(owner, "multiple"_str) && tree.selected_option(owner) == option)
+            refresh_selection(owner, SelectionUpdate::Force);
+    }
+
+    void finish_element(NodeId id) {
+        if (!result_.tree.has_selected_content() || in_template())
+            return;
+        if (name(id) == "option"_str)
+            selected_option_changed(id);
+        else if (name(id) == "select"_str && result_.tree.attribute(id, "multiple"_str))
+            refresh_selection(id, SelectionUpdate::FinishMultiple);
+    }
+
     void pop_to(usize keep) {
         while (stack_.len() > keep) {
-            const auto tag = name(stack_.pop().unwrap());
+            const auto id = stack_.pop().unwrap();
+            finish_element(id);
+            const auto tag = name(id);
             if (tag == "template"_str)
                 templates_.pop_back();
             // Closing a table can discard an open object or marquee without clearing its marker.
@@ -742,8 +844,11 @@ class TreeBuilder {
     void place(NodeId id, Location at) {
         if (at.blocked)
             return;
+        child_change(id, false, false);
         if (!result_.tree.insert_before(at.parent, id, at.before))
             failure_ = Some(Error::InvalidInput);
+        else
+            child_change(id, true, at.before == no_node);
     }
 
     void insert_text(ref<str> value, bool foster = false) {
@@ -758,12 +863,15 @@ class TreeBuilder {
         if (i > usize()) {
             const auto prev = siblings[i - usize(1)];
             if (tree.node(prev).kind == NodeKind::Text) {
+                mutation(prev, true);
+                if (failure_)
+                    return;
                 tree.append_text_data(prev, value);
                 return;
             }
         }
         if (at.before == no_node)
-            tree.append_text(at.parent, value);
+            child_change(tree.append_text(at.parent, value));
         else
             place(tree.create_text(value), at);
     }
@@ -905,16 +1013,9 @@ class TreeBuilder {
                         if (j < bookmark)
                             --bookmark;
                     }
-                    // Capture the selected option before moving the furthest block out of it.
-                    if (result_.tree.has_selected_content() && name(node) == "option"_str) {
-                        const auto owner = result_.tree.option_select(node);
-                        if (owner != no_node && result_.tree.selected_option(owner) == node) {
-                            if (auto changed = result_.refresh_selected_content(owner, max_nodes); !changed) {
-                                failure_ = Some(changed.unwrap_err());
-                                return;
-                            }
-                        }
-                    }
+                    finish_element(node);
+                    if (failure_)
+                        return;
                     stack_.remove(i);
                     continue;
                 }
@@ -931,6 +1032,9 @@ class TreeBuilder {
             const auto copy = copy_format(format);
             if (copy == no_node)
                 return;
+            if (!observed_.is_empty() && !result_.tree.node(block_id).children.is_empty())
+                if (auto record = mutation(block_id))
+                    record->removed = result_.tree.node(block_id).children.clone();
             if (!result_.tree.move_children(block_id, copy)) {
                 failure_ = Some(Error::InvalidInput);
                 return;
@@ -990,9 +1094,11 @@ class TreeBuilder {
                     value = cut(raw, usize(9), size(raw) - usize(3));
             }
             if (!value->is_empty())
-                result_.tree.append_text(text_element_->node, value);
+                child_change(result_.tree.append_text(text_element_->node, value));
             const auto id = text_element_->node;
             text_element_ = None();
+            if (collect_styles_ && !in_template() && (name(id) == "title"_str || name(id) == "style"_str))
+                metadata_nodes_.insert(usize(id));
             if (closed && pause_scripts_ && !in_template() && name(id) == "script"_str)
                 script_ = id;
         }
@@ -1050,11 +1156,11 @@ class TreeBuilder {
         const bool table = container == "table"_str;
         const bool group = table_group(container);
         if ((cell || row) && table)
-            stack_.push(result_.tree.append_element(parent(), "tbody"_str));
+            stack_.push(append_element(parent(), "tbody"_str));
         if (cell && (table || group))
-            stack_.push(result_.tree.append_element(parent(), "tr"_str));
+            stack_.push(append_element(parent(), "tr"_str));
         if (tag == "col"_str && table)
-            stack_.push(result_.tree.append_element(parent(), "colgroup"_str));
+            stack_.push(append_element(parent(), "colgroup"_str));
         return true;
     }
 
@@ -1077,7 +1183,7 @@ class TreeBuilder {
         while (!stack_.is_empty() && current_name() != except &&
                among(current_name(), { "dd"_str, "dt"_str, "li"_str, "optgroup"_str, "option"_str, "p"_str,
                                        "rb"_str, "rp"_str, "rt"_str, "rtc"_str }))
-            stack_.pop_back();
+            pop_to(stack_.len() - usize(1));
     }
 
     auto prepare_body(ref<str> tag, bool foster) -> bool {
@@ -1179,6 +1285,7 @@ class TreeBuilder {
             if (body_ != no_node) {
                 if (!frameset_ok_)
                     return Route::Ignore;
+                child_change(body_, false, false);
                 result_.tree.remove_child(html_, body_);
                 body_ = no_node;
             }
@@ -1313,16 +1420,23 @@ class TreeBuilder {
         const auto at = location(target == Route::Head && !in_head() ? head_ : parent(), foster);
         // Radio grouping depends on all of type, name, form and checked, in any order.
         const bool detached = at.before != no_node || tag_name == "input"_str;
-        const auto id = result_.tree.append_element(detached ? no_node : at.parent, tag_name, role_for(tag_name));
+        const auto id = append_element(detached ? no_node : at.parent, tag_name, role_for(tag_name));
         attributes(id, tag);
         if (detached)
             place(id, at);
         update_element(result_.tree, id);
+        if (tag_name == "option"_str)
+            selected_option_changed(id);
+        else if (pause_scripts_ && tag_name == "selectedcontent"_str && !in_template()) {
+            const auto owner = result_.tree.selected_content_select(id);
+            if (owner != no_node && !result_.tree.attribute(owner, "multiple"_str))
+                refresh_selection(owner, SelectionUpdate::Force);
+        }
         if (tag_name == "form"_str && !in_template())
             form_ = id;
         if (tag_name == "template"_str)
             inert_.push(NodeId(id));
-        if (collect_styles_ && !in_template() && among(tag_name, {"title"_str, "style"_str, "link"_str}))
+        if (collect_styles_ && !in_template() && tag_name == "link"_str)
             metadata_nodes_.insert(usize(id));
 
         skip_newline_ = tag_name == "pre"_str || tag_name == "listing"_str;
@@ -1496,33 +1610,48 @@ class TreeBuilder {
         insert_text(value, foster);
     }
 
+    void observe(NodeId target, ParserObservation direct, ParserObservation subtree) {
+        if (direct.child_list || direct.character_data || subtree.child_list || subtree.character_data)
+            observed_.insert(NodeId(target), Observations { direct, subtree });
+        else
+            observed_.remove(target);
+    }
+    auto take_mutations() -> Vec<ParserMutation> {
+        old_text_bytes_ = {};
+        return rstd::exchange(mutations_, Vec<ParserMutation>{});
+    }
+
     auto paused() const -> bool { return script_ != no_node; }
 
-    auto publish() -> Result<NodeId, Error> {
-        if (!paused()) {
+    auto publish(bool boundary = false) -> Result<NodeId, Error> {
+        if (!paused() && !boundary) {
             finish_text_element();
             if (!fragment_ && body_ == no_node)
                 start_body();
+            pop_to(usize());
         }
         if (!within_limits())
             return Err(failure());
         auto &tree = result_.tree;
-        for (auto id : inert_) {
-            if (tree.nodes().len() >= max_nodes)
-                return Err(Error::Limit);
-            if (tree.ensure_template_contents(id, true) == no_node)
-                return Err(Error::InvalidInput);
+        if (!boundary || !in_template()) {
+            auto inert = rstd::exchange(inert_, Vec<NodeId>{});
+            for (auto id : inert) {
+                if (tree.nodes().len() >= max_nodes)
+                    return Err(Error::Limit);
+                if (tree.ensure_template_contents(id, true) == no_node)
+                    return Err(Error::InvalidInput);
+            }
         }
-        inert_.clear();
         if (tree.has_selected_content()) {
             auto pending = no_node;
-            if (paused()) {
+            if (paused() || boundary) {
                 for (auto open : stack_)
                     if (tree.option_select(open) != no_node)
                         pending = open;
             }
-            if (auto cloned = result_.refresh_selected_content(tree.root(), max_nodes, {}, false, {}, pending); !cloned)
-                return Err(cloned.unwrap_err());
+            refresh_selection(tree.root(), SelectionUpdate::Changed, pending);
+            if (failure_)
+                return Err(failure());
         }
         // Foster parenting may have changed the relative order of these sheets.
         if (!metadata_nodes_.is_empty()) {
@@ -1571,6 +1700,8 @@ auto pump(TreeBuilder &builder, Tokenizer &tokenizer) -> Result<NodeId, Error> {
         case TokenKind::Text:
             builder.text(value);
             break;
+        case TokenKind::Boundary:
+            return builder.publish(true);
         case TokenKind::Eof:
             return builder.publish();
         }
@@ -1595,18 +1726,53 @@ auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options =
 struct DocumentParser::State {
     TreeBuilder builder;
     String input, pending;
-    Box<Tokenizer> tokenizer;
-    usize total, copied{}, scripts{};
+    Tokenizer::Context context;
+    usize offset, total, consumed{}, copied{}, scripts{};
+    NodeId blocked { no_node };
     bool paused{}, done{};
 
     State(HtmlDocument &document, String source, ParseOptions options)
         : builder(document, None(), options, ""_str, true, options.scripting), input(rstd::move(source)),
-          tokenizer(Box<Tokenizer>::make(input.as_str())), total(input.len()) {}
+          offset(Tokenizer(input.as_str()).position()), total(input.len()) {}
+
+    auto next(ref<str> source, bool final) -> Result<NodeId, Error> {
+        Tokenizer tokenizer(source, rstd::move(context), final);
+        auto result = pump(builder, tokenizer);
+        context = tokenizer.release();
+        consumed = tokenizer.position();
+        if (result && *result != no_node && ++scripts > usize(1024))
+            return Err(Error::Limit);
+        return result;
+    }
+
+    auto enqueue(ref<str> markup) -> Result<empty, Error> {
+        if (done || !paused)
+            return Err(Error::InvalidInput);
+        if (size(markup) > max_input - total)
+            return Err(Error::Limit);
+        total += size(markup);
+        pending.push_str(markup);
+        return Ok(empty{});
+    }
+
+    // Unfinished tokens can cross both a write boundary and the insertion point.
+    auto join(ref<str> tail) -> Result<String, Error> {
+        copied += pending.len() + size(tail);
+        if (copied > max_input * usize(4))
+            return Err(Error::Limit);
+        pending.push_str(tail);
+        return Ok(rstd::exchange(pending, String{}));
+    }
 };
 
 DocumentParser::DocumentParser(HtmlDocument &document, String input, ParseOptions options)
     : state_(Box<State>::make(document, rstd::move(input), options)) {}
 DocumentParser::~DocumentParser() = default;
+
+void DocumentParser::observe(NodeId target, ParserObservation direct, ParserObservation subtree) {
+    state_->builder.observe(target, direct, subtree);
+}
+auto DocumentParser::take_mutations() -> Vec<ParserMutation> { return state_->builder.take_mutations(); }
 
 auto DocumentParser::advance() -> Result<NodeId, Error> {
     auto &state = *state_;
@@ -1616,33 +1782,54 @@ auto DocumentParser::advance() -> Result<NodeId, Error> {
     if (state.total > max_input)
         return Err(Error::Limit);
     if (!state.pending.is_empty()) {
-        const auto tail = cut(state.input.as_str(), state.tokenizer->position(), state.input.len());
-        state.copied += size(tail);
-        if (state.copied > max_input * usize(4))
-            return Err(Error::Limit);
-        state.pending.push_str(tail);
-        state.input = rstd::move(state.pending);
-        state.pending = String{};
-        state.tokenizer = Box<Tokenizer>::make(state.input.as_str(), false);
+        auto combined = state.join(cut(state.input.as_str(), state.offset, state.input.len()));
+        if (!combined)
+            return Err(combined.unwrap_err());
+        state.input = rstd::move(combined).unwrap();
+        state.offset = {};
     }
-    auto next = pump(state.builder, *state.tokenizer);
+    if (state.blocked != no_node) {
+        state.done = false;
+        return Ok(rstd::exchange(state.blocked, no_node));
+    }
+    auto next = state.next(cut(state.input.as_str(), state.offset, state.input.len()), true);
     if (!next)
         return Err(next.unwrap_err());
-    const auto script = *next;
-    if (script != no_node && ++state.scripts > usize(1024))
-        return Err(Error::Limit);
-    state.paused = script != no_node;
+    state.offset += state.consumed;
+    state.paused = *next != no_node;
     state.done = !state.paused;
-    return Ok(NodeId(script));
+    return next;
 }
 
-auto DocumentParser::write(ref<str> markup) -> bool {
+auto DocumentParser::write(ref<str> markup) -> bool { return state_->enqueue(markup).is_ok(); }
+
+auto DocumentParser::write(ref<str> markup, ref<InsertedScript> execute) -> Result<empty, Error> {
     auto &state = *state_;
-    if (state.done || !state.paused || size(markup) > max_input - state.total)
-        return false;
-    state.total += size(markup);
-    state.pending.push_str(markup);
-    return true;
+    auto queued = state.enqueue(markup);
+    if (!queued || state.blocked != no_node)
+        return queued;
+    auto joined = state.join(""_str);
+    if (!joined)
+        return Err(joined.unwrap_err());
+    auto chunk = rstd::move(joined).unwrap();
+    while (!chunk.is_empty()) {
+        // Keep the unread suffix alive while an inserted script can reenter write().
+        auto script = state.next(chunk.as_str(), false);
+        if (!script)
+            return Err(script.unwrap_err());
+        auto tail = cut(chunk.as_str(), state.consumed, chunk.len());
+        if (*script != no_node && !(*execute)(*script))
+            state.blocked = *script;
+        if (*script == no_node || state.blocked != no_node || tail->is_empty()) {
+            state.pending.push_str(tail);
+            break;
+        }
+        auto next = state.join(tail);
+        if (!next)
+            return Err(next.unwrap_err());
+        chunk = rstd::move(next).unwrap();
+    }
+    return Ok(empty{});
 }
 
 auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeId {
@@ -1673,12 +1860,19 @@ auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeI
 }
 
 auto HtmlDocument::create_element(ref<str> name, NodeId document, Namespace ns, bool preserve_case) -> NodeId {
-    if (ns != Namespace::Html || !tree.is_html_document(document))
-        return tree.create_element(name, ContentRole::Normal, document, ns);
-    const auto normalized = preserve_case ? String::make(name) : lower_name(name);
-    const auto id = tree.create_element(normalized.as_str(), role_for(normalized.as_str()), document);
-    if (normalized.as_str() == "canvas"_str)
+    if (ns != Namespace::Html || preserve_case || !tree.is_html_document(document))
+        return create_element_ns({ ns, name }, document);
+    const auto lower = lower_name(name);
+    return create_element_ns({ ns, lower.as_str() }, document);
+}
+
+auto HtmlDocument::create_element_ns(QualifiedName name, NodeId document) -> NodeId {
+    const auto role = name.ns == Namespace::Html ? role_for(name.local) : ContentRole::Normal;
+    const auto id = tree.create_element_ns(name, role, document);
+    if (name.ns == Namespace::Html && name.local == "canvas"_str)
         update_element(tree, id);
+    if (name.ns == Namespace::Html && name.local == "script"_str)
+        tree.set_pending_script(id, true);
     return id;
 }
 
@@ -1796,8 +1990,10 @@ auto omit_from_selection(const Node &item) -> bool {
     return item.is_html() && among(name, { "script"_str, "iframe"_str, "frame"_str, "embed"_str, "object"_str });
 }
 
-auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep, bool selection = false) -> NodeId {
-    auto document = &target == &source ? source.node(root).document : target.root();
+auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep, bool selection = false,
+                  NodeId document = no_node) -> NodeId {
+    if (document == no_node)
+        document = &target == &source ? source.node(root).document : target.root();
     auto copy = [&](NodeId id) {
         const auto &node = source.node(id);
         if (node.kind == NodeKind::Document) {
@@ -1817,10 +2013,12 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             return target.create_comment(node.text.as_str(), document);
         if (node.kind == NodeKind::ProcessingInstruction)
             return target.create_processing_instruction(node.name.as_str(), node.text.as_str(), document);
-        const auto result = target.create_element(node.name.as_str(), node.role, document, node.ns);
+        const auto result = target.create_element_ns(node.element_name(), node.role, document);
         // Appending to the same document can move the node storage.
         for (const auto &attr : source.node(id).attributes)
             target.set_attribute_ns(result, attr.namespace_uri(), attr.name.as_str(), attr.value.as_str());
+        if (source.node(id).pending_script)
+            target.set_pending_script(result, true);
         if (const auto &value = source.node(id).control_value)
             target.set_control_value(result, value->as_str());
         if (const auto &checked = source.node(id).control_checked)
@@ -1873,7 +2071,7 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
 }
 } // namespace
 
-auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim, bool force,
+auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim, SelectionUpdate mode,
                                             Option<ref<ContentReplaced>> replaced, NodeId pending_option) -> Result<empty, Error> {
     if (!tree.contains(root))
         return Err(Error::InvalidInput);
@@ -1889,10 +2087,13 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
         if (!item.is_html() || item.name.as_str() != "selectedcontent"_str)
             continue;
         const auto owner = tree.selected_content_select(*id);
-        if (owner == no_node || tree.attribute(owner, "multiple"_str)) {
+        if (owner == no_node) {
             selected_contents_.remove(*id);
             continue;
         }
+        if (tree.attribute(owner, "multiple"_str) &&
+            (mode != SelectionUpdate::FinishMultiple || root != owner || tree.selected_option(owner) != no_node))
+            continue;
         if (owner != last_owner) {
             last_owner = owner;
             option = tree.selected_option(owner);
@@ -1900,7 +2101,7 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
         if (option != no_node && option == pending_option)
             continue;
         Selection next { tree.handle(*id), tree.handle(owner), tree.handle(option) };
-        if (auto previous = selected_contents_.get(*id); !force && previous && **previous == next)
+        if (auto previous = selected_contents_.get(*id); mode != SelectionUpdate::Force && previous && **previous == next)
             continue;
         if (option != no_node) {
             auto nodes = tree.subtree(option, true);
@@ -1951,8 +2152,11 @@ auto HtmlDocument::parse_document(ref<str> markup, usize limit, Option<ref<Recla
     return Ok(copy_subtree(tree, parsed->tree, parsed->tree.root(), true));
 }
 
-auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
-    if (!tree.contains(id) || tree.node(id).host != no_node)
+auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim, NodeId document)
+    -> Result<NodeId, Error> {
+    if (!tree.contains(id) || tree.node(id).host != no_node ||
+        (document != no_node && (!tree.contains(document) || tree.node(document).kind != NodeKind::Document ||
+                                 tree.node(id).kind == NodeKind::Document)))
         return Err(Error::InvalidInput);
     auto walk = tree.subtree(id, true);
     usize count {};
@@ -1964,9 +2168,9 @@ auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Recl
     }
     if (tree.node_count() > limit - count && reclaim)
         (**reclaim)();
-    if (tree.node_count() > limit - count || !tree.contains(id))
+    if (tree.node_count() > limit - count || !tree.contains(id) || (document != no_node && !tree.contains(document)))
         return Err(Error::Limit);
-    return Ok(copy_subtree(tree, tree, id, deep));
+    return Ok(copy_subtree(tree, tree, id, deep, false, document));
 }
 
 auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim, NodeId context_id)
@@ -1999,6 +2203,11 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
 }
 
 namespace {
+auto serialized_element_name(const Node &node) -> ref<str> {
+    return node.is_html() || node.ns == Namespace::Svg || node.ns == Namespace::MathML
+        ? node.name.as_str() : node.qualified_name();
+}
+
 auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> String {
     String out;
     struct Frame {
@@ -2032,7 +2241,7 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> S
                 escape_markup(out, item.text.as_str(), false);
         } else if (item.kind == NodeKind::Element) {
             out.push_ascii('<');
-            out.push_str(item.name.as_str());
+            out.push_str(serialized_element_name(item));
             for (const auto &attr : item.attributes) {
                 out.push_ascii(' ');
                 out.push_str(attr.name.as_str());
@@ -2059,7 +2268,7 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer) -> S
         }
         if (outer || frame.id != id) {
             out.push_str("</"_str);
-            out.push_str(node.name.as_str());
+            out.push_str(serialized_element_name(node));
             out.push_ascii('>');
         }
         path.pop_back();

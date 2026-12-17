@@ -23,6 +23,88 @@ auto namespace_from_uri(ref<str> uri) -> Option<Namespace> {
     return None();
 }
 
+namespace {
+auto name_part(ref<str> name, bool attribute = false) -> bool {
+    if (name->is_empty())
+        return false;
+    for (auto c : name->as_bytes())
+        if (c == u8(0) || c == u8(' ') || c == u8(9) || c == u8(10) || c == u8(12) || c == u8(13) ||
+            c == u8('/') || c == u8('>') || (attribute && c == u8('=')))
+            return false;
+    return true;
+}
+
+auto ascii_case(ref<str> name, bool upper) -> String {
+    String result;
+    auto chars = name->chars();
+    while (auto ch = chars.next()) {
+        auto c = ch->to_primitive();
+        if (upper && c >= 'a' && c <= 'z')
+            c -= 'a' - 'A';
+        else if (!upper && c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+        result.push(char32_t(c));
+    }
+    return result;
+}
+} // namespace
+
+auto valid_element_name(ref<str> name) -> bool {
+    if (name->is_empty())
+        return false;
+    const auto first = name[usize()];
+    if (rstd::ascii::is_alpha(first))
+        return name_part(name);
+    if (first != u8(':') && first != u8('_') && first < u8(128))
+        return false;
+    for (auto c : name->as_bytes())
+        if (c < u8(128) && !rstd::ascii::is_alnum(c) && c != u8('-') && c != u8('.') && c != u8(':') && c != u8('_'))
+            return false;
+    return true;
+}
+
+auto parse_qualified_name(ref<str> uri, ref<str> name, NameKind kind) -> Result<QualifiedName, NameError> {
+    auto prefix = ""_str;
+    auto local = name;
+    if (auto parts = name.split_once(":"_str)) {
+        prefix = parts->get<0>();
+        local = parts->get<1>();
+        if (!name_part(prefix))
+            return Err(NameError::InvalidCharacter);
+    }
+    if (kind == NameKind::Element ? !valid_element_name(local) : !name_part(local, true))
+        return Err(NameError::InvalidCharacter);
+    auto ns = namespace_from_uri(uri);
+    if ((!prefix->is_empty() && uri->is_empty()) ||
+        (prefix == "xml"_str && uri != namespace_uri(Namespace::Xml)) ||
+        ((name == "xmlns"_str || prefix == "xmlns"_str) != (uri == namespace_uri(Namespace::Xmlns))))
+        return Err(NameError::Namespace);
+    return Ok(QualifiedName{ns ? *ns : Namespace::None, local, prefix, ns ? ""_str : uri});
+}
+
+auto Node::namespace_uri() const -> ref<str> {
+    return ns == Namespace::None && element_namespace ? (*element_namespace)->uri.as_str() : veccss::namespace_uri(ns);
+}
+
+auto Node::qualified_name() const -> ref<str> {
+    return element_namespace && (*element_namespace)->prefix_length != usize()
+        ? (*element_namespace)->qualified.as_str() : name.as_str();
+}
+
+auto Node::prefix() const -> ref<str> {
+    if (!element_namespace)
+        return ""_str;
+    return (*element_namespace)->qualified.as_str().get(usize(), (*element_namespace)->prefix_length).unwrap();
+}
+
+auto Node::element_name() const -> QualifiedName {
+    return { ns, name.as_str(), prefix(), ns == Namespace::None ? namespace_uri() : ""_str };
+}
+
+auto Node::same_element_type(const Node &other) const -> bool {
+    return ns == other.ns && name == other.name && (ns != Namespace::None || namespace_uri() == other.namespace_uri());
+}
+
 auto Attribute::namespace_uri() const -> ref<str> {
     return custom_uri ? (*custom_uri)->as_str() : veccss::namespace_uri(ns);
 }
@@ -74,6 +156,33 @@ auto Document::names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool {
 
 auto Document::matches_name(NodeId id, ref<str> name) const -> bool {
     return node(id).kind == NodeKind::Element && names_equal(id, node(id).name.as_str(), name);
+}
+
+auto Document::tag_name(NodeId id) const -> String {
+    const auto &item = node(id);
+    const auto name = item.qualified_name();
+    return item.is_html() && is_html_document(id) ? ascii_case(name, true) : String::make(name);
+}
+
+auto Document::elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> uri) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    const bool html = !uri && is_html_document(root);
+    const auto lower = html ? ascii_case(name, false) : String{};
+    auto walk = subtree(root);
+    while (auto id = walk.next()) {
+        const auto &item = node(*id);
+        if (*id == root || item.kind != NodeKind::Element)
+            continue;
+        if (uri) {
+            if ((*uri != "*"_str && *uri != item.namespace_uri()) ||
+                (name != "*"_str && name != item.name.as_str()))
+                continue;
+        } else if (name != "*"_str && item.qualified_name() != (html && item.is_html() ? lower.as_str() : name)) {
+            continue;
+        }
+        result.push(NodeId(*id));
+    }
+    return result;
 }
 
 auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
@@ -179,6 +288,8 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         for (auto i = start; i < free_.len(); ++i) {
             option_texts_.remove(free_[i]);
             auto &slot = nodes_[usize(free_[i])];
+            if (slot.pending_script)
+                --pending_scripts_;
             slot = Node { .kind = NodeKind::Vacant, .generation = slot.generation + 1 };
         }
     }
@@ -187,6 +298,17 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
             if (item.control_selection && *item.control_selection != no_node && !contains(*item.control_selection))
                 item.control_selection = None();
     return free_.len() - before;
+}
+
+void Document::set_pending_script(NodeId script, bool pending) {
+    auto &item = nodes_[usize(script)];
+    if (!item.is_html() || item.name.as_str() != "script"_str || item.pending_script == pending)
+        return;
+    item.pending_script = pending;
+    if (pending)
+        ++pending_scripts_;
+    else
+        --pending_scripts_;
 }
 
 auto Document::append(NodeId parent, Node value) -> NodeId {
@@ -241,6 +363,20 @@ auto Document::create_processing_instruction(ref<str> target, ref<str> data, Nod
 
 auto Document::create_element(ref<str> name, ContentRole role, NodeId document, Namespace ns) -> NodeId {
     return append(no_node, { .kind = NodeKind::Element, .ns = ns, .document = document, .name = String::make(name), .role = role });
+}
+
+auto Document::create_element_ns(QualifiedName name, ContentRole role, NodeId document) -> NodeId {
+    if (name.prefix->is_empty() && name.custom_uri->is_empty())
+        return create_element(name.local, role, document, name.ns);
+    Node item { .kind = NodeKind::Element, .ns = name.ns, .document = document, .name = String::make(name.local), .role = role };
+    ElementNamespace binding { String::make(name.custom_uri), {}, name.prefix->len() };
+    if (!name.prefix->is_empty()) {
+        binding.qualified.push_str(name.prefix);
+        binding.qualified.push_ascii(':');
+        binding.qualified.push_str(name.local);
+    }
+    item.element_namespace = Some(Box<ElementNamespace>::make(rstd::move(binding)));
+    return append(no_node, rstd::move(item));
 }
 
 auto Document::create_text(ref<str> text, NodeId document) -> NodeId {
@@ -309,12 +445,12 @@ void Document::adopt(NodeId id, NodeId document) {
         nodes_[usize(*child)].document = document;
 }
 
-void Document::reparent(NodeId parent, NodeId child, NodeId reference) {
+void Document::reparent(NodeId parent, NodeId child, NodeId reference, bool moving) {
     if (child == reference)
         return;
     const auto previous = node(child).parent;
     if (previous != no_node)
-        remove_child(previous, child);
+        detach_child(previous, child, moving);
     adopt(child, node(parent).document);
     auto &children = nodes_[usize(parent)].children;
     if (reference == no_node)
@@ -331,23 +467,37 @@ void Document::reparent(NodeId parent, NodeId child, NodeId reference) {
 }
 
 auto Document::pre_insert(NodeId parent, NodeId child, NodeId reference) -> Result<empty, InsertionError> {
-    return insert_nodes(parent, child, reference, false);
+    return insert_nodes(parent, child, reference, Insertion::Insert);
 }
 
 auto Document::replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError> {
-    return insert_nodes(parent, child, old, true);
+    return insert_nodes(parent, child, old, Insertion::Replace);
 }
 
-auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool replacing) -> Result<empty, InsertionError> {
-    if (!contains(parent) || !contains(child) || host_including_contains(child, parent))
+auto Document::replace_children(NodeId parent, NodeId child) -> Result<empty, InsertionError> {
+    return insert_nodes(parent, child, no_node, Insertion::ReplaceAll);
+}
+
+auto Document::validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode) const
+    -> Result<empty, InsertionError> {
+    if (!contains(parent))
         return Err(InsertionError::Hierarchy);
     const auto target = node(parent).kind;
     if (target != NodeKind::Document && target != NodeKind::Element && target != NodeKind::DocumentFragment)
         return Err(InsertionError::Hierarchy);
+    if (mode == Insertion::ReplaceAll && child == no_node)
+        return Ok(empty {});
+    if (!contains(child) || host_including_contains(child, parent))
+        return Err(InsertionError::Hierarchy);
+    if (mode == Insertion::Move && tree_root(child, true) != tree_root(parent, true))
+        return Err(InsertionError::Hierarchy);
+    const bool replacing = mode == Insertion::Replace;
     if ((replacing || reference != no_node) && (!contains(reference) || node(reference).parent != parent))
         return Err(InsertionError::NotFound);
     const auto kind = node(child).kind;
     if (kind == NodeKind::Document || (kind == NodeKind::DocumentType && target != NodeKind::Document))
+        return Err(InsertionError::Hierarchy);
+    if (mode == Insertion::Move && kind != NodeKind::Element && !node(child).is_character_data())
         return Err(InsertionError::Hierarchy);
     const bool fragment = kind == NodeKind::DocumentFragment;
     bool element = kind == NodeKind::Element;
@@ -363,7 +513,7 @@ auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool 
         }
     }
     const bool doctype = kind == NodeKind::DocumentType;
-    if (target == NodeKind::Document && (element || doctype)) {
+    if (mode != Insertion::ReplaceAll && target == NodeKind::Document && (element || doctype)) {
         bool before = true;
         for (auto sibling : node(parent).children) {
             if (sibling == reference) {
@@ -377,9 +527,21 @@ auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool 
                 return Err(InsertionError::Hierarchy);
         }
     }
+    return Ok(empty {});
+}
+
+auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, Insertion mode) -> Result<empty, InsertionError> {
+    if (auto valid = validate_insertion(parent, child, reference, mode); !valid)
+        return Err(valid.unwrap_err());
+    const bool replacing = mode == Insertion::Replace;
     if (replacing && child == reference)
         return Ok(empty {});
-    if (fragment) {
+    if (mode == Insertion::ReplaceAll) {
+        detach_children(parent);
+        if (child == no_node)
+            return Ok(empty {});
+    }
+    if (node(child).kind == NodeKind::DocumentFragment) {
         const auto moved = rstd::move(nodes_[usize(child)].children);
         for (auto item : moved) {
             nodes_[usize(item)].parent = no_node;
@@ -412,15 +574,21 @@ auto Document::append_child(NodeId parent, NodeId child) -> bool {
 }
 
 auto Document::remove_child(NodeId parent, NodeId child) -> bool {
+    return detach_child(parent, child, false);
+}
+
+auto Document::detach_child(NodeId parent, NodeId child, bool moving) -> bool {
     if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || node(child).parent != parent)
         return false;
     auto &children = nodes_[usize(parent)].children;
     for (usize i {}; i < children.len(); ++i) {
         if (children[i] != child)
             continue;
-        options_removed(parent, child);
+        if (!moving) {
+            options_removed(parent, child);
+            clear_top_layer(child);
+        }
         children.remove(i);
-        clear_top_layer(child);
         nodes_[usize(child)].parent = no_node;
         update_text_controls(parent);
         return true;
@@ -474,22 +642,26 @@ auto Document::append_text_data(NodeId text, ref<str> value) -> bool {
     return true;
 }
 
+void Document::detach_children(NodeId parent) {
+    auto &children = nodes_[usize(parent)].children;
+    for (auto child : children) {
+        options_removed(parent, child);
+        clear_top_layer(child);
+        nodes_[usize(child)].parent = no_node;
+    }
+    children.clear();
+    update_text_controls(parent);
+}
+
 void Document::set_text_content(NodeId id, ref<str> text) {
     auto &target = nodes_[usize(id)];
     if (target.is_character_data()) {
         target.text = String::make(text);
         update_text_controls(target.parent);
     } else if (target.kind == NodeKind::Element || target.kind == NodeKind::DocumentFragment) {
-        for (auto child : target.children) {
-            options_removed(id, child);
-            clear_top_layer(child);
-            nodes_[usize(child)].parent = no_node;
-        }
-        target.children.clear();
+        detach_children(id);
         if (!text->is_empty())
             append_text(id, text);
-        else
-            update_text_controls(id);
     }
 }
 
@@ -673,7 +845,7 @@ auto Document::form_owner(NodeId id) const -> NodeId {
             return no_node;
         auto cursor = subtree(tree_root(id));
         while (auto candidate = cursor.next()) {
-            if (auto name = attribute(*candidate, "id"_str); name && *name == *form)
+            if (auto name = unqualified_attribute(*candidate, "id"_str); name && *name == *form)
                 return node(*candidate).is_html() && node(*candidate).name.as_str() == "form"_str ? *candidate : no_node;
         }
         return no_node;
@@ -792,6 +964,11 @@ void Document::reconcile_inserted(NodeId id) {
         if (owner == no_node || owner == id || host_including_contains(id, owner))
             continue;
         auto &current = nodes_[usize(owner)].control_selection;
+        if (auto selected = nodes_[usize(*item)].detached_selected.take()) {
+            if (*selected)
+                current = Some(NodeId(*item));
+            continue;
+        }
         if (current && (*current == no_node || attribute(*item, "selected"_str)))
             current = None();
     }
@@ -907,10 +1084,26 @@ auto Document::set_selected_option(NodeId id, NodeId option) -> bool {
     return true;
 }
 
-auto Document::set_option_selected(NodeId option, bool selected) -> bool {
-    const auto owner = option_select(option);
-    if (owner == no_node)
+auto Document::option_selected(NodeId option) const -> bool {
+    if (!contains(option) || !is_option(node(option)))
         return false;
+    const auto owner = option_select(option);
+    if (owner != no_node)
+        return selected_option(owner) == option;
+    if (const auto &selected = node(option).detached_selected)
+        return *selected;
+    return attribute(option, "selected"_str).is_some();
+}
+
+auto Document::set_option_selected(NodeId option, bool selected) -> bool {
+    if (!contains(option) || !is_option(node(option)))
+        return false;
+    const auto owner = option_select(option);
+    if (owner == no_node) {
+        nodes_[usize(option)].detached_selected = Some(bool(selected));
+        selection_changed_ = true;
+        return true;
+    }
     if ((selected_option(owner) == option) == selected)
         return true;
     if (selected)
@@ -921,6 +1114,63 @@ auto Document::set_option_selected(NodeId option, bool selected) -> bool {
             if (!control_disabled(item))
                 return set_selected_option(owner, item);
     return set_selected_option(owner, no_node);
+}
+
+auto Document::move_before(NodeId parent, NodeId child, NodeId reference) -> Result<Vec<NodeId>, InsertionError> {
+    if (child == reference && contains(child) && node(child).parent != no_node) {
+        reference = no_node;
+        const auto &siblings = node(node(child).parent).children;
+        for (usize i { 1 }; i < siblings.len(); ++i)
+            if (siblings[i - usize(1)] == child) {
+                reference = siblings[i];
+                break;
+            }
+    }
+    if (auto valid = validate_insertion(parent, child, reference, Insertion::Move); !valid)
+        return Err(valid.unwrap_err());
+    const auto old_owner = containing_select(node(child).parent);
+    const auto new_owner = containing_select(parent);
+    const auto old_choice = old_owner != no_node ? selected_option(old_owner) : no_node;
+    const auto new_choice = old_owner == new_owner ? old_choice :
+                            new_owner != no_node ? selected_option(new_owner) : no_node;
+    bool moving_options {};
+    struct Target {
+        NodeId id, owner;
+    };
+    Vec<Target> targets;
+    if (old_owner != no_node || new_owner != no_node || has_selected_content_) {
+        auto walk = subtree(child);
+        while (auto item = walk.next()) {
+            const auto &element = node(*item);
+            if (is_option(element) && option_select(*item) == old_owner) {
+                const bool selected = old_owner == no_node ? option_selected(*item) : *item == old_choice;
+                nodes_[usize(*item)].detached_selected = Some(bool(selected));
+                moving_options = true;
+                selection_changed_ = true;
+            }
+            if (has_selected_content_ && element.is_html() && element.name.as_str() == "selectedcontent"_str)
+                targets.push({ *item, selected_content_select(*item) });
+        }
+    }
+    // An implicit first option stays selected when an unselected option moves before it.
+    if (moving_options && new_choice != no_node)
+        nodes_[usize(new_owner)].control_selection = Some(NodeId(new_choice));
+    reparent(parent, child, reference, true);
+    if (old_choice != no_node && option_select(old_choice) != old_owner)
+        nodes_[usize(old_owner)].control_selection = None();
+    Vec<NodeId> updates;
+    if (has_selected_content_) {
+        if (moving_options && old_owner != no_node && selected_option(old_owner) != old_choice)
+            updates.push(NodeId(old_owner));
+        if (moving_options && new_owner != no_node && old_owner != new_owner && selected_option(new_owner) != new_choice)
+            updates.push(NodeId(new_owner));
+        for (auto target : targets) {
+            const auto owner = selected_content_select(target.id);
+            if (owner != no_node && owner != target.owner)
+                updates.push(NodeId(owner));
+        }
+    }
+    return Ok(rstd::move(updates));
 }
 
 auto Document::option_text(NodeId option) const -> ref<str> {

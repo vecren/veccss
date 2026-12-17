@@ -24,6 +24,7 @@ struct HtmlDocument {
 
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
     auto create_element(ref<str> name, NodeId document = 0, Namespace ns = Namespace::Html, bool preserve_case = false) -> NodeId;
+    auto create_element_ns(QualifiedName name, NodeId document = 0) -> NodeId;
     auto parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto create_html_document(Option<ref<str>> title, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
@@ -32,9 +33,16 @@ struct HtmlDocument {
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
-    auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
+    auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {},
+                    NodeId document = no_node) -> Result<NodeId, Error>;
+    enum class SelectionUpdate { Changed, Force, FinishMultiple };
+    auto refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim, SelectionUpdate mode,
+                                  Option<ref<ContentReplaced>> replaced, NodeId pending_option) -> Result<empty, Error>;
     auto refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim = {}, bool force = false,
-                                  Option<ref<ContentReplaced>> replaced = {}, NodeId pending_option = no_node) -> Result<empty, Error>;
+                                  Option<ref<ContentReplaced>> replaced = {}, NodeId pending_option = no_node) -> Result<empty, Error> {
+        return refresh_selected_content(root, limit, reclaim, force ? SelectionUpdate::Force : SelectionUpdate::Changed,
+                                        replaced, pending_option);
+    }
     auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}, NodeId context_id = no_node) -> Result<empty, Error>;
     auto inner_html(NodeId id) const -> String;
     auto outer_html(NodeId id) const -> String;
@@ -59,8 +67,18 @@ struct ParseOptions {
     Namespace context_namespace { Namespace::Html };
     CompatibilityMode context_mode { CompatibilityMode::NoQuirks };
 };
+struct ParserObservation {
+    bool child_list {}, character_data {}, old_text {};
+};
+struct ParserMutation {
+    NodeId target, previous { no_node }, next { no_node };
+    Vec<NodeId> observed, added, removed;
+    bool character_data {};
+    Option<String> previous_text;
+};
+
 // The document must be fresh and outlive the parser. A pause exposes a closed script.
-// Writes at that insertion point precede the unread input on the next advance.
+// An inserted script may write again. Returning false queues it for the next advance.
 class DocumentParser {
     struct State;
     Box<State> state_;
@@ -69,7 +87,12 @@ class DocumentParser {
     DocumentParser(HtmlDocument &document, String input, ParseOptions options = {});
     ~DocumentParser();
     auto advance() -> Result<NodeId, Error>;
+    void observe(NodeId target, ParserObservation direct, ParserObservation subtree);
+    auto take_mutations() -> Vec<ParserMutation>;
+    // Without an executor, defer the inserted input until advance().
     auto write(ref<str> markup) -> bool;
+    using InsertedScript = dyn<rstd::Fn<bool(NodeId)>>;
+    auto write(ref<str> markup, ref<InsertedScript> execute) -> Result<empty, Error>;
 };
 
 auto parse(ref<str> input, ParseOptions options = {}) -> Result<HtmlDocument, Error>;
