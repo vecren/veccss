@@ -508,9 +508,10 @@ void Document::set_pending_script(NodeId script, bool pending) {
     if (!item.is_html() || item.name.as_str() != "script"_str || item.pending_script == pending)
         return;
     item.pending_script = pending;
-    if (pending)
+    if (pending) {
+        item.force_async = !attribute(script, "async"_str);
         ++pending_scripts_;
-    else
+    } else
         --pending_scripts_;
 }
 
@@ -1345,6 +1346,8 @@ void Document::attribute_changed(NodeId id, ref<str> name) {
                                (slots_.contains_key(id) && names_equal(id, name, "name"_str))))
         slots_dirty_ = true;
     auto &item = nodes_[usize(id)];
+    if (item.force_async && names_equal(id, name, "async"_str) && attribute(id, "async"_str))
+        item.force_async = false;
     if (is_option(item) && names_equal(name, "selected"_str)) {
         if (const auto owner = option_select(id); owner != no_node) {
             auto &selection = nodes_[usize(owner)].control_selection;

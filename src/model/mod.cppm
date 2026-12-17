@@ -135,6 +135,7 @@ struct Node {
     bool dirty_checked {};
     bool form_associated {};
     bool pending_script {};
+    bool force_async {};
     Option<NodeId> control_selection;
     Option<bool> detached_selected;
     rstd::uint64_t generation {};
@@ -301,6 +302,7 @@ class Document {
     auto containing_select(NodeId id) const -> NodeId;
     auto selected_content_select(NodeId id) const -> NodeId;
     void set_pending_script(NodeId script, bool pending);
+    void clear_force_async(NodeId script) { nodes_[usize(script)].force_async = false; }
     auto has_pending_scripts() const -> bool { return pending_scripts_ != usize(); }
     auto has_selected_content() const -> bool { return has_selected_content_; }
     auto select_options(NodeId id) const -> Vec<NodeId>;
