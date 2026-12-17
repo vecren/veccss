@@ -144,13 +144,13 @@ struct Paragraph {
         add("\n"_str, text_style(style), link);
     }
 
-    void image(const Node &node, const ComputedStyle &style, Scalar width, Link link) {
+    void image(NodeId id, const Node &node, const ComputedStyle &style, Scalar width, Link link) {
         space();
         const auto begin = byte_index(text);
         add("\uFFFC"_str, text_style(style), link);
         const auto height = max(0.0, used(style.height, width, style.font_size, style.font_size));
         const auto advance = max(0.0, used(style.width, width, style.font_size, height));
-        images.push({ { begin, byte_index(text) }, node.resource.as_str(), { advance, height }, style.vertical_align });
+        images.push({ { begin, byte_index(text) }, node.resource.as_str(), { advance, height }, style.vertical_align, id });
     }
 };
 
@@ -227,6 +227,16 @@ class DocumentLayout {
         return index;
     }
 
+    auto place_link(usize occurrence, ref<str> target, Rect bounds) -> bool {
+        if (result_.links_.len() == usize(~Index {}))
+            return false;
+        auto &link = result_.link_occurrences_[occurrence];
+        if (bounds.width > 0 && bounds.height > 0)
+            link.boxes.push(static_cast<Index>(result_.links_.len().to_primitive()));
+        result_.links_.push({ String::make(target), bounds, link.id });
+        return true;
+    }
+
     void append_link_label(LinkLabel &label, NodeId id, NodeId owner, Index depth) const {
         const auto display = style(id).display;
         const auto &node = document_.node(id);
@@ -240,7 +250,7 @@ class DocumentLayout {
             label.pending_space = true;
             return;
         }
-        if (node.role == ContentRole::Image && !node.resource.is_empty()) {
+        if (node.role == ContentRole::Image) {
             if (const auto alt = node.attribute("alt"_str))
                 label.append(*alt);
             return;
@@ -275,13 +285,8 @@ class DocumentLayout {
             bounds.x += origin.x;
             bounds.y += origin.y;
             const auto &range = source.links[usize(link.index)];
-            if (result_.links_.len() == usize(~Index {}))
+            if (!place_link(occurrences[usize(link.index)], range.target, bounds))
                 return Err(Error::Limit);
-            if (bounds.width > 0 && bounds.height > 0) {
-                const auto index = static_cast<Index>(result_.links_.len().to_primitive());
-                result_.link_occurrences_[occurrences[usize(link.index)]].boxes.push(Index(index));
-            }
-            result_.links_.push({ String::make(range.target), bounds, range.id });
         }
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x, origin.y, max(size.width, width), size.height },
@@ -297,7 +302,9 @@ class DocumentLayout {
             auto bounds = image.bounds;
             bounds.x += origin.x;
             bounds.y += origin.y;
-            result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = bounds, .source = String::make(source.images[usize(image.index)].source) });
+            const auto &placed = source.images[usize(image.index)];
+            result_.boxes_.push({ placed.id, bounds });
+            result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = bounds, .source = String::make(placed.source) });
         }
         return Ok(Scalar(size.height));
     }
@@ -316,7 +323,9 @@ class DocumentLayout {
         else if (node.role == ContentRole::LineBreak)
             paragraph.line_break(format, link);
         else if (node.role == ContentRole::Image && !node.resource.is_empty())
-            paragraph.image(node, format, width, link);
+            paragraph.image(id, node, format, width, link);
+        else if (node.role == ContentRole::Image && node.children.is_empty())
+            paragraph.append(node.attribute("alt"_str).unwrap_or(""_str), format, link);
         else
             for (auto child : node.children) {
                 auto visited = inline_content(paragraph, child, width, link, depth + 1);
@@ -419,7 +428,9 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto border = resolve_edges(format.border_width, width, format.font_size);
     const auto padding = resolve_edges(format.padding, width, format.font_size);
     const auto available = max(0.0, width - margin.horizontal() - border.horizontal() - padding.horizontal());
-    const auto content_width = force_width ? available : used(format.width, width, format.font_size, available);
+    auto content_width = force_width ? available : used(format.width, width, format.font_size, available);
+    if (!force_width && format.max_width)
+        content_width = min(content_width, used(*format.max_width, width, format.font_size));
     if (!valid_extent(content_width))
         return Err(Error::Limit);
     const bool auto_left = format.margin.left.unit == LengthUnit::Auto;
@@ -430,6 +441,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto y = origin.y + margin.top;
     const auto box_width = content_width + border.horizontal() + padding.horizontal();
     const Point content { x + border.left + padding.left, y + border.top + padding.top };
+    const auto box = result_.boxes_.len();
+    result_.boxes_.push({ id, {} });
     const auto first_draw = result_.draws_.len();
     const bool has_background = format.background.alpha != 0;
     const bool has_border = format.border_color.alpha && (border.vertical() > 0 || border.horizontal() > 0);
@@ -448,7 +461,10 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         if (painted.is_err())
             return Err(painted.unwrap_err());
     }
+    const bool image = node.role == ContentRole::Image && !node.resource.is_empty();
     auto layout_content = [&]() -> Result<Scalar, Error> {
+        if (image)
+            return Ok(Scalar(format.font_size));
         if (format.display == Display::Table)
             return table(id, content, content_width, link, depth);
         if (node.role != ContentRole::Normal) {
@@ -464,12 +480,21 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (laid_out.is_err())
         return Err(laid_out.unwrap_err());
     // Percentage heights in ordinary flow need a definite containing block height.
-    const auto content_height = format.height.unit == LengthUnit::Percent
-                                    ? laid_out.unwrap()
-                                    : used(format.height, 0, format.font_size, laid_out.unwrap());
+    auto content_height = format.height.unit == LengthUnit::Percent
+                              ? laid_out.unwrap()
+                              : used(format.height, 0, format.font_size, laid_out.unwrap());
+    if (node.role == ContentRole::Image && format.height.unit == LengthUnit::Auto && format.aspect_ratio)
+        content_height = content_width / *format.aspect_ratio;
     if (!valid_extent(content_height))
         return Err(Error::Limit);
     const auto height = content_height + padding.vertical() + border.vertical();
+    result_.boxes_[box].bounds = { x, y, box_width, height };
+    if (image) {
+        const Rect bounds { content.x, content.y, content_width, content_height };
+        result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = bounds, .source = node.resource.clone() });
+        if (link.id != no_node && !place_link(link_index(link.id), link.target, bounds))
+            return Err(Error::Limit);
+    }
     auto index = first_draw;
     if (has_background)
         result_.draws_[index++].bounds = { x + border.left, y + border.top, box_width - border.horizontal(), height - border.vertical() };
@@ -516,7 +541,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
         NodeId id;
         Index column, columns;
         usize row, end_row;
-        usize draw_begin {}, draw_end {}, link_begin {}, link_end {};
+        usize draw_begin {}, draw_end {}, link_begin {}, link_end {}, box_begin {}, box_end {};
         Scalar height {};
     };
     Vec<Cell> cells;
@@ -589,6 +614,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
     for (auto &cell : cells) {
         cell.draw_begin = result_.draws_.len();
         cell.link_begin = result_.links_.len();
+        cell.box_begin = result_.boxes_.len();
         const auto left = edges[usize(cell.column)], right = edges[usize(cell.column + cell.columns)];
         auto measured = block(cell.id, { origin.x + left, 0 }, right - left, link, depth + 1, 1, true);
         if (measured.is_err())
@@ -596,6 +622,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
         cell.height = measured.unwrap();
         cell.draw_end = result_.draws_.len();
         cell.link_end = result_.links_.len();
+        cell.box_end = result_.boxes_.len();
         if (cell.row + usize(1) == cell.end_row)
             heights[cell.row] = max(heights[cell.row], cell.height);
     }
@@ -632,6 +659,9 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
             result_.draws_[i].bounds.y += offset;
         for (auto i = cell.link_begin; i < cell.link_end; ++i)
             result_.links_[i].bounds.y += offset;
+        result_.boxes_[cell.box_begin].bounds.height += growth;
+        for (auto i = cell.box_begin; i < cell.box_end; ++i)
+            result_.boxes_[i].bounds.y += offset;
     }
     return Ok(Scalar(bottom - origin.y));
 }
@@ -646,6 +676,22 @@ auto Layout::link_at(Point point) const -> Option<ref<str>> {
         --i;
         if (links_[i].bounds.contains(point))
             return Some(links_[i].target.as_str());
+    }
+    return None();
+}
+
+auto Layout::bounds(NodeId id) const -> Option<Rect> {
+    for (const auto &box : boxes_)
+        if (box.id == id)
+            return Some(Rect(box.bounds));
+    return None();
+}
+
+auto Layout::hit_test(Point point) const -> Option<NodeId> {
+    for (auto i = boxes_.len(); i != usize();) {
+        const auto &box = boxes_[--i];
+        if (box.bounds.contains(point))
+            return Some(NodeId(box.id));
     }
     return None();
 }

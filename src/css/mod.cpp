@@ -280,6 +280,8 @@ enum class Property {
     BorderColor,
     Width,
     Height,
+    MaxWidth,
+    AspectRatio,
     Indent,
     MarginTop,
     MarginRight,
@@ -333,6 +335,8 @@ constexpr Keyword<Property> properties[] {
     { "border-color"_str, P::BorderColor },
     { "width"_str, P::Width },
     { "height"_str, P::Height },
+    { "max-width"_str, P::MaxWidth },
+    { "aspect-ratio"_str, P::AspectRatio },
     { "text-indent"_str, P::Indent },
     { "margin-top"_str, P::MarginTop },
     { "margin-right"_str, P::MarginRight },
@@ -536,10 +540,25 @@ auto as_border_width(ref<str> value) -> Option<Length> {
         return width;
     return None();
 }
-auto line_factor(ref<str> value) -> Option<Scalar> {
+auto nonnegative_number(ref<str> value) -> Option<Scalar> {
     if (auto amount = numeric(value); amount && amount->length == value->len() && amount->number >= 0)
         return Some(Scalar(amount->number));
     return None();
+}
+auto aspect_ratio(ref<str> value) -> Option<Scalar> {
+    Tokenizer cursor { value };
+    auto width = nonnegative_number(trim(cursor.read_components("/"_str)));
+    if (!width || *width == 0)
+        return None();
+    if (!cursor.take('/'))
+        return width;
+    auto height = nonnegative_number(trim(cursor.read_components(""_str)));
+    if (!height || *height == 0)
+        return None();
+    const auto ratio = *width / *height;
+    if (ratio <= 0 || !rstd::f64(ratio).is_finite())
+        return None();
+    return Some(Scalar(ratio));
 }
 auto sequential_weight(ref<str> value) -> Option<unsigned> {
     if (auto amount = numeric(value); amount && amount->length == value->len() && amount->number >= 1 &&
@@ -618,6 +637,12 @@ auto valid(Property property, ref<str> value) -> bool {
         return length(value, true).is_some();
     case P::Indent:
         return length(value).is_some();
+    case P::AspectRatio:
+        return same_keyword(value, "auto"_str) || aspect_ratio(value).is_some();
+    case P::MaxWidth:
+        if (same_keyword(value, "none"_str))
+            return true;
+        [[fallthrough]];
     case P::Width:
     case P::Height:
     case P::PaddingTop:
@@ -651,7 +676,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::Italic:
         return lookup(value, italic_values).is_some();
     case P::LineHeight: {
-        if (same_keyword(value, "normal"_str) || line_factor(value))
+        if (same_keyword(value, "normal"_str) || nonnegative_number(value))
             return true;
         auto parsed = length(value);
         return parsed && parsed->value >= 0;
@@ -979,6 +1004,12 @@ void copy_property(Property property, ComputedStyle &style, FontAndBorder &metad
     case P::Height:
         style.height = other.height;
         break;
+    case P::MaxWidth:
+        style.max_width = other.max_width;
+        break;
+    case P::AspectRatio:
+        style.aspect_ratio = other.aspect_ratio;
+        break;
     case P::Indent:
         style.text_indent = other.text_indent;
         break;
@@ -1091,6 +1122,12 @@ void set_property(Property property, ComputedStyle &style, FontAndBorder &metada
     case P::Height:
         style.height = dimension();
         break;
+    case P::MaxWidth:
+        style.max_width = same_keyword(value, "none"_str) ? None<Length>() : Some(dimension());
+        break;
+    case P::AspectRatio:
+        style.aspect_ratio = aspect_ratio(value);
+        break;
     case P::Indent:
         style.text_indent = dimension();
         break;
@@ -1172,7 +1209,7 @@ void set_property(Property property, ComputedStyle &style, FontAndBorder &metada
     case P::LineHeight:
         if (same_keyword(value, "normal"_str))
             style.line_height = 0;
-        else if (auto factor = line_factor(value)) {
+        else if (auto factor = nonnegative_number(value)) {
             metadata.line_factor = *factor;
             style.line_height = style.font_size * *factor;
         } else
@@ -1219,6 +1256,21 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin) -> Result<StyleSheet, E
     return Ok(StyleSheet(Box<State>::make(State { origin, parse_rules(css) })));
 }
 
+auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId> {
+    const auto normalized = css::without_comments(selector);
+    const auto selectors = parse_selector_list(normalized ? normalized->as_str() : selector);
+    if (selectors.is_empty())
+        return None();
+    auto cursor = document.subtree(scope);
+    while (auto id = cursor.next()) {
+        if (*id != scope)
+            for (const auto &candidate : selectors)
+                if (matches(candidate, document, *id))
+                    return id;
+    }
+    return None();
+}
+
 auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Result<Vec<ComputedStyle>, Error> {
     Vec<ComputedStyle> styles;
     Vec<FontAndBorder> flags;
@@ -1226,11 +1278,10 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Resul
     ComputedStyle defaults;
     defaults.border_width = { { 3 }, { 3 }, { 3 }, { 3 } };
     const FontAndBorder default_flags;
-    for (usize i {}; i < nodes.len(); ++i) {
-        const auto id = static_cast<NodeId>(i.to_primitive());
-        const auto &node = nodes[i];
-        if (node.parent != no_node && usize(node.parent) >= i)
-            return Err(Error::InvalidInput);
+    styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
+    flags.resize_with(nodes.len(), [] { return FontAndBorder {}; });
+    auto resolve = [&](NodeId id) {
+        const auto &node = document.node(id);
         const auto &parent = node.parent == no_node ? defaults : styles[usize(node.parent)];
         const auto &parent_flags = node.parent == no_node ? default_flags : flags[usize(node.parent)];
         Vec<Declaration> hints, in_line;
@@ -1257,8 +1308,8 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Resul
             }
         }
 
-        ComputedStyle style;
-        FontAndBorder metadata;
+        auto &style = styles[usize(id)];
+        auto &metadata = flags[usize(id)];
         auto apply = [&](Property property) {
             const auto *declaration = winners[static_cast<unsigned>(property)].declaration;
             const auto resolved = declaration ? resolution(declaration->value.as_str()) : Resolution::Unset;
@@ -1293,8 +1344,14 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Resul
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;
-        styles.push(rstd::move(style));
-        flags.push(rstd::move(metadata));
+    };
+    // A moved node keeps its slot even if its new parent was created later.
+    for (usize i {}; i < nodes.len(); ++i) {
+        if (nodes[i].parent != no_node)
+            continue;
+        auto cursor = document.subtree(static_cast<NodeId>(i.to_primitive()));
+        while (auto id = cursor.next())
+            resolve(*id);
     }
     return Ok(rstd::move(styles));
 }

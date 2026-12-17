@@ -28,6 +28,7 @@ struct InlineImage {
     ref<str> source;
     Size size;
     VerticalAlign vertical_align { VerticalAlign::Baseline };
+    NodeId id { no_node };
 };
 struct TextRequest {
     ref<str> text;
@@ -85,6 +86,10 @@ struct LinkOccurrence {
     Vec<Index> boxes; // Indices into Layout::links().
 };
 class Layout {
+    struct Box {
+        NodeId id;
+        Rect bounds;
+    };
     enum class Kind { Fill,
                       Text,
                       Image };
@@ -97,6 +102,7 @@ class Layout {
     };
     Size size_;
     Vec<Draw> draws_;
+    Vec<Box> boxes_;
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
     friend class DocumentLayout;
@@ -108,6 +114,9 @@ class Layout {
         return link_occurrences_.as_slice();
     }
     auto link_at(Point point) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    // Border boxes of block elements and placed images, in document coordinates.
+    auto bounds(NodeId id) const -> Option<Rect>;
+    auto hit_test(Point point) const -> Option<NodeId>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
 };
 

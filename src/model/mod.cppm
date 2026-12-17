@@ -58,6 +58,8 @@ struct Node {
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
 };
 
+class TreeCursor;
+
 class Document {
     Vec<Node> nodes_;
     NameCase names_;
@@ -72,16 +74,39 @@ class Document {
     auto node(NodeId id) const [[clang::lifetimebound]] -> const Node & { return nodes_[usize(id)]; }
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    // Preorder including the start node. Structural changes invalidate the cursor.
+    auto subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
 
     // The parent and target IDs refer to nodes in this document.
+    auto create_element(ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
+    auto create_text(ref<str> text) -> NodeId;
+    auto append_child(NodeId parent, NodeId child) -> bool;
+    auto remove_child(NodeId parent, NodeId child) -> bool;
     auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
     auto append_text(NodeId parent, ref<str> text) -> NodeId;
+    void set_text_content(NodeId node, ref<str> text);
     void set_attribute(NodeId node, ref<str> name, ref<str> value);
     void set_hint(NodeId node, ref<str> css);
     void set_link(NodeId node, ref<str> target);
     void set_resource(NodeId node, ref<str> source);
     void set_list_start(NodeId node, int start);
     void set_list_value(NodeId node, int value);
+    void set_list_value(NodeId node, Option<int> value);
     void set_table_span(NodeId node, Index columns, Index rows);
+};
+
+class TreeCursor {
+    struct Frame {
+        NodeId id;
+        usize next {};
+    };
+    const Document *document_;
+    Vec<Frame> path_;
+    NodeId pending_;
+    friend class Document;
+    TreeCursor(const Document &document, NodeId start) : document_(&document), pending_(start) {}
+
+  public:
+    auto next() -> Option<NodeId>;
 };
 } // namespace veccss

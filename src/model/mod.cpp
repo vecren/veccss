@@ -34,12 +34,74 @@ auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
     return None();
 }
 
+auto Document::subtree(NodeId start) const -> TreeCursor {
+    return TreeCursor(*this, usize(start) < nodes_.len() ? start : no_node);
+}
+
+auto TreeCursor::next() -> Option<NodeId> {
+    if (pending_ == no_node)
+        return None();
+    const auto id = pending_;
+    const auto &node = document_->node(id);
+    if (!node.children.is_empty())
+        path_.push({ id });
+    pending_ = no_node;
+    while (!path_.is_empty()) {
+        auto &frame = path_[path_.len() - usize(1)];
+        const auto &children = document_->node(frame.id).children;
+        if (frame.next < children.len()) {
+            pending_ = children[frame.next++];
+            break;
+        }
+        path_.pop_back();
+    }
+    return Some(NodeId(id));
+}
+
 auto Document::append(NodeId parent, Node value) -> NodeId {
     const auto id = static_cast<NodeId>(nodes_.len().to_primitive());
     value.parent = parent;
     nodes_.push(rstd::move(value));
-    nodes_[usize(parent)].children.push(NodeId(id));
+    if (parent != no_node)
+        nodes_[usize(parent)].children.push(NodeId(id));
     return id;
+}
+
+auto Document::create_element(ref<str> name, ContentRole role) -> NodeId {
+    return append_element(no_node, name, role);
+}
+
+auto Document::create_text(ref<str> text) -> NodeId {
+    return append_text(no_node, text);
+}
+
+auto Document::append_child(NodeId parent, NodeId child) -> bool {
+    if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || child == root() ||
+        node(parent).kind == NodeKind::Text)
+        return false;
+    for (auto ancestor = parent; ancestor != no_node; ancestor = node(ancestor).parent)
+        if (ancestor == child)
+            return false;
+    const auto previous = node(child).parent;
+    if (previous != no_node && !remove_child(previous, child))
+        return false;
+    nodes_[usize(parent)].children.push(NodeId(child));
+    nodes_[usize(child)].parent = parent;
+    return true;
+}
+
+auto Document::remove_child(NodeId parent, NodeId child) -> bool {
+    if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || node(child).parent != parent)
+        return false;
+    auto &children = nodes_[usize(parent)].children;
+    for (usize i {}; i < children.len(); ++i) {
+        if (children[i] != child)
+            continue;
+        children.remove(i);
+        nodes_[usize(child)].parent = no_node;
+        return true;
+    }
+    return false;
 }
 
 auto Document::append_element(NodeId parent, ref<str> name, ContentRole role) -> NodeId {
@@ -48,6 +110,19 @@ auto Document::append_element(NodeId parent, ref<str> name, ContentRole role) ->
 
 auto Document::append_text(NodeId parent, ref<str> text) -> NodeId {
     return append(parent, { .kind = NodeKind::Text, .text = String::make(text) });
+}
+
+void Document::set_text_content(NodeId id, ref<str> text) {
+    auto &target = nodes_[usize(id)];
+    if (target.kind == NodeKind::Text) {
+        target.text = String::make(text);
+    } else if (target.kind == NodeKind::Element) {
+        for (auto child : target.children)
+            nodes_[usize(child)].parent = no_node;
+        target.children.clear();
+        if (!text->is_empty())
+            append_text(id, text);
+    }
 }
 
 void Document::set_attribute(NodeId node, ref<str> name, ref<str> value) {
@@ -64,7 +139,8 @@ void Document::set_hint(NodeId node, ref<str> css) { nodes_[usize(node)].hint = 
 void Document::set_link(NodeId node, ref<str> target) { nodes_[usize(node)].link = String::make(target); }
 void Document::set_resource(NodeId node, ref<str> source) { nodes_[usize(node)].resource = String::make(source); }
 void Document::set_list_start(NodeId node, int start) { nodes_[usize(node)].list_start = start; }
-void Document::set_list_value(NodeId node, int value) { nodes_[usize(node)].list_value = Some(value); }
+void Document::set_list_value(NodeId node, int value) { set_list_value(node, Some(value)); }
+void Document::set_list_value(NodeId node, Option<int> value) { nodes_[usize(node)].list_value = value; }
 void Document::set_table_span(NodeId node, Index columns, Index rows) {
     auto &target = nodes_[usize(node)];
     target.column_span = columns;

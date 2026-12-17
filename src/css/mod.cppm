@@ -60,6 +60,8 @@ struct ComputedStyle {
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
     Edges margin {}, padding {}, border_width {};
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
+    Option<Length> max_width;
+    Option<Scalar> aspect_ratio;
     Length text_indent;
     String font_family;
     Scalar font_size { 16 }, line_height {};
@@ -85,5 +87,6 @@ class StyleSheet {
     static auto parse(ref<str> css, StyleOrigin origin = StyleOrigin::Author) -> Result<StyleSheet, Error>;
 };
 
+auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;
 auto compute_styles(const Document &document, slice<StyleSheet> sheets) -> Result<Vec<ComputedStyle>, Error>;
 } // namespace veccss

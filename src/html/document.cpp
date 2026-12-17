@@ -145,6 +145,100 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
     hint(css, property, normalized.as_str());
 }
 
+auto role_for(ref<str> name) -> ContentRole {
+    if (name == "img"_str)
+        return ContentRole::Image;
+    if (name == "br"_str)
+        return ContentRole::LineBreak;
+    return ContentRole::Normal;
+}
+
+void update_element(Document &tree, NodeId id) {
+    const auto tag = tree.node(id).name.as_str();
+    auto attr = [&](ref<str> key) {
+        return tree.node(id).attribute(key).unwrap_or(""_str);
+    };
+    if (tag == "a"_str) {
+        tree.set_link(id, attr("href"_str));
+    } else if (tag == "img"_str) {
+        tree.set_resource(id, attr("src"_str));
+    } else if (tag == "ol"_str) {
+        tree.set_list_start(id, integer(attr("start"_str)).unwrap_or(1));
+    } else if (tag == "li"_str) {
+        tree.set_list_value(id, integer(attr("value"_str)));
+    } else if (among(tag, { "td"_str, "th"_str })) {
+        const auto columns = integer(attr("colspan"_str)).unwrap_or(1);
+        const auto rows = integer(attr("rowspan"_str)).unwrap_or(1);
+        tree.set_table_span(id, columns >= 0 ? Index(columns) : 1, rows >= 0 ? Index(rows) : 1);
+    }
+
+    String css;
+    const auto align = lower_name(trim(attr("align"_str)));
+    const auto direction = lower_name(trim(attr("dir"_str)));
+    if (among(direction.as_str(), { "ltr"_str, "rtl"_str }))
+        hint(css, "direction"_str, direction.as_str());
+    if (tag == "img"_str) {
+        if (among(align.as_str(), { "top"_str, "middle"_str, "bottom"_str }))
+            hint(css, "vertical-align"_str, align.as_str());
+    } else if (tag == "table"_str && align.as_str() == "center"_str) {
+        css.push_str("margin-left:auto;margin-right:auto;"_str);
+    } else if (among(align.as_str(), { "left"_str, "right"_str, "center"_str, "justify"_str })) {
+        hint(css, "text-align"_str, align.as_str());
+    }
+
+    hint(css, "background-color"_str, attr("bgcolor"_str));
+    if (tag == "body"_str)
+        hint(css, "color"_str, attr("text"_str));
+    if (among(tag, { "img"_str, "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
+        hint_length(css, "width"_str, attr("width"_str));
+        hint_length(css, "height"_str, attr("height"_str));
+    }
+    if (tag == "font"_str || tag == "basefont"_str) {
+        hint(css, "font-family"_str, attr("face"_str));
+        hint(css, "color"_str, attr("color"_str));
+        auto attr_size = trim(attr("size"_str));
+        if (auto font_size = integer(attr_size)) {
+            const auto relative = byte(attr_size, usize()) == '+' || byte(attr_size, usize()) == '-';
+            const auto scale = relative ? 3 + rstd::cmp::min(4, rstd::cmp::max(-2, *font_size)) : *font_size;
+            constexpr ref<str> sizes[] { "0.625em"_str, "0.8125em"_str, "1em"_str, "1.125em"_str, "1.5em"_str, "2em"_str, "3em"_str };
+            hint(css, "font-size"_str, sizes[rstd::cmp::min(7, rstd::cmp::max(1, scale)) - 1]);
+        }
+    }
+    if (among(tag, { "ol"_str, "ul"_str, "li"_str })) {
+        const auto type = trim(attr("type"_str));
+        const auto marker = type == "1"_str                                           ? "decimal"_str
+                            : type == "a"_str                                         ? "lower-alpha"_str
+                            : type == "A"_str                                         ? "upper-alpha"_str
+                            : type == "i"_str                                         ? "lower-roman"_str
+                            : type == "I"_str                                         ? "upper-roman"_str
+                            : among(type, { "disc"_str, "circle"_str, "square"_str }) ? type
+                                                                                      : ""_str;
+        hint(css, "list-style-type"_str, marker);
+    }
+    if (among(tag, { "td"_str, "th"_str, "tr"_str })) {
+        const auto valign = lower_name(trim(attr("valign"_str)));
+        if (among(valign.as_str(), { "top"_str, "middle"_str, "bottom"_str, "baseline"_str }))
+            hint(css, "vertical-align"_str, valign.as_str());
+    }
+    if (tag == "table"_str || tag == "img"_str) {
+        if (auto border = tree.node(id).attribute("border"_str)) {
+            const auto length = same_ascii(*border, "border"_str) ? "1"_str : *border;
+            hint_length(css, "border-width"_str, length, false);
+            css.push_str("border-style:solid;"_str);
+        }
+    }
+    if (tag == "td"_str || tag == "th"_str) {
+        for (auto parent = tree.node(id).parent; parent != no_node; parent = tree.node(parent).parent) {
+            const auto &ancestor = tree.node(parent);
+            if (ancestor.name.as_str() == "table"_str) {
+                hint_length(css, "padding"_str, ancestor.attribute("cellpadding"_str).unwrap_or(""_str), false);
+                break;
+            }
+        }
+    }
+    tree.set_hint(id, css.as_str());
+}
+
 class TreeBuilder {
     struct TextElement {
         NodeId node;
@@ -219,102 +313,6 @@ class TreeBuilder {
             close_open({ "colgroup"_str }, { "table"_str });
         if (open == "a"_str)
             close_open({ "a"_str });
-    }
-
-    void apply_semantics(NodeId id, ref<str> tag) {
-        auto &tree = result_.tree;
-        if (tag == "a"_str) {
-            tree.set_link(id, attr(id, "href"_str));
-        } else if (tag == "img"_str) {
-            const auto src = attr(id, "src"_str);
-            auto alt = attr(id, "alt"_str);
-            tree.set_resource(id, src);
-            if (src->is_empty() && !alt->is_empty())
-                tree.append_text(id, alt);
-        } else if (tag == "ol"_str) {
-            if (auto start = integer(attr(id, "start"_str)))
-                tree.set_list_start(id, *start);
-        } else if (tag == "li"_str) {
-            if (auto value = integer(attr(id, "value"_str)))
-                tree.set_list_value(id, *value);
-        } else if (among(tag, { "td"_str, "th"_str })) {
-            const auto columns = integer(attr(id, "colspan"_str)).unwrap_or(1);
-            const auto rows = integer(attr(id, "rowspan"_str)).unwrap_or(1);
-            tree.set_table_span(id, columns >= 0 ? Index(columns) : 1, rows >= 0 ? Index(rows) : 1);
-        }
-    }
-
-    void presentational_hints(NodeId id, ref<str> tag) {
-        String css;
-        const auto align = lower_name(trim(attr(id, "align"_str)));
-        const auto direction = lower_name(trim(attr(id, "dir"_str)));
-        if (among(direction.as_str(), { "ltr"_str, "rtl"_str }))
-            hint(css, "direction"_str, direction.as_str());
-        if (tag == "img"_str) {
-            if (among(align.as_str(), { "top"_str, "middle"_str, "bottom"_str }))
-                hint(css, "vertical-align"_str, align.as_str());
-        } else if (tag == "table"_str && align.as_str() == "center"_str) {
-            css.push_str("margin-left:auto;margin-right:auto;"_str);
-        } else if (among(align.as_str(), { "left"_str, "right"_str, "center"_str, "justify"_str })) {
-            hint(css, "text-align"_str, align.as_str());
-        }
-
-        hint(css, "background-color"_str, attr(id, "bgcolor"_str));
-        if (tag == "body"_str)
-            hint(css, "color"_str, attr(id, "text"_str));
-        if (among(tag, { "img"_str, "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
-            hint_length(css, "width"_str, attr(id, "width"_str));
-            hint_length(css, "height"_str, attr(id, "height"_str));
-        }
-        if (tag == "font"_str || tag == "basefont"_str) {
-            hint(css, "font-family"_str, attr(id, "face"_str));
-            hint(css, "color"_str, attr(id, "color"_str));
-            auto attr_size = trim(attr(id, "size"_str));
-            if (auto font_size = integer(attr_size)) {
-                const auto relative = byte(attr_size, usize()) == '+' || byte(attr_size, usize()) == '-';
-                const auto scale = relative ? 3 + rstd::cmp::min(4, rstd::cmp::max(-2, *font_size)) : *font_size;
-                constexpr ref<str> sizes[] { "0.625em"_str, "0.8125em"_str, "1em"_str, "1.125em"_str, "1.5em"_str, "2em"_str, "3em"_str };
-                hint(css, "font-size"_str, sizes[rstd::cmp::min(7, rstd::cmp::max(1, scale)) - 1]);
-            }
-        }
-        if (among(tag, { "ol"_str, "ul"_str, "li"_str })) {
-            const auto type = trim(attr(id, "type"_str));
-            const auto marker = type == "1"_str                                           ? "decimal"_str
-                                : type == "a"_str                                         ? "lower-alpha"_str
-                                : type == "A"_str                                         ? "upper-alpha"_str
-                                : type == "i"_str                                         ? "lower-roman"_str
-                                : type == "I"_str                                         ? "upper-roman"_str
-                                : among(type, { "disc"_str, "circle"_str, "square"_str }) ? type
-                                                                                          : ""_str;
-            hint(css, "list-style-type"_str, marker);
-        }
-        if (among(tag, { "td"_str, "th"_str, "tr"_str })) {
-            const auto valign = lower_name(trim(attr(id, "valign"_str)));
-            if (among(valign.as_str(), { "top"_str, "middle"_str, "bottom"_str, "baseline"_str }))
-                hint(css, "vertical-align"_str, valign.as_str());
-        }
-        if (tag == "table"_str || tag == "img"_str) {
-            if (auto border = tree_attribute(id, "border"_str)) {
-                const auto length = same_ascii(*border, "border"_str) ? "1"_str : *border;
-                hint_length(css, "border-width"_str, length, false);
-                css.push_str("border-style:solid;"_str);
-            }
-        }
-        if (tag == "td"_str || tag == "th"_str) {
-            for (auto i = stack_.len(); i > usize(); --i) {
-                const auto ancestor = stack_[i - usize(1)];
-                if (name(ancestor) == "table"_str) {
-                    hint_length(css, "padding"_str, attr(ancestor, "cellpadding"_str), false);
-                    break;
-                }
-            }
-        }
-        if (!css.is_empty())
-            result_.tree.set_hint(id, css.as_str());
-    }
-
-    auto tree_attribute(NodeId id, ref<str> key) const -> Option<ref<str>> {
-        return result_.tree.node(id).attribute(key);
     }
 
     auto stylesheet(NodeId id, ref<str> content) -> Result<empty, Error> {
@@ -413,7 +411,7 @@ class TreeBuilder {
                 return TextMode::Data;
         } else if (auto id = open_document_element(tag_name)) {
             attributes(*id, tag);
-            presentational_hints(*id, tag_name);
+            update_element(result_.tree, *id);
             return TextMode::Data;
         }
 
@@ -428,13 +426,9 @@ class TreeBuilder {
                 return TextMode::Data;
         }
 
-        const auto role = tag_name == "img"_str  ? ContentRole::Image
-                          : tag_name == "br"_str ? ContentRole::LineBreak
-                                                 : ContentRole::Normal;
-        const auto id = result_.tree.append_element(head_content && !in_head() ? head_ : parent(), tag_name, role);
+        const auto id = result_.tree.append_element(head_content && !in_head() ? head_ : parent(), tag_name, role_for(tag_name));
         attributes(id, tag);
-        apply_semantics(id, tag_name);
-        presentational_hints(id, tag_name);
+        update_element(result_.tree, id);
 
         const auto mode = text_mode(tag_name);
         if (mode != TextMode::Data) {
@@ -530,6 +524,17 @@ auto parse_html(ref<str> input, Option<ref<str>> context) -> Result<HtmlDocument
     return Err(Error::Limit);
 }
 } // namespace
+
+auto HtmlDocument::create_element(ref<str> name) -> NodeId {
+    const auto normalized = lower_name(name);
+    return tree.create_element(normalized.as_str(), role_for(normalized.as_str()));
+}
+
+void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value) {
+    const auto normalized = lower_name(name);
+    tree.set_attribute(id, normalized.as_str(), value);
+    update_element(tree, id);
+}
 
 auto parse(ref<str> input) -> Result<HtmlDocument, Error> {
     return parse_html(input, None());

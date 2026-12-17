@@ -9,6 +9,9 @@ struct HtmlDocument {
     Document tree { NameCase::AsciiInsensitive };
     Vec<StyleSheet> sheets;
     String title;
+
+    auto create_element(ref<str> name) -> NodeId;
+    void set_attribute(NodeId id, ref<str> name, ref<str> value);
 };
 
 auto parse(ref<str> input) -> Result<HtmlDocument, Error>;
