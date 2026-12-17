@@ -12,6 +12,8 @@ enum class Display { None,
                      Grid,
                      ListItem,
                      Table,
+                     TableHeaderGroup,
+                     TableFooterGroup,
                      TableRowGroup,
                      TableRow,
                      TableCell,
@@ -19,12 +21,15 @@ enum class Display { None,
 enum class LengthUnit { Px,
                         Em,
                         Rem,
+                        Vw,
+                        Vh,
                         Percent,
                         Auto };
 enum class BoxPosition { Static, Relative, Absolute };
 enum class Overflow { Visible, Hidden, Scroll, Auto };
 enum class BorderStyle { None, Solid, Dashed };
 enum class FloatSide { None, Left, Right };
+enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
 enum class FlexDirection { Row, Column };
 enum class FlexAlign { Start, End, Center, Stretch, SpaceBetween, SpaceAround, SpaceEvenly };
 enum class WhiteSpace { Normal,
@@ -83,6 +88,15 @@ struct BackgroundSize {
     ObjectFit fit { ObjectFit::None };
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
 };
+struct LinearGradient {
+    struct Stop {
+        Scalar offset;
+        Color color;
+        bool current {};
+    };
+    Point direction { 0, 1 };
+    Vec<Stop> stops;
+};
 struct BoxAlignment {
     FlexAlign justify { FlexAlign::Start }, align { FlexAlign::Stretch };
     Length row_gap, column_gap;
@@ -108,9 +122,11 @@ struct ComputedStyle {
     bool border_box {};
     BoxPosition position { BoxPosition::Static };
     FloatSide floating { FloatSide::None };
+    ClearSide clear { ClearSide::None };
     bool clears_floats_after {};
     Edges inset { { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto } };
     int z_index {};
+    bool z_auto { true };
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
     Scalar opacity { 1 };
     bool transformed {};
@@ -123,7 +139,7 @@ struct ComputedStyle {
     BorderStyle border_style[4] {};
     Length border_radius;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
-    Option<Length> max_width;
+    Option<Length> max_width, max_height;
     Length min_height;
     Option<Scalar> aspect_ratio;
     bool aspect_ratio_fallback {};
@@ -131,6 +147,7 @@ struct ComputedStyle {
     ObjectPosition object_position;
     ImageRendering image_rendering { ImageRendering::Auto };
     String background_image;
+    Option<rstd::sync::Arc<LinearGradient>> background_gradient;
     BackgroundSize background_size;
     ObjectPosition background_position { { {} }, { {} } };
     BackgroundRepeat background_repeat { BackgroundRepeat::Repeat };
@@ -155,9 +172,20 @@ struct Font {
 auto parse_font(ref<str> value) -> Option<Font>;
 auto parse_color(ref<str> value, Color current = { 0, 0, 0, 255 }) -> Option<Color>;
 
+struct MediaQuery {
+    Scalar minimum {}, maximum { 16'777'216 };
+    bool conditional {};
+
+    static auto parse(ref<str> source) -> Option<MediaQuery>;
+    auto matches(Option<Scalar> width) const -> bool {
+        return !conditional || (width && *width >= minimum && *width <= maximum);
+    }
+};
+
 class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
+    NodeHandle scope_;
     explicit StyleSheet(rstd::sync::Arc<State> state);
     friend class StyleCache;
 
@@ -170,6 +198,8 @@ class StyleSheet {
         -> Result<StyleSheet, Error>;
     // Leading, unconditional @import URLs in source order.
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
+    auto in_shadow(NodeHandle root) const -> StyleSheet;
+    auto scope() const -> NodeHandle { return scope_; }
 };
 
 class StyleDeclaration {
@@ -192,7 +222,7 @@ class StyleDeclaration {
 class StyleCache {
     struct State;
     Box<State> state_;
-    friend auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar>) -> Result<Vec<ComputedStyle>, Error>;
+    friend auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar>, Option<Scalar>) -> Result<Vec<ComputedStyle>, Error>;
 
   public:
     StyleCache();
@@ -210,7 +240,9 @@ class StyleCache {
     auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
     void clear();
     // Returns the number of nodes whose styles were recomputed.
-    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {}) -> Result<usize, Error>;
+    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},
+                Option<Scalar> viewport_height = {}) -> Result<usize, Error>;
+    auto custom_property(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Indexed by NodeId. Only nodes attached to the document have a computed style.
     auto styles() const [[clang::lifetimebound]] -> slice<ComputedStyle>;
     // After update(), tracks style, text and child list changes in an attached subtree.
@@ -224,5 +256,6 @@ auto try_matches_selector(const Document &document, NodeId id, ref<str> selector
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;
 auto query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Vec<NodeId>;
 auto matches_selector(const Document &document, NodeId id, ref<str> selector) -> bool;
-auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {}) -> Result<Vec<ComputedStyle>, Error>;
+auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},
+                    Option<Scalar> viewport_height = {}) -> Result<Vec<ComputedStyle>, Error>;
 } // namespace veccss

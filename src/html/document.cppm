@@ -5,6 +5,8 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 export namespace veccss::html {
+auto is_custom_element_name(ref<str> name) -> bool;
+
 struct LinkedStyle {
     NodeId node;
     usize before_sheet;
@@ -22,11 +24,20 @@ struct HtmlDocument {
     auto create_element(ref<str> name, NodeId document = 0) -> NodeId;
     auto create_html_document(Option<ref<str>> title, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
+    void refresh_shadow_styles();
     void set_attribute(NodeId id, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
     auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<empty, Error>;
     auto inner_html(NodeId id) const -> String;
+
+  private:
+    struct ShadowSheet {
+        StyleSheet sheet;
+        bool used {};
+    };
+    Vec<NodeHandle> shadow_roots_;
+    rstd::collections::HashMap<String, ShadowSheet> shadow_sources_;
 };
 
 struct ParseOptions {

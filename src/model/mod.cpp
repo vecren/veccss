@@ -35,8 +35,8 @@ auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
     return None();
 }
 
-auto Document::subtree(NodeId start) const -> TreeCursor {
-    return TreeCursor(*this, contains(start) ? start : no_node, false);
+auto Document::subtree(NodeId start, bool include_templates) const -> TreeCursor {
+    return TreeCursor(*this, contains(start) ? start : no_node, false, include_templates);
 }
 
 auto Document::shadow_including_subtree(NodeId start) const -> TreeCursor {
@@ -58,7 +58,7 @@ auto Document::tree_root(NodeId start, bool composed) const -> NodeId {
 auto Document::host_including_contains(NodeId ancestor, NodeId descendant) const -> bool {
     if (!contains(descendant))
         return false;
-    for (auto id = descendant; id != no_node; id = node(id).parent_or_host())
+    for (auto id = descendant; id != no_node; id = node(id).storage_parent())
         if (id == ancestor)
             return true;
     return false;
@@ -88,6 +88,10 @@ auto TreeCursor::next() -> Option<NodeId> {
         pending_ = node.shadow_root;
         return Some(NodeId(id));
     }
+    if (include_templates_ && node.template_contents != no_node) {
+        pending_ = node.template_contents;
+        return Some(NodeId(id));
+    }
     pending_ = no_node;
     while (!path_.is_empty()) {
         auto &frame = path_[path_.len() - usize(1)];
@@ -104,10 +108,10 @@ auto TreeCursor::next() -> Option<NodeId> {
 auto Document::release_detached(slice<NodeId> roots) -> usize {
     auto before = free_.len();
     for (auto id : roots) {
-        if (id == root() || !contains(id) || node(id).parent_or_host() != no_node)
+        if (id == root() || !contains(id) || node(id).storage_parent() != no_node)
             continue;
         const auto start = free_.len();
-        auto cursor = shadow_including_subtree(id);
+        auto cursor = TreeCursor(*this, id, true, true);
         while (auto item = cursor.next())
             free_.push(NodeId(*item));
         for (auto i = start; i < free_.len(); ++i) {
@@ -161,18 +165,60 @@ auto Document::create_fragment(NodeId document) -> NodeId {
     return append(no_node, { .kind = NodeKind::DocumentFragment, .document = document });
 }
 
+auto Document::ensure_template_contents(NodeId id, bool transfer_children) -> NodeId {
+    if (!contains(id) || node(id).name.as_str() != "template"_str || node(id).kind != NodeKind::Element ||
+        node(id).shadow_root != no_node)
+        return no_node;
+    if (node(id).template_contents == no_node) {
+        const auto fragment = create_fragment(node(id).document);
+        if (transfer_children && !move_children(id, fragment))
+            return no_node;
+        nodes_[usize(fragment)].template_owner = id;
+        nodes_[usize(id)].template_contents = fragment;
+    }
+    return node(id).template_contents;
+}
+
 auto Document::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
-    if (!contains(host) || node(host).kind != NodeKind::Element || node(host).shadow_root != no_node)
+    if (!contains(host) || node(host).kind != NodeKind::Element || node(host).shadow_root != no_node ||
+        node(host).template_contents != no_node)
         return None();
     const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host, .mode = mode });
     nodes_[usize(host)].shadow_root = id;
     return Some(NodeId(id));
 }
 
+auto Document::set_top_layer(NodeId id, TopLayerKind kind) -> bool {
+    if (!contains(id) || node(id).kind != NodeKind::Element)
+        return false;
+    if (kind != TopLayerKind::None && tree_root(id, true) != root())
+        return false;
+    auto &current = nodes_[usize(id)].top_layer;
+    if (current == kind)
+        return true;
+    if (current != TopLayerKind::None)
+        top_layer_.retain([&](NodeId item) { return item != id; });
+    current = kind;
+    if (kind != TopLayerKind::None)
+        top_layer_.push(NodeId(id));
+    return true;
+}
+
+void Document::clear_top_layer(NodeId subtree) {
+    if (top_layer_.is_empty())
+        return;
+    top_layer_.retain([&](NodeId item) {
+        if (!host_including_contains(subtree, item))
+            return true;
+        nodes_[usize(item)].top_layer = TopLayerKind::None;
+        return false;
+    });
+}
+
 void Document::adopt(NodeId id, NodeId document) {
     if (node(id).document == document)
         return;
-    auto cursor = shadow_including_subtree(id);
+    auto cursor = TreeCursor(*this, id, true, true);
     while (auto child = cursor.next())
         nodes_[usize(*child)].document = document;
 }
@@ -194,6 +240,8 @@ void Document::reparent(NodeId parent, NodeId child, NodeId reference) {
         children.insert(i, NodeId(child));
     }
     nodes_[usize(child)].parent = parent;
+    update_textarea(parent);
+    reconcile_inserted(child);
 }
 
 auto Document::pre_insert(NodeId parent, NodeId child, NodeId reference) -> Result<empty, InsertionError> {
@@ -263,7 +311,9 @@ auto Document::remove_child(NodeId parent, NodeId child) -> bool {
         if (children[i] != child)
             continue;
         children.remove(i);
+        clear_top_layer(child);
         nodes_[usize(child)].parent = no_node;
+        update_textarea(parent);
         return true;
     }
     return false;
@@ -284,11 +334,15 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
     auto &destination = nodes_[usize(to)].children;
     destination.reserve(children.len());
     for (auto child : children) {
+        clear_top_layer(child);
         adopt(child, node(to).document);
         nodes_[usize(child)].parent = to;
         destination.push(NodeId(child));
     }
     children.clear();
+    update_textarea(from);
+    update_textarea(to);
+    reconcile_inserted(to);
     return true;
 }
 
@@ -297,13 +351,16 @@ auto Document::append_element(NodeId parent, ref<str> name, ContentRole role) ->
 }
 
 auto Document::append_text(NodeId parent, ref<str> text) -> NodeId {
-    return append(parent, { .kind = NodeKind::Text, .text = String::make(text) });
+    const auto id = append(parent, { .kind = NodeKind::Text, .text = String::make(text) });
+    update_textarea(parent);
+    return id;
 }
 
 auto Document::append_text_data(NodeId text, ref<str> value) -> bool {
     if (usize(text) >= nodes_.len() || node(text).kind != NodeKind::Text)
         return false;
     nodes_[usize(text)].text.push_str(value);
+    update_textarea(node(text).parent);
     return true;
 }
 
@@ -311,12 +368,17 @@ void Document::set_text_content(NodeId id, ref<str> text) {
     auto &target = nodes_[usize(id)];
     if (target.kind == NodeKind::Text) {
         target.text = String::make(text);
+        update_textarea(target.parent);
     } else if (target.kind == NodeKind::Element || target.kind == NodeKind::DocumentFragment) {
-        for (auto child : target.children)
+        for (auto child : target.children) {
+            clear_top_layer(child);
             nodes_[usize(child)].parent = no_node;
+        }
         target.children.clear();
         if (!text->is_empty())
             append_text(id, text);
+        else
+            update_textarea(id);
     }
 }
 
@@ -325,16 +387,23 @@ void Document::set_attribute(NodeId node, ref<str> name, ref<str> value) {
     for (auto &attribute : attributes)
         if (names_equal(attribute.name.as_str(), name)) {
             attribute.value = String::make(value);
+            control_attribute_changed(node, name);
             return;
         }
     attributes.push({ String::make(name), String::make(value) });
+    control_attribute_changed(node, name);
 }
 
 auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {
     auto &attributes = nodes_[usize(id)].attributes;
     for (usize i {}; i < attributes.len(); ++i) {
         if (names_equal(attributes[i].name.as_str(), name)) {
+            const auto role = node(id).top_layer;
+            if ((role == TopLayerKind::Modal && names_equal(name, "open"_str)) ||
+                (role == TopLayerKind::Popover && names_equal(name, "popover"_str)))
+                set_top_layer(id, TopLayerKind::None);
             attributes.remove(i);
+            control_attribute_changed(id, name);
             return true;
         }
     }
@@ -342,6 +411,25 @@ auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {
 }
 
 namespace {
+auto normalized_lines(ref<str> value, bool multiline) -> String {
+    String text;
+    const auto bytes = value->as_bytes();
+    usize start {};
+    for (usize i {}; i < bytes.len(); ++i) {
+        if (bytes[i] != u8('\n') && bytes[i] != u8('\r'))
+            continue;
+        text.push_str(value[Range<usize> { start, i }]);
+        if (multiline) {
+            text.push(U'\n');
+            if (bytes[i] == u8('\r') && i + usize(1) < bytes.len() && bytes[i + usize(1)] == u8('\n'))
+                ++i;
+        }
+        start = i + usize(1);
+    }
+    text.push_str(value[Range<usize> { start, bytes.len() }]);
+    return text;
+}
+
 auto option_text(const Document &tree, NodeId id) -> ref<str> {
     for (auto child : tree.node(id).children)
         if (tree.node(child).kind == NodeKind::Text)
@@ -358,12 +446,16 @@ auto Document::control_kind(NodeId id) const -> ControlKind {
     if (usize(id) >= nodes_.len())
         return ControlKind::None;
     const auto &target = node(id);
+    if (target.role == ContentRole::TextArea)
+        return ControlKind::Text;
     if (target.role == ContentRole::Select)
         return ControlKind::Select;
     if (target.role == ContentRole::TextInput) {
         const auto type = attribute(id, "type"_str).unwrap_or(""_str);
         if (names_equal(type, "checkbox"_str))
             return ControlKind::Checkbox;
+        if (names_equal(type, "radio"_str))
+            return ControlKind::Radio;
         if (names_equal(type, "hidden"_str))
             return ControlKind::Hidden;
         if (names_equal(type, "button"_str) || names_equal(type, "submit"_str) || names_equal(type, "reset"_str))
@@ -409,8 +501,111 @@ auto Document::control_checked(NodeId id) const -> bool {
     return current ? *current : attribute(id, "checked"_str).is_some();
 }
 
-void Document::set_control_checked(NodeId id, bool checked) {
-    nodes_[usize(id)].control_checked = Some(bool(checked));
+void Document::update_textarea(NodeId id) {
+    if (id == no_node || node(id).role != ContentRole::TextArea)
+        return;
+    String text;
+    for (auto child : node(id).children)
+        if (node(child).kind == NodeKind::Text)
+            text.push_str(node(child).text.as_str());
+    nodes_[usize(id)].text = normalized_lines(text.as_str(), true);
+}
+
+auto Document::form_owner(NodeId id) const -> NodeId {
+    if (control_kind(id) == ControlKind::None)
+        return no_node;
+    if (auto form = attribute(id, "form"_str); form && node(tree_root(id, true)).kind == NodeKind::Document) {
+        if ((*form)->is_empty())
+            return no_node;
+        auto cursor = subtree(tree_root(id));
+        while (auto candidate = cursor.next()) {
+            if (auto name = attribute(*candidate, "id"_str); name && *name == *form)
+                return node(*candidate).name.as_str() == "form"_str ? *candidate : no_node;
+        }
+        return no_node;
+    }
+    for (auto p = node(id).parent; p != no_node; p = node(p).parent)
+        if (node(p).name.as_str() == "form"_str)
+            return p;
+    return no_node;
+}
+
+auto Document::form_controls(NodeId form) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    if (!contains(form) || node(form).name.as_str() != "form"_str)
+        return result;
+    auto cursor = subtree(tree_root(form));
+    while (auto item = cursor.next())
+        if (form_owner(*item) == form)
+            result.push(NodeId(*item));
+    return result;
+}
+
+void Document::reset_control(NodeId id) {
+    auto &item = nodes_[usize(id)];
+    item.control_value = None();
+    item.control_checked = None();
+    item.dirty_checked = false;
+    item.control_selection = None();
+    reconcile_radio(id);
+}
+
+auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    if (control_kind(id) != ControlKind::Radio)
+        return result;
+    const auto name = attribute(id, "name"_str).unwrap_or(""_str);
+    if (name->is_empty()) {
+        result.push(NodeId(id));
+        return result;
+    }
+    const auto form = form_owner(id);
+    auto cursor = subtree(tree_root(id));
+    while (auto item = cursor.next()) {
+        if (control_kind(*item) == ControlKind::Radio && attribute(*item, "name"_str).unwrap_or(""_str) == name &&
+            form_owner(*item) == form)
+            result.push(NodeId(*item));
+    }
+    return result;
+}
+
+void Document::control_attribute_changed(NodeId id, ref<str> name) {
+    auto &item = nodes_[usize(id)];
+    if (item.role != ContentRole::TextInput)
+        return;
+    if (names_equal(name, "checked"_str)) {
+        if (item.dirty_checked)
+            return;
+        item.control_checked = None();
+    } else if (!names_equal(name, "name"_str) && !names_equal(name, "type"_str) && !names_equal(name, "form"_str)) {
+        return;
+    }
+    reconcile_radio(id);
+}
+
+void Document::reconcile_radio(NodeId id) {
+    if (control_kind(id) != ControlKind::Radio || !control_checked(id))
+        return;
+    ++radio_revision_;
+    for (auto peer : radio_group(id))
+        if (peer != id && control_checked(peer))
+            nodes_[usize(peer)].control_checked = Some(false);
+}
+
+void Document::reconcile_inserted(NodeId id) {
+    if (!radio_revision_)
+        return;
+    auto cursor = subtree(id);
+    while (auto item = cursor.next())
+        reconcile_radio(*item);
+}
+
+void Document::set_control_checked(NodeId id, bool checked, bool dirty) {
+    auto &item = nodes_[usize(id)];
+    item.control_checked = Some(bool(checked));
+    item.dirty_checked = dirty;
+    if (checked)
+        reconcile_radio(id);
 }
 
 auto Document::option_select(NodeId option) const -> NodeId {
@@ -477,11 +672,14 @@ auto Document::control_value(NodeId id) const -> ref<str> {
     }
     if (target.control_value)
         return target.control_value->as_str();
+    if (target.role == ContentRole::TextArea)
+        return target.text.as_str();
     if (auto value = attribute(id, "value"_str))
         return *value;
     if (is_option(target))
         return option_text(*this, id);
-    return control_kind(id) == ControlKind::Checkbox ? "on"_str : ""_str;
+    const auto kind = control_kind(id);
+    return kind == ControlKind::Checkbox || kind == ControlKind::Radio ? "on"_str : ""_str;
 }
 
 auto Document::control_text(NodeId id) const -> ref<str> {
@@ -489,7 +687,8 @@ auto Document::control_text(NodeId id) const -> ref<str> {
         const auto option = selected_option(id);
         return option == no_node ? ""_str : option_label(option);
     }
-    if (control_kind(id) == ControlKind::Checkbox)
+    const auto kind = control_kind(id);
+    if (kind == ControlKind::Checkbox || kind == ControlKind::Radio)
         return ""_str;
     const auto value = control_value(id);
     return value->is_empty() ? attribute(id, "placeholder"_str).unwrap_or(""_str) : value;
@@ -506,20 +705,9 @@ void Document::set_control_value(NodeId id, ref<str> value) {
         set_selected_option(id, no_node);
         return;
     }
-    String text;
-    if (control_kind(id) == ControlKind::Text) {
-        const auto bytes = value->as_bytes();
-        usize start {};
-        for (usize i {}; i < bytes.len(); ++i) {
-            if (bytes[i] != u8('\n') && bytes[i] != u8('\r'))
-                continue;
-            text.push_str(value[Range<usize> { start, i }]);
-            start = i + usize(1);
-        }
-        text.push_str(value[Range<usize> { start, bytes.len() }]);
-    } else {
-        text = String::make(value);
-    }
+    auto text = control_kind(id) == ControlKind::Text
+                    ? normalized_lines(value, node(id).role == ContentRole::TextArea)
+                    : String::make(value);
     nodes_[usize(id)].control_value = Some(rstd::move(text));
 }
 

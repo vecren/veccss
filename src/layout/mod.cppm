@@ -82,12 +82,18 @@ struct TextBackend {
     using Funcs = rstd::TraitFuncs<&T::layout>;
 };
 
+struct LinearGradientPaint {
+    Point start, end;
+    slice<LinearGradient::Stop> stops;
+    Color current;
+};
 struct ImagePaint {
     // Normalized source rectangle, relative to the decoded image.
     Rect crop { 0, 0, 1, 1 };
     ImageRendering rendering { ImageRendering::Auto };
     Scalar opacity { 1 };
     Option<NodeHandle> local;
+    Option<LinearGradientPaint> gradient;
 };
 
 struct PaintSink {
@@ -117,6 +123,7 @@ struct BoxGeometry {
     Point layout_origin;
     Scalar scroll_height, scroll_top;
     Size content_size;
+    Point content_offset;
 };
 struct LinkOccurrence {
     NodeId id;
@@ -130,6 +137,7 @@ class Layout {
         Point border {};
         Point trailing {}, visual_offset {};
         Size content_size {};
+        Point content_offset {};
         Scalar scroll_height {}, scroll_top {};
         Option<Rect> clip;
     };
@@ -151,13 +159,17 @@ class Layout {
         Option<Rect> clip;
         Scalar opacity { 1 };
         Option<NodeHandle> local;
+        Option<rstd::sync::Arc<LinearGradient>> gradient;
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip,
+                     opacity, local, gradient.clone() };
         }
     };
     Size size_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
+    NodeId modal_ { no_node };
+    usize modal_boxes_ {}, modal_links_ {};
     Vec<Option<Rect>> bounds_;
     usize text_layouts_{}, measured_cells_{}, reused_cells_{};
     void index_bounds(usize first);

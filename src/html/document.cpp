@@ -16,13 +16,16 @@ constexpr auto default_css = R"css(
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
-head, title, style, script, meta, base, link, frame, param, col, colgroup { display:none; }
-input, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
+head, title, style, script, meta, base, link, frame, param, col, colgroup, template { display:none; }
+input, textarea, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
 input[type=hidden] { display:none; }
-input[type=checkbox] { width:13px; height:13px; box-sizing:border-box; padding:0; }
+input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; padding:0; }
+input[type=radio] { border-radius:50%; }
 select, button { box-sizing:border-box; }
 button { background:#eee; padding:2px 6px; text-align:center; }
 body { margin:8px; }
+dialog, [popover] { display:block; position:absolute; background:white; color:black; border:2px solid black; padding:1em; }
+dialog:not([open]):not(:popover-open), [popover]:not(:popover-open):not(dialog[open]) { display:none; }
 p, blockquote, pre, dl, ol, ul, dir, menu { margin:1em 0; }
 dd { margin-left:2em; }
 blockquote { margin-left:2em; margin-right:2em; }
@@ -39,7 +42,8 @@ small, sub, sup { font-size:0.83em; }
 sub { vertical-align:sub; }
 sup { vertical-align:super; }
 tt, code, kbd, samp, pre { font-family:monospace; }
-pre, textarea { white-space:pre; }
+pre { white-space:pre; }
+textarea { white-space:pre-wrap; height:2.4em; }
 u, a[href] { text-decoration:underline; }
 s, strike, del { text-decoration:line-through; }
 a[href] { color:#0000ee; }
@@ -51,7 +55,9 @@ ol ol, ul ul, ul ol, ol ul { margin-top:0; margin-bottom:0; }
 li { display:list-item; }
 table { display:table; }
 caption { display:table-caption; text-align:center; }
-thead, tbody, tfoot { display:table-row-group; }
+thead { display:table-header-group; }
+tbody { display:table-row-group; }
+tfoot { display:table-footer-group; }
 tr { display:table-row; }
 td, th { display:table-cell; padding:1px; }
 th { text-align:center; }
@@ -175,6 +181,8 @@ auto hint_image_dimension(String &css, ref<str> property, ref<str> value) -> Opt
 auto role_for(ref<str> name) -> ContentRole {
     if (name == "input"_str)
         return ContentRole::TextInput;
+    if (name == "textarea"_str)
+        return ContentRole::TextArea;
     if (name == "select"_str)
         return ContentRole::Select;
     if (name == "img"_str || name == "canvas"_str)
@@ -347,6 +355,23 @@ auto position(const Vec<NodeId> &list, NodeId id) -> usize {
         if (list[--i] == id)
             return i;
     return list.len();
+}
+
+auto screen_style(const Node &node) -> bool {
+    const auto type = trim(node.attribute("type"_str).unwrap_or(""_str));
+    if (!type->is_empty() && !same_ascii(type, "text/css"_str))
+        return false;
+    const auto media = trim(node.attribute("media"_str).unwrap_or(""_str));
+    bool screen = media->is_empty();
+    for (usize begin {}; begin < size(media) && !screen;) {
+        auto end = begin;
+        while (end < size(media) && byte(media, end) != ',')
+            ++end;
+        const auto item = trim(cut(media, begin, end));
+        screen = same_ascii(item, "screen"_str) || same_ascii(item, "all"_str);
+        begin = end + usize(1);
+    }
+    return screen;
 }
 
 class TreeBuilder {
@@ -623,19 +648,7 @@ class TreeBuilder {
     }
 
     auto stylesheet(NodeId id, bool linked) -> Result<empty, Error> {
-        const auto type = trim(attr(id, "type"_str));
-        if (!type->is_empty() && !same_ascii(type, "text/css"_str))
-            return Ok(empty {});
-        const auto media = trim(attr(id, "media"_str));
-        bool screen = media->is_empty();
-        for (usize begin {}; begin < size(media) && !screen;) {
-            auto end = begin;
-            while (end < size(media) && byte(media, end) != ',')
-                ++end;
-            const auto item = trim(cut(media, begin, end));
-            screen = same_ascii(item, "screen"_str) || same_ascii(item, "all"_str);
-            begin = end + usize(1);
-        }
+        const auto screen = screen_style(result_.tree.node(id));
         if (screen && linked) {
             auto rel = attr(id, "rel"_str);
             bool style {};
@@ -667,6 +680,12 @@ class TreeBuilder {
     void finish_text_element() {
         if (text_element_) {
             auto value = text_element_->text.as_str();
+            if (result_.tree.node(text_element_->node).role == ContentRole::TextArea) {
+                if (value->starts_with("\r\n"_str))
+                    value = cut(value, usize(2), size(value));
+                else if (value->starts_with("\n"_str) || value->starts_with("\r"_str))
+                    value = cut(value, usize(1), size(value));
+            }
             if (options_.raw_text_cdata) {
                 auto raw = trim(value);
                 if (raw->starts_with("<![CDATA["_str) && raw->ends_with("]]>"_str))
@@ -835,10 +854,12 @@ class TreeBuilder {
         }
 
         const auto at = location(head_content && !in_head() ? head_ : parent(), foster);
-        const auto id = result_.tree.append_element(at.before == no_node ? at.parent : no_node, tag_name, role_for(tag_name));
-        if (at.before != no_node)
-            place(id, at);
+        // Radio grouping depends on all of type, name, form and checked, in any order.
+        const bool detached = at.before != no_node || tag_name == "input"_str;
+        const auto id = result_.tree.append_element(detached ? no_node : at.parent, tag_name, role_for(tag_name));
         attributes(id, tag);
+        if (detached)
+            place(id, at);
         update_element(result_.tree, id);
         if (tag_name == "form"_str)
             form_ = id;
@@ -933,13 +954,26 @@ class TreeBuilder {
         insert_text(value, foster);
     }
 
-    auto finish() -> Result<HtmlDocument, Error> {
+    auto finish(bool collect_styles) -> Result<HtmlDocument, Error> {
         finish_text_element();
         if (!fragment_ && body_ == no_node)
             start_body();
         if (!within_limits())
             return Err(failure());
 
+        // Extract inert fragments before walking the document for styles or scripts.
+        auto &tree = result_.tree;
+        const auto count = tree.nodes().len();
+        for (NodeId id {}; usize(id) < count; ++id) {
+            if (tree.node(id).kind != NodeKind::Element || tree.node(id).name.as_str() != "template"_str)
+                continue;
+            if (tree.nodes().len() >= max_nodes)
+                return Err(Error::Limit);
+            if (tree.ensure_template_contents(id, true) == no_node)
+                return Err(Error::InvalidInput);
+        }
+        if (!collect_styles)
+            return Ok(rstd::move(result_));
         auto defaults = StyleSheet::parse(default_css, StyleOrigin::UserAgent);
         if (defaults.is_err())
             return Err(defaults.unwrap_err());
@@ -963,7 +997,8 @@ class TreeBuilder {
     }
 };
 
-auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options = {}) -> Result<HtmlDocument, Error> {
+auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options = {}, bool collect_styles = true)
+    -> Result<HtmlDocument, Error> {
     if (size(input) > max_input)
         return Err(Error::Limit);
     TreeBuilder builder(context, options);
@@ -988,7 +1023,7 @@ auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options =
             builder.text(value);
             break;
         case TokenKind::Eof:
-            return builder.finish();
+            return builder.finish(collect_styles);
         }
     }
     return Err(builder.failure());
@@ -1000,7 +1035,7 @@ auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeI
         return no_node;
     const auto has_background = [&](NodeId id) {
         const auto &style = styles[usize(id)];
-        return style.background.alpha || !style.background_image.is_empty();
+        return style.background.alpha || !style.background_image.is_empty() || style.background_gradient;
     };
     for (auto id : tree.node(tree.root()).children) {
         const auto &root = tree.node(id);
@@ -1042,25 +1077,63 @@ auto HtmlDocument::create_html_document(Option<ref<str>> name, usize limit, Opti
     return Ok(NodeId(document));
 }
 
+auto is_custom_element_name(ref<str> name) -> bool {
+    const auto first = byte(name, {});
+    if (first < 'a' || first > 'z' || !name->contains("-"_str) ||
+        among(name, { "annotation-xml"_str, "color-profile"_str, "font-face"_str, "font-face-src"_str,
+                      "font-face-uri"_str, "font-face-format"_str, "font-face-name"_str, "missing-glyph"_str }))
+        return false;
+    for (usize i {}; i < size(name); ++i) {
+        const auto c = byte(name, i);
+        if (!c || white(c) || c == '/' || c == '>' || c != lower(c))
+            return false;
+    }
+    return true;
+}
+
 auto HtmlDocument::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
     if (!tree.contains(host) || tree.node(host).kind != NodeKind::Element)
         return None();
     const auto name = tree.node(host).name.as_str();
     if (!among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str,
                        "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str,
-                       "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str })) {
-        const auto first = byte(name, {});
-        if (first < 'a' || first > 'z' || !name->contains("-"_str) ||
-            among(name, { "annotation-xml"_str, "color-profile"_str, "font-face"_str, "font-face-src"_str,
-                          "font-face-uri"_str, "font-face-format"_str, "font-face-name"_str, "missing-glyph"_str }))
-            return None();
-        for (usize i {}; i < size(name); ++i) {
-            const auto c = byte(name, i);
-            if (!c || white(c) || c == '/' || c == '>' || c != lower(c))
-                return None();
+                       "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str }) && !is_custom_element_name(name))
+        return None();
+    auto root = tree.attach_shadow(host, mode);
+    if (root)
+        shadow_roots_.push(tree.handle(*root));
+    return root;
+}
+
+void HtmlDocument::refresh_shadow_styles() {
+    if (shadow_roots_.is_empty())
+        return;
+    sheets.retain([](const StyleSheet &sheet) { return sheet.scope().id == no_node; });
+    shadow_roots_.retain([&](NodeHandle root) { return tree.handle(root.id) == root; });
+    for (auto root : shadow_roots_) {
+        if (tree.tree_root(root.id, true) != tree.root())
+            continue;
+        auto nodes = tree.subtree(root.id);
+        while (auto id = nodes.next()) {
+            const auto &node = tree.node(*id);
+            if (node.name.as_str() != "style"_str || !screen_style(node))
+                continue;
+            String source;
+            for (auto child : node.children)
+                if (tree.node(child).kind == NodeKind::Text)
+                    source.push_str(tree.node(child).text.as_str());
+            if (source.is_empty())
+                continue;
+            if (auto found = shadow_sources_.get_mut(source)) {
+                (*found)->used = true;
+                sheets.push((*found)->sheet.in_shadow(root));
+            } else if (auto parsed = StyleSheet::parse(source.as_str())) {
+                sheets.push(parsed->in_shadow(root));
+                shadow_sources_.insert(rstd::move(source), ShadowSheet { parsed.unwrap(), true });
+            }
         }
     }
-    return tree.attach_shadow(host, mode);
+    shadow_sources_.retain([](const String &, ShadowSheet &entry) { return rstd::exchange(entry.used, false); });
 }
 
 void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value) {
@@ -1098,7 +1171,7 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
         if (const auto &value = source.node(id).control_value)
             target.set_control_value(result, value->as_str());
         if (const auto &checked = source.node(id).control_checked)
-            target.set_control_checked(result, *checked);
+            target.set_control_checked(result, *checked, source.node(id).dirty_checked);
         update_element(target, result);
         return result;
     };
@@ -1109,7 +1182,13 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             usize index {};
         };
         Vec<Frame> path;
-        path.push({ root, result });
+        auto descend = [&](NodeId src, NodeId dst) {
+            path.push({ src, dst });
+            const auto content = source.node(src).template_contents;
+            if (content != no_node)
+                path.push({ content, target.ensure_template_contents(dst) });
+        };
+        descend(root, result);
         while (!path.is_empty()) {
             auto &frame = path[path.len() - usize(1)];
             if (frame.index == source.node(frame.src).children.len()) {
@@ -1119,7 +1198,7 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             const auto child = source.node(frame.src).children[frame.index++];
             const auto next = copy(child);
             target.append_child(frame.dst, next);
-            path.push({ child, next });
+            descend(child, next);
         }
     }
     return result;
@@ -1142,7 +1221,7 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
 auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
     if (!tree.contains(id) || tree.node(id).host != no_node)
         return Err(Error::InvalidInput);
-    auto walk = tree.subtree(id);
+    auto walk = tree.subtree(id, true);
     usize count {};
     while (walk.next()) {
         if (++count > limit)
@@ -1160,18 +1239,22 @@ auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Recl
 auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim) -> Result<empty, Error> {
     if (!tree.contains(id))
         return Err(Error::InvalidInput);
-    const auto context = tree.node(id).host != no_node ? tree.node(id).host : id;
-    if (tree.node(context).kind != NodeKind::Element)
+    const auto context = tree.node(id).kind == NodeKind::DocumentFragment ? tree.node(id).storage_parent() : id;
+    if (context == no_node || tree.node(context).kind != NodeKind::Element)
         return Err(Error::InvalidInput);
-    auto parsed = parse_fragment(markup, tree.node(context).name.as_str());
+    auto parsed = parse_html(markup, Some(tree.node(context).name.as_str()), {}, false);
     if (!parsed)
         return Err(parsed.unwrap_err());
     const auto &fragment = parsed->tree;
-    const auto added = fragment.node_count() - usize(1);
+    const bool is_template = tree.node(id).name.as_str() == "template"_str;
+    const auto added = fragment.node_count() - usize(1) +
+                       usize(is_template && tree.node(id).template_contents == no_node ? 1 : 0);
     if (tree.node_count() + added > limit && reclaim)
         (**reclaim)();
     if (tree.node_count() + added > limit || !tree.contains(id))
         return Err(Error::Limit);
+    if (is_template)
+        id = tree.ensure_template_contents(id);
     tree.set_text_content(id, ""_str);
     for (auto child : fragment.node(fragment.root()).children)
         tree.append_child(id, copy_subtree(tree, fragment, child, true));
@@ -1189,7 +1272,8 @@ auto HtmlDocument::inner_html(NodeId id) const -> String {
     while (!path.is_empty()) {
         auto &frame = path[path.len() - usize(1)];
         const auto &node = tree.node(frame.id);
-        if (frame.index == node.children.len()) {
+        const auto &children = node.template_contents == no_node ? node.children : tree.node(node.template_contents).children;
+        if (frame.index == children.len()) {
             if (frame.id != id) {
                 out.push_str("</"_str);
                 out.push_str(node.name.as_str());
@@ -1198,7 +1282,7 @@ auto HtmlDocument::inner_html(NodeId id) const -> String {
             path.pop_back();
             continue;
         }
-        const auto child = node.children[frame.index++];
+        const auto child = children[frame.index++];
         const auto &item = tree.node(child);
         if (item.kind == NodeKind::DocumentType) {
             out.push_str("<!DOCTYPE "_str);

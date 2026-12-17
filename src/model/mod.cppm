@@ -49,12 +49,14 @@ enum class InsertionError { Hierarchy, NotFound };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
 enum class ShadowMode { Open, Closed };
+enum class TopLayerKind { None, Modal, Popover };
 enum class ContentRole { Normal,
                          LineBreak,
                          Image,
                          TextInput,
+                         TextArea,
                          Select };
-enum class ControlKind { None, Text, Checkbox, Select, Button, Hidden };
+enum class ControlKind { None, Text, Checkbox, Radio, Select, Button, Hidden };
 struct Attribute {
     String name, value;
 };
@@ -68,19 +70,24 @@ struct Node {
     Vec<NodeId> children;
     // Shadow roots are fragments. Neither edge participates in ordinary DOM traversal.
     NodeId shadow_root { no_node }, host { no_node };
+    // Template contents share the arena without participating in the composed tree.
+    NodeId template_contents { no_node }, template_owner { no_node };
     ShadowMode mode { ShadowMode::Open };
+    TopLayerKind top_layer { TopLayerKind::None };
     ContentRole role { ContentRole::Normal };
     int list_start { 1 };
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
     Option<String> control_value;
     Option<bool> control_checked;
+    bool dirty_checked {};
     Option<NodeId> control_selection;
     rstd::uint64_t generation {};
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool { return role == ContentRole::Image && (local_image || !resource.is_empty()); }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
+    auto storage_parent() const -> NodeId { return template_owner != no_node ? template_owner : parent_or_host(); }
 };
 
 class TreeCursor;
@@ -88,7 +95,14 @@ class TreeCursor;
 class Document {
     Vec<Node> nodes_;
     Vec<NodeId> free_;
+    Vec<NodeId> top_layer_;
+    void clear_top_layer(NodeId subtree);
     NameCase names_;
+    rstd::uint64_t radio_revision_ {};
+    void update_textarea(NodeId id);
+    void control_attribute_changed(NodeId id, ref<str> name);
+    void reconcile_radio(NodeId id);
+    void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
     void adopt(NodeId id, NodeId document);
     void reparent(NodeId parent, NodeId child, NodeId reference);
@@ -108,12 +122,14 @@ class Document {
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Preorder including the start node. Structural changes invalidate the cursor.
-    auto subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
+    auto subtree(NodeId start, bool include_templates = false) const [[clang::lifetimebound]] -> TreeCursor;
     auto shadow_including_subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
     auto tree_root(NodeId start, bool composed = false) const -> NodeId;
     auto host_including_contains(NodeId ancestor, NodeId descendant) const -> bool;
     auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
     auto layout_parent(NodeId id) const -> NodeId;
+    auto top_layer() const [[clang::lifetimebound]] -> slice<NodeId> { return top_layer_.as_slice(); }
+    auto set_top_layer(NodeId id, TopLayerKind kind) -> bool;
 
     // All documents in this arena share node identities, including after adoption.
     auto create_document() -> NodeId;
@@ -121,6 +137,7 @@ class Document {
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0) -> NodeId;
     auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_fragment(NodeId document = 0) -> NodeId;
+    auto ensure_template_contents(NodeId id, bool transfer_children = false) -> NodeId;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     // DOM insertion validates a complete fragment and enforces document structure.
     auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
@@ -135,9 +152,14 @@ class Document {
     void set_attribute(NodeId node, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId node, ref<str> name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
+    auto form_owner(NodeId id) const -> NodeId;
+    auto form_controls(NodeId form) const -> Vec<NodeId>;
+    void reset_control(NodeId id);
     auto control_disabled(NodeId id) const -> bool;
     auto control_checked(NodeId id) const -> bool;
-    void set_control_checked(NodeId id, bool checked);
+    void set_control_checked(NodeId id, bool checked, bool dirty = true);
+    auto radio_group(NodeId id) const -> Vec<NodeId>;
+    auto radio_revision() const -> rstd::uint64_t { return radio_revision_; }
     auto option_select(NodeId option) const -> NodeId;
     auto select_options(NodeId id) const -> Vec<NodeId>;
     auto selected_option(NodeId id) const -> NodeId;
@@ -164,10 +186,10 @@ class TreeCursor {
     const Document *document_;
     Vec<Frame> path_;
     NodeId pending_;
-    bool include_shadow_;
+    bool include_shadow_, include_templates_;
     friend class Document;
-    TreeCursor(const Document &document, NodeId start, bool include_shadow)
-        : document_(&document), pending_(start), include_shadow_(include_shadow) {}
+    TreeCursor(const Document &document, NodeId start, bool include_shadow, bool include_templates = false)
+        : document_(&document), pending_(start), include_shadow_(include_shadow), include_templates_(include_templates) {}
 
   public:
     auto next() -> Option<NodeId>;

@@ -49,6 +49,8 @@ enum class Match { Tag,
                    Substring,
                    FirstChild,
                    LastChild,
+                   Modal,
+                   PopoverOpen,
                    Checked,
                    Disabled,
                    Enabled,
@@ -65,6 +67,7 @@ struct Compound {
     Vec<Condition> conditions;
     Vec<Vec<Condition>> excluded;
     Relation relation { Relation::Descendant };
+    bool host {};
 };
 struct Specificity {
     unsigned ids {}, classes {}, tags {};
@@ -151,6 +154,12 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                 }
                 if (pseudo)
                     return None();
+                if (same_keyword(word, "host"_str) && !nested && selector.compounds.is_empty() && !present) {
+                    compound.host = true;
+                    ++selector.weight.classes;
+                    present = true;
+                    break;
+                }
                 if (same_keyword(word, "not"_str) && !nested && cursor.take('(')) {
                     Tokenizer arguments { cursor.read_components(")"_str) };
                     if (!cursor.take(')'))
@@ -175,6 +184,10 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                     compound.conditions.push({ Match::FirstChild });
                 else if (same_keyword(word, "last-child"_str))
                     compound.conditions.push({ Match::LastChild });
+                else if (same_keyword(word, "modal"_str))
+                    compound.conditions.push({ Match::Modal });
+                else if (same_keyword(word, "popover-open"_str))
+                    compound.conditions.push({ Match::PopoverOpen });
                 else if (same_keyword(word, "checked"_str))
                     compound.conditions.push({ Match::Checked });
                 else if (same_keyword(word, "disabled"_str))
@@ -309,8 +322,12 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         return node.parent == no_node || edge_child(doc, node.parent, false) == id;
     case Match::LastChild:
         return node.parent == no_node || edge_child(doc, node.parent, true) == id;
+    case Match::Modal:
+        return node.top_layer == TopLayerKind::Modal;
+    case Match::PopoverOpen:
+        return node.top_layer == TopLayerKind::Popover;
     case Match::Checked:
-        if (doc.control_kind(id) == ControlKind::Checkbox)
+        if (auto kind = doc.control_kind(id); kind == ControlKind::Checkbox || kind == ControlKind::Radio)
             return doc.control_checked(id);
         if (const auto parent = doc.option_select(id); parent != no_node)
             return doc.selected_option(parent) == id;
@@ -318,8 +335,7 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
     case Match::Disabled:
     case Match::Enabled:
         if (doc.control_kind(id) == ControlKind::None && node.name.as_str() != "option"_str &&
-            node.name.as_str() != "optgroup"_str && node.name.as_str() != "fieldset"_str &&
-            node.name.as_str() != "textarea"_str)
+            node.name.as_str() != "optgroup"_str && node.name.as_str() != "fieldset"_str)
             return false;
         return doc.control_disabled(id) == (condition.match == Match::Disabled);
     case Match::Root:
@@ -330,7 +346,9 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
     return false;
 }
 
-auto matches_at(const Selector &selector, usize index, const Document &doc, NodeId id, unsigned &steps) -> bool {
+auto matches_at(const Selector &selector, usize index, const Document &doc, NodeId id, unsigned &steps, NodeId scope) -> bool {
+    if (selector.compounds[index].host)
+        return scope != no_node && (id == scope || id == doc.node(scope).host);
     if (id == no_node || !steps || doc.node(id).kind != NodeKind::Element)
         return false;
     --steps;
@@ -350,21 +368,21 @@ auto matches_at(const Selector &selector, usize index, const Document &doc, Node
         return true;
     const auto preceding = index - usize(1);
     if (compound.relation == Relation::Adjacent)
-        return matches_at(selector, preceding, doc, previous_element(doc, id), steps);
+        return matches_at(selector, preceding, doc, previous_element(doc, id), steps, scope);
     auto parent = doc.node(id).parent;
     if (compound.relation == Relation::Child)
-        return matches_at(selector, preceding, doc, parent, steps);
+        return matches_at(selector, preceding, doc, parent, steps, scope);
     while (parent != no_node && steps) {
-        if (matches_at(selector, preceding, doc, parent, steps))
+        if (matches_at(selector, preceding, doc, parent, steps, scope))
             return true;
         parent = doc.node(parent).parent;
     }
     return false;
 }
 
-auto matches_subject(const Selector &selector, const Document &doc, NodeId id) -> bool {
+auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId scope = no_node) -> bool {
     unsigned steps { 65536 };
-    return matches_at(selector, selector.compounds.len() - usize(1), doc, id, steps);
+    return matches_at(selector, selector.compounds.len() - usize(1), doc, id, steps, scope);
 }
 auto matches(const Selector &selector, const Document &doc, NodeId id) -> bool {
     return selector.pseudo == PseudoElement::None && matches_subject(selector, doc, id);
@@ -407,6 +425,7 @@ enum class Property {
     Width,
     Height,
     MaxWidth,
+    MaxHeight,
     AspectRatio,
     ObjectFit,
     ObjectPosition,
@@ -444,6 +463,7 @@ enum class Property {
     Decoration,
     ListStyle,
     Count,
+    Custom,
 };
 using P = Property;
 constexpr unsigned property_count = static_cast<unsigned>(P::Count);
@@ -500,6 +520,7 @@ constexpr Keyword<Property> properties[] {
     { "width"_str, P::Width },
     { "height"_str, P::Height },
     { "max-width"_str, P::MaxWidth },
+    { "max-height"_str, P::MaxHeight },
     { "aspect-ratio"_str, P::AspectRatio },
     { "object-fit"_str, P::ObjectFit },
     { "object-position"_str, P::ObjectPosition },
@@ -548,8 +569,8 @@ constexpr Keyword<Display> displays[] {
     { "table-row"_str, Display::TableRow },
     { "table-cell"_str, Display::TableCell },
     { "table-row-group"_str, Display::TableRowGroup },
-    { "table-header-group"_str, Display::TableRowGroup },
-    { "table-footer-group"_str, Display::TableRowGroup },
+    { "table-header-group"_str, Display::TableHeaderGroup },
+    { "table-footer-group"_str, Display::TableFooterGroup },
     { "table-caption"_str, Display::TableCaption },
 };
 constexpr Keyword<bool> box_sizing[] {
@@ -565,6 +586,14 @@ constexpr Keyword<FloatSide> float_sides[] {
     { "none"_str, FloatSide::None },
     { "left"_str, FloatSide::Left },
     { "right"_str, FloatSide::Right },
+};
+constexpr Keyword<ClearSide> clear_sides[] {
+    { "none"_str, ClearSide::None },
+    { "left"_str, ClearSide::Left },
+    { "right"_str, ClearSide::Right },
+    { "both"_str, ClearSide::Both },
+    { "inline-start"_str, ClearSide::InlineStart },
+    { "inline-end"_str, ClearSide::InlineEnd },
 };
 constexpr Keyword<Overflow> overflows[] {
     { "visible"_str, Overflow::Visible },
@@ -761,21 +790,29 @@ auto length(ref<str> value, bool allow_auto = false) -> Option<Length> {
         return Some(Length { number->number, LengthUnit::Em });
     if (same_keyword(unit, "rem"_str))
         return Some(Length { number->number, LengthUnit::Rem });
+    if (same_keyword(unit, "vh"_str))
+        return Some(Length { number->number, LengthUnit::Vh });
+    if (same_keyword(unit, "vw"_str))
+        return Some(Length { number->number, LengthUnit::Vw });
     if (auto ratio = lookup(unit, physical_units))
         return Some(Length { number->number * *ratio });
     return None();
 }
-auto computed_length(Length input, Scalar em_size, Scalar root_em) -> Length {
+auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport = {}) -> Length {
+    if (input.unit == LengthUnit::Vw)
+        return { input.value * viewport.width / 100, LengthUnit::Px };
+    if (input.unit == LengthUnit::Vh)
+        return { input.value * viewport.height / 100, LengthUnit::Px };
     if (input.unit == LengthUnit::Em)
         return { input.value * em_size, LengthUnit::Px };
     if (input.unit == LengthUnit::Rem)
         return { input.value * root_em, LengthUnit::Px };
     return input;
 }
-auto relative_length(Length input, Scalar em_size, Scalar root_em) -> Scalar {
+auto relative_length(Length input, Scalar em_size, Scalar root_em, Size viewport) -> Scalar {
     if (input.unit == LengthUnit::Percent)
         return input.value * em_size / 100;
-    return computed_length(input, em_size, root_em).value;
+    return computed_length(input, em_size, root_em, viewport).value;
 }
 auto as_border_width(ref<str> value) -> Option<Length> {
     if (auto width = lookup(value, border_widths))
@@ -903,14 +940,89 @@ auto url(Tokenizer &cursor) -> Option<String> {
         return None();
     return source;
 }
-auto background_image(ref<str> value) -> Option<String> {
-    if (same_keyword(value, "none"_str))
-        return Some(String {});
-    Tokenizer cursor { value };
-    auto source = url(cursor);
-    if (!cursor.end())
+struct BackgroundImage {
+    String source;
+    Option<rstd::sync::Arc<LinearGradient>> gradient;
+};
+auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
+    LinearGradient gradient;
+    auto component = trim(cursor.read_components(",)"_str));
+    bool direction = true;
+    if (auto angle = numeric(component); angle &&
+        same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
+        const f64 radians(angle->number * 0.017453292519943295);
+        gradient.direction = { radians.sin().to_primitive(), -radians.cos().to_primitive() };
+    } else if (same_keyword(component, "to right"_str))
+        gradient.direction = { 1, 0 };
+    else if (same_keyword(component, "to left"_str))
+        gradient.direction = { -1, 0 };
+    else if (same_keyword(component, "to top"_str))
+        gradient.direction = { 0, -1 };
+    else if (!same_keyword(component, "to bottom"_str))
+        direction = false;
+    if (direction) {
+        if (!cursor.take(','))
+            return None();
+        component = trim(cursor.read_components(",)"_str));
+    }
+    auto &stops = gradient.stops;
+    for (;;) {
+        if (stops.len() >= usize(256))
+            return None();
+        Tokenizer item { component };
+        const auto text = item.read_components(""_str, true);
+        const auto color = parse_color(text);
+        if (!color)
+            return None();
+        Scalar offset = -1;
+        if (item.skip_space()) {
+            auto position = length(trim(item.read_components(""_str)));
+            if (!position || position->unit != LengthUnit::Percent || position->value < 0 || position->value > 100)
+                return None();
+            offset = position->value / 100;
+        }
+        stops.push({ offset, *color, same_keyword(text, "currentcolor"_str) });
+        if (!cursor.take(','))
+            break;
+        component = trim(cursor.read_components(",)"_str));
+    }
+    if (stops.len() < usize(2) || !cursor.take(')') || !cursor.end())
         return None();
-    return source;
+    if (stops[usize()].offset < 0)
+        stops[usize()].offset = 0;
+    if (auto &last = stops[stops.len() - usize(1)]; last.offset < 0)
+        last.offset = 1;
+    usize previous {};
+    for (usize i { 1 }; i < stops.len(); ++i) {
+        if (stops[i].offset < 0)
+            continue;
+        const auto start = stops[previous].offset;
+        stops[i].offset = rstd::cmp::max(stops[i].offset, start);
+        const auto step = (stops[i].offset - start) / Scalar((i - previous).to_primitive());
+        for (auto j = previous + usize(1); j < i; ++j)
+            stops[j].offset = start + step * Scalar((j - previous).to_primitive());
+        previous = i;
+    }
+    return Some(rstd::move(gradient));
+}
+
+auto background_image(ref<str> value) -> Option<BackgroundImage> {
+    if (same_keyword(value, "none"_str))
+        return Some(BackgroundImage {});
+    Tokenizer cursor { value };
+    const auto start = cursor.checkpoint();
+    auto function = cursor.identifier();
+    if (function && same_keyword(function->as_str(), "linear-gradient"_str) && cursor.take('(')) {
+        auto gradient = linear_gradient(cursor);
+        if (!gradient)
+            return None();
+        return Some(BackgroundImage { String::make(value), Some(rstd::sync::Arc<LinearGradient>::make(gradient.unwrap())) });
+    }
+    cursor.rewind(start);
+    auto source = url(cursor);
+    if (!source || !cursor.end())
+        return None();
+    return Some(BackgroundImage { source.unwrap() });
 }
 auto sequential_weight(ref<str> value) -> Option<unsigned> {
     if (auto amount = numeric(value); amount && amount->length == value->len() && amount->number >= 1 &&
@@ -979,8 +1091,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::Content:
         return same_keyword(value, "none"_str) || same_keyword(value, "normal"_str);
     case P::Clear:
-        return same_keyword(value, "both"_str) || lookup(value, float_sides).is_some() ||
-               same_keyword(value, "inline-start"_str) || same_keyword(value, "inline-end"_str);
+        return lookup(value, clear_sides).is_some();
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
     case P::Position:
@@ -1046,6 +1157,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::BackgroundSize:
         return background_size(value).is_some();
     case P::MaxWidth:
+    case P::MaxHeight:
         if (same_keyword(value, "none"_str))
             return true;
         [[fallthrough]];
@@ -1104,6 +1216,7 @@ auto valid(Property property, ref<str> value) -> bool {
         return decorations(value).is_some();
     case P::ListStyle:
         return lookup(value, marker_styles).is_some();
+    case P::Custom:
     case P::Count:
         return false;
     }
@@ -1121,6 +1234,12 @@ struct Declaration {
     Scalar opacity {};
     AspectRatio ratio;
     bool quoted {};
+    String name;
+    Option<rstd::sync::Arc<LinearGradient>> gradient;
+
+    auto same_property(const Declaration &other) const -> bool {
+        return property == other.property && (property != P::Custom || name == other.name);
+    }
 };
 
 auto translation(ref<str> value, Vec<Length> &terms) -> bool {
@@ -1231,14 +1350,17 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         Declaration result { property, String::make(value), important };
         if (grid_tracks(value, result.tracks))
             output.push(rstd::move(result));
-    } else if ((property == P::Width || property == P::Height || property == P::MaxWidth || property == P::MinHeight) &&
+    } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
+                property == P::MinHeight || property == P::MaxHeight ||
+                (property >= P::MarginTop && property <= P::MarginLeft)) &&
                value->contains("("_str)) {
         Declaration result { property, String::make(value), important };
         if (size_sum(value, result.terms))
             output.push(rstd::move(result));
     } else if (property == P::BackgroundImage) {
         if (auto image = background_image(value))
-            output.push({ property, rstd::move(image).unwrap(), important, Resolution::Specified });
+            output.push({ .property = property, .value = rstd::move(image->source), .important = important,
+                          .resolved = Resolution::Specified, .gradient = rstd::move(image->gradient) });
     } else if (property == P::Content && !value->is_empty() && (byte_at(value, {}) == '"' || byte_at(value, {}) == '\'')) {
         Tokenizer cursor { value };
         auto string = cursor.quoted();
@@ -1414,7 +1536,7 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
         return;
     }
     Option<ref<str>> color, repeat;
-    Option<String> image;
+    Option<BackgroundImage> image;
     String position, size;
     Tokenizer cursor { value };
     bool after_slash {};
@@ -1448,13 +1570,15 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
         (!repeat && !image && !color && position.is_empty()))
         return;
     declare(output, P::Background, color ? *color : "transparent"_str, important);
-    output.push({ P::BackgroundImage, rstd::move(image).unwrap_or(String {}), important, Resolution::Specified });
+    auto background = rstd::move(image).unwrap_or(BackgroundImage {});
+    output.push({ .property = P::BackgroundImage, .value = rstd::move(background.source), .important = important,
+                  .resolved = Resolution::Specified, .gradient = rstd::move(background.gradient) });
     declare(output, P::BackgroundRepeat, repeat ? *repeat : "repeat"_str, important);
     declare(output, P::BackgroundPosition, position.is_empty() ? "0% 0%"_str : position.as_str(), important);
     declare(output, P::BackgroundSize, size.is_empty() ? "auto"_str : size.as_str(), important);
 }
 
-void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
+void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (auto property = lookup(name, properties)) {
         declare(output, *property, value, important);
     } else if (same_keyword(name, "flex"_str)) {
@@ -1508,6 +1632,49 @@ void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool import
                 declare(output, P::ListStyle, word, important);
     } else if (same_keyword(name, "font"_str)) {
         font(output, value, important);
+    }
+}
+
+auto custom_name(ref<str> name) -> bool {
+    return name->len() > usize(2) && name->starts_with("--"_str);
+}
+
+auto next_variable(Tokenizer &cursor) -> Option<usize> {
+    while (!cursor.end()) {
+        if (cursor.peek() == '"' || cursor.peek() == '\'') {
+            cursor.quoted();
+        } else if (cursor.starts_identifier()) {
+            const auto start = cursor.position();
+            auto word = cursor.identifier();
+            if (word && same_keyword(word->as_str(), "var"_str) && cursor.take('('))
+                return Some(usize(start));
+            if (cursor.position() == start)
+                cursor.advance();
+        } else {
+            cursor.advance();
+        }
+    }
+    return None();
+}
+
+void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
+    if (custom_name(name)) {
+        output.push({ .property = P::Custom, .value = String::make(value), .important = important,
+                      .name = String::make(name) });
+        return;
+    }
+    Tokenizer cursor { value };
+    if (!value->contains("("_str) || !next_variable(cursor)) {
+        assign_fixed(output, name, value, important);
+        return;
+    }
+    // A shorthand competes in the cascade before its variables are substituted.
+    const auto first = output.len();
+    assign_fixed(output, name, "initial"_str, important);
+    for (auto i = first; i < output.len(); ++i) {
+        output[i].name = String::make(name);
+        output[i].value = String::make(value);
+        output[i].resolved = Resolution::Specified;
     }
 }
 
@@ -1569,21 +1736,7 @@ auto parse_selector_list(ref<str> source) -> Vec<Selector> {
     return {};
 }
 
-struct WidthQuery {
-    Scalar minimum {}, maximum { 16'777'216 };
-    bool conditional {};
-
-    auto matches(Option<Scalar> width) const -> bool {
-        return !conditional || (width && *width >= minimum && *width <= maximum);
-    }
-};
-
-auto media_query(ref<str> prelude, WidthQuery query) -> Option<WidthQuery> {
-    Tokenizer cursor { prelude };
-    cursor.take('@');
-    auto name = cursor.identifier();
-    if (!name || !same_keyword(name->as_str(), "media"_str))
-        return None();
+auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery> {
     cursor.skip_space();
     if (auto type = cursor.identifier()) {
         if (!same_keyword(type->as_str(), "all"_str) && !same_keyword(type->as_str(), "screen"_str))
@@ -1605,7 +1758,8 @@ auto media_query(ref<str> prelude, WidthQuery query) -> Option<WidthQuery> {
         if (!feature || !cursor.take(':'))
             return None();
         const auto dimension = length(trim(cursor.read_components(")"_str)));
-        if (!dimension || dimension->unit == LengthUnit::Percent || !cursor.take(')'))
+        if (!dimension || dimension->unit == LengthUnit::Percent || dimension->unit == LengthUnit::Vh ||
+            dimension->unit == LengthUnit::Vw || !cursor.take(')'))
             return None();
         const auto limit = computed_length(*dimension, 16, 16).value;
         if (same_keyword(feature->as_str(), "max-width"_str))
@@ -1628,7 +1782,7 @@ auto media_query(ref<str> prelude, WidthQuery query) -> Option<WidthQuery> {
 struct Rule {
     Vec<Selector> selectors;
     Vec<Declaration> declarations;
-    WidthQuery query;
+    MediaQuery query;
 };
 
 auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
@@ -1648,7 +1802,7 @@ auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
     return true;
 }
 
-void read_rules(Vec<Rule> &rules, ref<str> source, WidthQuery query, unsigned depth, Vec<String> *imports = nullptr) {
+void read_rules(Vec<Rule> &rules, ref<str> source, MediaQuery query, unsigned depth, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
     while (cursor.skip_space(), !cursor.end()) {
         const auto prelude = cursor.read_components("{;}"_str);
@@ -1663,9 +1817,13 @@ void read_rules(Vec<Rule> &rules, ref<str> source, WidthQuery query, unsigned de
         if (!prelude->is_empty() && byte_at(prelude, {}) == '@') {
             const auto content = cursor.read_components("}"_str);
             cursor.take('}');
-            if (depth < 16)
-                if (auto nested = media_query(prelude, query))
+            Tokenizer condition { prelude };
+            condition.take('@');
+            auto name = condition.identifier();
+            if (depth < 16 && name && same_keyword(name->as_str(), "media"_str)) {
+                if (auto nested = media_conditions(condition, query))
                     read_rules(rules, content, *nested, depth + 1);
+            }
             continue;
         }
         auto selectors = parse_selector_list(prelude);
@@ -1702,6 +1860,17 @@ struct Winner {
 struct Cascade {
     Winner element[property_count];
     Winner content, display, clear, white_space, position, floating;
+    Vec<Winner> variables;
+
+    auto target(const Declaration &declaration) -> Winner * {
+        if (declaration.property != P::Custom)
+            return &element[static_cast<unsigned>(declaration.property)];
+        for (auto &winner : variables)
+            if (winner.declaration->name == declaration.name)
+                return &winner;
+        variables.push({});
+        return &variables[variables.len() - usize(1)];
+    }
 
     auto after(Property property) -> Winner * {
         switch (property) {
@@ -1735,11 +1904,12 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
            bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
     for (const auto &declaration : declarations) {
         auto *target = pseudo == PseudoElement::After ? cascade.after(declaration.property)
-                                                     : &cascade.element[static_cast<unsigned>(declaration.property)];
+                                                     : cascade.target(declaration);
         if (!target)
             continue;
         auto &winner = *target;
-        const unsigned rank = origin == 2 && declaration.important ? 3 : origin;
+        const unsigned rank = origin == 2 ? (declaration.important ? 4 : 3)
+                              : origin == 3 ? (declaration.important ? 5 : 2) : origin;
         if (winner.declaration) {
             if (winner.rank != rank ? winner.rank > rank :
                 winner.in_line != in_line ? winner.in_line :
@@ -1815,6 +1985,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::ZIndex:
         style.z_index = other.z_index;
+        style.z_auto = other.z_auto;
         break;
     case P::OverflowX:
         style.overflow_x = other.overflow_x;
@@ -1890,6 +2061,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::MaxWidth:
         style.max_width = other.max_width;
         break;
+    case P::MaxHeight:
+        style.max_height = other.max_height;
+        break;
     case P::AspectRatio:
         style.aspect_ratio = other.aspect_ratio;
         style.aspect_ratio_fallback = other.aspect_ratio_fallback;
@@ -1905,6 +2079,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::BackgroundImage:
         style.background_image = other.background_image.clone();
+        style.background_gradient = other.background_gradient.clone();
         break;
     case P::BackgroundPosition:
         style.background_position = other.background_position;
@@ -1995,15 +2170,18 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::ListStyle:
         style.list_style = other.list_style;
         break;
-    case P::Content:
     case P::Clear:
+        style.clear = other.clear;
+        break;
+    case P::Content:
+    case P::Custom:
     case P::Count:
         break;
     }
 }
 
 void set_property(Property property, ComputedStyle &style, LineHeight &metadata, const Declaration &declaration,
-                  const ComputedStyle &parent, Scalar root_em) {
+                  const ComputedStyle &parent, Scalar root_em, Size viewport = {}) {
     const auto value = declaration.value.as_str();
     auto dimension = [&] {
         if (!declaration.terms.is_empty()) {
@@ -2014,15 +2192,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                     relative = true;
                     percent += term.value;
                 } else {
-                    pixels += computed_length(term, style.font_size, root_em).value;
+                    pixels += computed_length(term, style.font_size, root_em, viewport).value;
                 }
             }
-            return relative ? Length { percent, LengthUnit::Percent, pixels } : Length { rstd::cmp::max(0., pixels) };
+            const auto margin = property >= P::MarginTop && property <= P::MarginLeft;
+            return relative ? Length { percent, LengthUnit::Percent, pixels } :
+                              Length { margin ? pixels : rstd::cmp::max(0., pixels) };
         }
-        return computed_length(length(value, true).unwrap(), style.font_size, root_em);
+        return computed_length(length(value, true).unwrap(), style.font_size, root_em, viewport);
     };
     auto border_width = [&] {
-        return computed_length(as_border_width(value).unwrap(), style.font_size, root_em);
+        return computed_length(as_border_width(value).unwrap(), style.font_size, root_em, viewport);
     };
     switch (property) {
     case P::Display:
@@ -2053,7 +2233,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.inset.left = dimension();
         break;
     case P::ZIndex:
-        style.z_index = same_keyword(value, "auto"_str) ? 0 : rstd::from_str<i32>(value).unwrap().to_primitive();
+        style.z_auto = same_keyword(value, "auto"_str);
+        style.z_index = style.z_auto ? 0 : rstd::from_str<i32>(value).unwrap().to_primitive();
         break;
     case P::OverflowX:
         style.overflow_x = lookup(value, overflows).unwrap();
@@ -2064,8 +2245,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Transform:
         style.transformed = !declaration.terms.is_empty();
         if (style.transformed) {
-            style.translate_x = computed_length(declaration.terms[usize()], style.font_size, root_em);
-            style.translate_y = computed_length(declaration.terms[usize(1)], style.font_size, root_em);
+            style.translate_x = computed_length(declaration.terms[usize()], style.font_size, root_em, viewport);
+            style.translate_y = computed_length(declaration.terms[usize(1)], style.font_size, root_em, viewport);
         }
         break;
     case P::Opacity:
@@ -2097,7 +2278,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         auto &tracks = property == P::GridTemplateRows ? style.grid.rows : style.grid.columns;
         tracks = declaration.tracks.clone();
         for (auto &track : tracks)
-            track.size = computed_length(track.size, style.font_size, root_em);
+            track.size = computed_length(track.size, style.font_size, root_em, viewport);
         break;
     }
     case P::JustifyContent:
@@ -2133,6 +2314,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::MaxWidth:
         style.max_width = same_keyword(value, "none"_str) ? None<Length>() : Some(dimension());
         break;
+    case P::MaxHeight:
+        style.max_height = same_keyword(value, "none"_str) ? None<Length>() : Some(dimension());
+        break;
     case P::AspectRatio:
         style.aspect_ratio = declaration.ratio.value > 0 ? Some(Scalar(declaration.ratio.value)) : None<Scalar>();
         style.aspect_ratio_fallback = declaration.ratio.fallback;
@@ -2144,23 +2328,25 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BackgroundPosition: {
         auto &position = property == P::ObjectPosition ? style.object_position : style.background_position;
         position = object_position(value, property == P::BackgroundPosition).unwrap();
-        position.x.offset = computed_length(position.x.offset, style.font_size, root_em);
-        position.y.offset = computed_length(position.y.offset, style.font_size, root_em);
+        position.x.offset = computed_length(position.x.offset, style.font_size, root_em, viewport);
+        position.y.offset = computed_length(position.y.offset, style.font_size, root_em, viewport);
         break;
     }
     case P::ImageRendering:
         style.image_rendering = lookup(value, image_renderings).unwrap();
         break;
     case P::BackgroundImage:
-        style.background_image = String::make(value);
+        style.background_gradient = declaration.gradient.clone();
+        if (!style.background_gradient)
+            style.background_image = String::make(value);
         break;
     case P::BackgroundRepeat:
         style.background_repeat = lookup(value, background_repeats).unwrap();
         break;
     case P::BackgroundSize:
         style.background_size = background_size(value).unwrap();
-        style.background_size.width = computed_length(style.background_size.width, style.font_size, root_em);
-        style.background_size.height = computed_length(style.background_size.height, style.font_size, root_em);
+        style.background_size.width = computed_length(style.background_size.width, style.font_size, root_em, viewport);
+        style.background_size.height = computed_length(style.background_size.height, style.font_size, root_em, viewport);
         break;
     case P::Indent:
         style.text_indent = dimension();
@@ -2218,7 +2404,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         else if (same_keyword(value, "smaller"_str))
             style.font_size = parent.font_size / 1.2;
         else
-            style.font_size = relative_length(length(value).unwrap(), parent.font_size, root_em);
+            style.font_size = relative_length(length(value).unwrap(), parent.font_size, root_em, viewport);
         style.font_size = rstd::cmp::min(style.font_size, Scalar(16384));
         break;
     case P::Weight:
@@ -2247,7 +2433,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
             metadata.line_factor = *factor;
             style.line_height = style.font_size * *factor;
         } else
-            style.line_height = relative_length(length(value).unwrap(), style.font_size, root_em);
+            style.line_height = relative_length(length(value).unwrap(), style.font_size, root_em, viewport);
         break;
     case P::WhiteSpace:
         style.white_space = lookup(value, whitespace_modes).unwrap();
@@ -2270,8 +2456,11 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::ListStyle:
         style.list_style = lookup(value, marker_styles).unwrap();
         break;
-    case P::Content:
     case P::Clear:
+        style.clear = lookup(value, clear_sides).unwrap();
+        break;
+    case P::Content:
+    case P::Custom:
     case P::Count:
         break;
     }
@@ -2294,6 +2483,12 @@ auto parse_font(ref<str> value) -> Option<Font> {
     return Some(Font { rstd::move(style.font_family), style.font_size, style.font_weight, style.italic });
 }
 
+auto MediaQuery::parse(ref<str> source) -> Option<MediaQuery> {
+    Tokenizer cursor { source };
+    cursor.skip_space();
+    return cursor.end() ? Some(MediaQuery {}) : media_conditions(cursor, {});
+}
+
 auto parse_color(ref<str> value, Color current) -> Option<Color> {
     return resolved_color(value, current, current);
 }
@@ -2309,6 +2504,11 @@ StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
 auto StyleSheet::imports() const -> slice<String> { return state_->imports.as_slice(); }
+auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
+    StyleSheet result(state_.clone());
+    result.scope_ = root;
+    return result;
+}
 
 auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url) -> Result<StyleSheet, Error> {
     Vec<String> imports;
@@ -2320,7 +2520,8 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
         imports.retain([](const String &source) { return !source.is_empty(); });
         for (auto &rule : rules)
             for (auto &declaration : rule.declarations)
-                if (declaration.property == P::BackgroundImage && declaration.resolved == Resolution::Specified && !declaration.value.is_empty())
+                if (declaration.property == P::BackgroundImage && declaration.name.is_empty() && !declaration.gradient &&
+                    declaration.resolved == Resolution::Specified && !declaration.value.is_empty())
                     declaration.value = (*resolve)(declaration.value.as_str()).unwrap_or(String {});
     }
     return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { origin, rstd::move(rules), rstd::move(imports) })));
@@ -2390,7 +2591,8 @@ auto property_name(Property property) -> ref<str> {
 }
 
 void serialize_value(String &result, const Declaration &declaration) {
-    const bool url = declaration.property == P::BackgroundImage && declaration.resolved == Resolution::Specified;
+    const bool url = declaration.property == P::BackgroundImage && declaration.name.is_empty() && !declaration.gradient &&
+                     declaration.resolved == Resolution::Specified;
     if (url && declaration.value.is_empty()) {
         result.push_str("none"_str);
         return;
@@ -2438,12 +2640,12 @@ struct StyleDeclaration::State {
 
     auto put(Declaration entry, bool replace) -> bool {
         for (auto &existing : entries) {
-            if (existing.property != entry.property)
+            if (!existing.same_property(entry))
                 continue;
             if (!replace && existing.important && !entry.important)
                 return false;
             if (existing.value == entry.value && existing.important == entry.important &&
-                existing.resolved == entry.resolved && existing.quoted == entry.quoted)
+                existing.resolved == entry.resolved && existing.quoted == entry.quoted && existing.name == entry.name)
                 return false;
             existing = rstd::move(entry);
             return true;
@@ -2459,7 +2661,7 @@ struct StyleDeclaration::State {
             const auto before = entries.len();
             entries.retain([&](const Declaration &entry) {
                 for (const auto &change : changes)
-                    if (entry.property == change.property)
+                    if (entry.same_property(change))
                         return false;
                 return true;
             });
@@ -2478,6 +2680,16 @@ struct StyleDeclaration::State {
     }
 
     auto read(ref<str> name, String *value) const -> bool {
+        if (custom_name(name)) {
+            for (const auto &entry : entries) {
+                if (entry.property != P::Custom || entry.name.as_str() != name)
+                    continue;
+                if (value)
+                    *value = entry.value.clone();
+                return entry.important;
+            }
+            return false;
+        }
         if (auto property = lookup(name, properties)) {
             const auto *entry = get(*property);
             if (value && entry)
@@ -2526,16 +2738,33 @@ StyleDeclaration::StyleDeclaration(StyleDeclaration &&) noexcept = default;
 auto StyleDeclaration::operator=(StyleDeclaration &&) noexcept -> StyleDeclaration & = default;
 auto StyleDeclaration::len() const -> usize { return state_->entries.len(); }
 auto StyleDeclaration::item(usize index) const -> ref<str> {
-    return index < len() ? property_name(state_->entries[index].property) : ""_str;
+    if (index >= len())
+        return ""_str;
+    const auto &entry = state_->entries[index];
+    return entry.property == P::Custom ? entry.name.as_str() : property_name(entry.property);
 }
 auto StyleDeclaration::css_text() const -> String {
     String result;
+    auto previous = ""_str;
+    const auto *x = state_->get(P::OverflowX), *y = state_->get(P::OverflowY);
+    const bool combine = x && y && x->important == y->important && x->resolved == y->resolved &&
+                         x->name.is_empty() && y->name.is_empty();
     for (const auto &entry : state_->entries) {
+        if (combine && &entry == y)
+            continue;
+        if (!entry.name.is_empty() && previous == entry.name.as_str())
+            continue;
+        previous = entry.name.as_str();
         if (!result.is_empty())
             result.push_ascii(' ');
-        result.push_str(property_name(entry.property));
+        const auto name = entry.name.is_empty() ? property_name(entry.property) : entry.name.as_str();
+        result.push_str(combine && &entry == x ? "overflow"_str : name);
         result.push_str(": "_str);
         serialize_value(result, entry);
+        if (combine && &entry == x && x->value != y->value) {
+            result.push_ascii(' ');
+            serialize_value(result, *y);
+        }
         if (entry.important)
             result.push_str(" !important"_str);
         result.push_ascii(';');
@@ -2556,19 +2785,30 @@ struct StyleCache::State {
         const Selector *selector;
         unsigned origin;
         usize order;
+        NodeHandle scope;
     };
     using Bucket = Vec<Candidate>;
     using IndexMap = rstd::collections::HashMap<String, Bucket>;
+    struct Variable {
+        String name;
+        Option<String> value;
+        enum { Pending, Visiting, Done, Cyclic } state { Pending };
+    };
     struct Flags {
         LineHeight line;
+        Vec<Variable> variables;
+        NodeId variable_parent { no_node };
         rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {};
         NodeId parent { no_node }, previous { no_node };
-        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, in_shadow {};
+        NodeId shadow { no_node };
+        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, checked_radio {};
     };
     const Document *owner {};
+    rstd::uint64_t radio_revision {};
     rstd::uint64_t revision {};
-    Option<Scalar> width;
+    Option<Scalar> width, height;
     Vec<Sheet> sources;
+    Vec<NodeHandle> scopes;
     IndexMap tags, classes, ids;
     Bucket universal;
     unsigned adjacent {};
@@ -2603,7 +2843,7 @@ struct StyleCache::State {
         if (width != viewport_width || sources.len() != sheets.len())
             return false;
         for (usize i {}; i < sheets.len(); ++i)
-            if (!Sheet::ptr_eq(sources[i], sheets[i].state_))
+            if (!Sheet::ptr_eq(sources[i], sheets[i].state_) || scopes[i] != sheets[i].scope())
                 return false;
         return true;
     }
@@ -2658,17 +2898,19 @@ struct StyleCache::State {
         ids.clear();
         universal.clear();
         sources.clear();
+        scopes.clear();
         adjacent = 0;
         first_child = last_child = false;
         usize order {};
         for (const auto &sheet : sheets) {
             sources.push(sheet.state_.clone());
+            scopes.push(sheet.scope());
             const auto origin = sheet.state_->origin == StyleOrigin::Author ? 2u : 0u;
             for (const auto &rule : sheet.state_->rules) {
                 if (!rule.query.matches(width))
                     continue;
                 for (const auto &selector : rule.selectors)
-                    index({ &rule, &selector, origin, order });
+                    index({ &rule, &selector, origin, order, sheet.scope() });
                 ++order;
             }
         }
@@ -2676,10 +2918,18 @@ struct StyleCache::State {
 
     void match_rules(const Document &document, NodeId id, Cascade &cascade) const {
         auto consider = [&](const Bucket &bucket) {
-            for (const auto &entry : bucket)
-                if ((!flags[usize(id)].in_shadow || entry.origin == 0) && matches_subject(*entry.selector, document, id))
-                    offer(cascade, entry.rule->declarations, entry.origin, entry.selector->weight, false,
+            for (const auto &entry : bucket) {
+                const auto &parts = entry.selector->compounds;
+                const bool host = parts.len() == usize(1) && parts[usize()].host;
+                if (entry.origin != 0) {
+                    const auto root = host ? document.node(id).shadow_root : flags[usize(id)].shadow;
+                    if (entry.scope.id != root || (root != no_node && document.handle(root) != entry.scope))
+                        continue;
+                }
+                if (matches_subject(*entry.selector, document, id, entry.scope.id))
+                    offer(cascade, entry.rule->declarations, host ? 3u : entry.origin, entry.selector->weight, false,
                           entry.order, entry.selector->pseudo);
+            }
         };
         auto lookup = [&](const IndexMap &map, ref<str> name) {
             if (auto bucket = map.get(name))
@@ -2704,11 +2954,99 @@ struct StyleCache::State {
             });
     }
 
+    auto variable(NodeId id, ref<str> name) const -> Option<ref<str>> {
+        while (id != no_node) {
+            const auto &info = flags[usize(id)];
+            for (const auto &entry : info.variables)
+                if (entry.name.as_str() == name)
+                    return entry.value ? Some(entry.value->as_str()) : None<ref<str>>();
+            id = info.variable_parent;
+        }
+        return None();
+    }
+
+    struct Substitution {
+        const State &styles;
+        NodeId parent;
+        const Cascade &cascade;
+        Vec<Variable> &locals;
+        Vec<usize> active;
+
+        auto evaluate(usize index, unsigned depth) -> Option<ref<str>> {
+            auto &entry = locals[index];
+            if (entry.state == Variable::Visiting) {
+                bool cycle {};
+                for (auto i : active) {
+                    cycle |= i == index;
+                    if (cycle)
+                        locals[i].state = Variable::Cyclic;
+                }
+            }
+            if (entry.state == Variable::Cyclic)
+                return None();
+            if (entry.state == Variable::Pending) {
+                const auto &declaration = *cascade.variables[index].declaration;
+                entry.state = Variable::Visiting;
+                active.push(usize(index));
+                if (declaration.resolved == Resolution::Specified)
+                    entry.value = expand(declaration.value.as_str(), depth);
+                else if (declaration.resolved != Resolution::Initial)
+                    if (auto inherited = styles.variable(parent, entry.name.as_str()))
+                        entry.value = Some(String::make(*inherited));
+                active.pop();
+                if (entry.state == Variable::Cyclic)
+                    entry.value = None();
+                entry.state = Variable::Done;
+            }
+            return entry.value ? Some(entry.value->as_str()) : None<ref<str>>();
+        }
+
+        auto lookup(ref<str> name, unsigned depth) -> Option<ref<str>> {
+            for (usize i {}; i < locals.len(); ++i)
+                if (locals[i].name.as_str() == name)
+                    return evaluate(i, depth);
+            return styles.variable(parent, name);
+        }
+
+        auto expand(ref<str> text, unsigned depth = 0) -> Option<String> {
+            constexpr usize limit { 1 << 20 };
+            if (depth > 64 || text->len() > limit)
+                return None();
+            Tokenizer cursor { text };
+            String result;
+            usize start {};
+            while (auto token = next_variable(cursor)) {
+                result.push_str(cursor.view(start, *token));
+                cursor.skip_space();
+                const auto name = cursor.identifier();
+                if (!name || !custom_name(name->as_str()))
+                    return None();
+                cursor.skip_space();
+                const auto value = lookup(name->as_str(), depth + 1);
+                Option<String> fallback;
+                if (cursor.take(',')) {
+                    const auto raw = cursor.read_components(")"_str);
+                    if (!value || !active.is_empty())
+                        fallback = expand(raw, depth + 1);
+                }
+                if (!cursor.take(')') || (!value && !fallback))
+                    return None();
+                const auto replacement = value ? *value : fallback->as_str();
+                if (result.len() + replacement->len() > limit)
+                    return None();
+                result.push_str(replacement);
+                start = cursor.position();
+            }
+            result.push_str(cursor.view(start, cursor.position()));
+            return Some(rstd::move(result));
+        }
+    };
+
     void resolve(const Document &document, NodeId id) {
         const LineHeight default_flags;
         const auto &node = document.node(id);
-        flags[usize(id)].in_shadow = node.host != no_node ||
-                                      (node.parent != no_node && flags[usize(node.parent)].in_shadow);
+        flags[usize(id)].shadow = node.host != no_node ? id :
+                                  node.parent == no_node ? no_node : flags[usize(node.parent)].shadow;
         auto parent_id = node.parent_or_host();
         if (parent_id != no_node && document.node(parent_id).host != no_node)
             parent_id = document.node(parent_id).host;
@@ -2729,6 +3067,37 @@ struct StyleCache::State {
         }
 
         auto &style = styles[usize(id)];
+        auto &info = flags[usize(id)];
+        info.variable_parent = parent_id != no_node && flags[usize(parent_id)].variables.is_empty()
+                                  ? flags[usize(parent_id)].variable_parent : parent_id;
+        info.variables.clear();
+        Substitution substitution { *this, info.variable_parent, cascade, info.variables };
+        for (const auto &winner : cascade.variables)
+            info.variables.push({ winner.declaration->name.clone() });
+        for (usize i {}; i < info.variables.len(); ++i)
+            substitution.evaluate(i, 0);
+        Vec<Declaration> expanded;
+        for (auto &winner : cascade.element) {
+            const auto *source = winner.declaration;
+            if (!source || source->name.is_empty())
+                continue;
+            // Invalid at computed-value time behaves as unset, not as a lower-priority declaration.
+            winner.declaration = nullptr;
+            auto value = substitution.expand(source->value.as_str());
+            if (!value)
+                continue;
+            Vec<Declaration> parsed;
+            assign_fixed(parsed, source->name.as_str(), trim(value->as_str()), source->important);
+            for (auto &entry : parsed) {
+                if (entry.property == source->property) {
+                    if (expanded.is_empty())
+                        expanded.reserve(usize(property_count));
+                    expanded.push(rstd::move(entry));
+                    winner.declaration = &expanded[expanded.len() - usize(1)];
+                    break;
+                }
+            }
+        }
         auto &metadata = flags[usize(id)].line;
         style = ComputedStyle {};
         metadata = LineHeight {};
@@ -2736,7 +3105,8 @@ struct StyleCache::State {
             const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
             const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
             if (resolved == Resolution::Specified)
-                set_property(property, style, metadata, *declaration, parent, root_em);
+                set_property(property, style, metadata, *declaration, parent, root_em,
+                             { width.unwrap_or(0.), height.unwrap_or(0.) });
             else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
                 copy_property(property, style, metadata, parent, parent_flags);
             else if (property == P::BorderColor)
@@ -2915,7 +3285,8 @@ struct StyleCache::State {
         }
     }
 
-    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width, bool detached) -> usize {
+    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width,
+                Option<Scalar> viewport_height, bool detached) -> usize {
         // A retained layout can outlive the StyleCache that produced it.
         if (!detached) {
             static rstd::sync::atomic::Atomic<u64> next { u64(1) };
@@ -2924,10 +3295,20 @@ struct StyleCache::State {
         const auto nodes = document.nodes();
         styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
         flags.resize_with(nodes.len(), [] { return Flags {}; });
-        if (owner != &document || !current(sheets, viewport_width)) {
+        if (owner != &document || !current(sheets, viewport_width) || height != viewport_height) {
+            height = viewport_height;
             prepare(document, sheets, viewport_width);
             invalidate(document.root());
         }
+        // Selecting one radio can silently clear :checked on a different branch.
+        if (!flags[usize(document.root())].dirty && radio_revision != document.radio_revision()) {
+            for (usize i {}; i < nodes.len(); ++i) {
+                const auto id = NodeId(i.to_primitive());
+                if (flags[i].checked_radio && document.contains(id) && !document.control_checked(id))
+                    invalidate(id);
+            }
+        }
+        radio_revision = document.radio_revision();
         if (!flags[usize(document.root())].dirty)
             expand(document);
         usize computed {};
@@ -2936,6 +3317,7 @@ struct StyleCache::State {
             while (auto id = cursor.next()) {
                 resolve(document, *id);
                 if (!detached) {
+                    flags[usize(*id)].checked_radio = document.control_kind(*id) == ControlKind::Radio && document.control_checked(*id);
                     flags[usize(*id)].subtree_revision = revision;
                     track_children(document, *id, false);
                 }
@@ -3001,13 +3383,18 @@ auto StyleCache::styles() const -> slice<ComputedStyle> { return state_->styles.
 auto StyleCache::subtree_revision(NodeId id) const -> rstd::uint64_t {
     return usize(id) < state_->flags.len() ? state_->flags[usize(id)].subtree_revision : 0;
 }
-auto StyleCache::update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<usize, Error> {
-    return Ok(state_->update(document, sheets, viewport_width, false));
+auto StyleCache::custom_property(NodeId id, ref<str> name) const -> Option<ref<str>> {
+    return usize(id) < state_->flags.len() ? state_->variable(id, name) : None<ref<str>>();
+}
+auto StyleCache::update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width,
+                        Option<Scalar> viewport_height) -> Result<usize, Error> {
+    return Ok(state_->update(document, sheets, viewport_width, viewport_height, false));
 }
 
-auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<Vec<ComputedStyle>, Error> {
+auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width,
+                    Option<Scalar> viewport_height) -> Result<Vec<ComputedStyle>, Error> {
     StyleCache::State state;
-    state.update(document, sheets, viewport_width, true);
+    state.update(document, sheets, viewport_width, viewport_height, true);
     return Ok(rstd::move(state.styles));
 }
 } // namespace veccss
