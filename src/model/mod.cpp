@@ -1716,6 +1716,43 @@ void Document::set_control_value(NodeId id, ref<str> value) {
 }
 
 void Document::set_hint(NodeId node, ref<str> css) { nodes_[usize(node)].hint = String::make(css); }
+
+void Document::set_table_hints(NodeId table, TableHints hints) {
+    auto &target = nodes_[usize(table)].table_hints;
+    if (hints.cell.is_empty() && hints.row.is_empty() && hints.section.is_empty() && hints.column_group.is_empty())
+        target = None();
+    else
+        target = Some(Box<TableHints>::make(rstd::move(hints)));
+}
+
+auto Document::table_hint(NodeId id) const -> Option<ref<str>> {
+    const auto &item = node(id);
+    if (!item.is_html())
+        return None();
+    auto section = [](ref<str> tag) { return tag == "thead"_str || tag == "tbody"_str || tag == "tfoot"_str; };
+    const auto tag = item.name.as_str();
+    const bool cell = tag == "td"_str || tag == "th"_str;
+    auto parent = item.parent;
+    if (cell) {
+        if (parent == no_node || !node(parent).is_html() || node(parent).name.as_str() != "tr"_str)
+            return None();
+        parent = node(parent).parent;
+    }
+    if (cell || tag == "tr"_str) {
+        if (parent != no_node && node(parent).is_html() && section(node(parent).name.as_str()))
+            parent = node(parent).parent;
+    } else if (tag != "colgroup"_str && !section(tag))
+        return None();
+    if (parent == no_node || !node(parent).table_hints)
+        return None();
+    const auto &hints = **node(parent).table_hints;
+    const auto &css = cell ? hints.cell : tag == "tr"_str ? hints.row :
+                      tag == "colgroup"_str ? hints.column_group : hints.section;
+    if (css.is_empty())
+        return None();
+    return Some(css.as_str());
+}
+
 void Document::set_link(NodeId node, ref<str> target) { nodes_[usize(node)].link = String::make(target); }
 void Document::set_resource(NodeId node, ref<str> source) {
     nodes_[usize(node)].resource = String::make(source);

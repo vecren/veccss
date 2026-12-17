@@ -10,7 +10,7 @@ using rstd::cmp::min;
 namespace veccss {
 namespace {
 constexpr Scalar max_extent = 16777216;
-constexpr Index max_depth = 256, max_table_columns = 256;
+constexpr Index max_depth = 256, max_table_columns = 4096;
 
 auto valid_extent(Scalar value) -> bool { return __builtin_isfinite(value) && value >= 0 && value <= max_extent; }
 
@@ -109,7 +109,7 @@ auto resolve_edges(Edges edges, Scalar width, Scalar font) -> BoxEdges {
 }
 
 auto collapsed_table(const ComputedStyle &format) -> bool {
-    return format.display == Display::Table && format.border_collapse;
+    return format.is_table() && format.border_collapse;
 }
 
 auto border_edges(const ComputedStyle &format, Scalar width) -> BoxEdges {
@@ -529,13 +529,13 @@ class DocumentLayout {
         return node.local_image ? node.local_image : intrinsic_size(node.resource.as_str());
     }
 
-    auto inline_image_size(const Node &node, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis) -> Size {
+    auto inline_replaced_size(const Node &node, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis) -> Size {
         const auto border = border_edges(format, width);
         const auto padding = padding_edges(format, width);
         const auto margin = resolve_edges(format.margin, width, format.font_size);
         const auto horizontal = border.horizontal() + padding.horizontal();
         const auto vertical = border.vertical() + padding.vertical();
-        const ImageSize image { intrinsic_size(node), format };
+        const ImageSize image { node.has_image() ? intrinsic_size(node) : None<Size>(), format };
         Option<Scalar> definite;
         if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
             definite = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, vertical, format.border_box));
@@ -638,15 +638,14 @@ class DocumentLayout {
             return first;
         if (&style != canvas_background_)
             reserve_background(style);
-        if (style.border_color.alpha) {
-            const Scalar widths[] { border.top, border.right, border.bottom, border.left };
-            for (unsigned i {}; i < 4; ++i) {
-                if (widths[i] <= 0)
-                    continue;
-                const auto kind = style.border_style[i] == BorderStyle::Dashed ? Layout::Kind::Dashed
-                                : style.border_style[i] == BorderStyle::Dotted ? Layout::Kind::Dotted : Layout::Kind::Fill;
-                result_.draws_.push({ kind, {}, style.border_color });
-            }
+        const Scalar widths[] { border.top, border.right, border.bottom, border.left };
+        for (unsigned i {}; i < 4; ++i) {
+            const auto color = style.border_color_at(i);
+            if (widths[i] <= 0 || !color.alpha)
+                continue;
+            const auto kind = style.border_style[i] == BorderStyle::Dashed ? Layout::Kind::Dashed
+                            : style.border_style[i] == BorderStyle::Dotted ? Layout::Kind::Dotted : Layout::Kind::Fill;
+            result_.draws_.push({ kind, {}, color });
         }
         return first;
     }
@@ -663,8 +662,6 @@ class DocumentLayout {
                             : style.background_origin == BackgroundOrigin::BorderBox ? bounds : background;
             index = update_background(index, background, area, style, radius);
         }
-        if (!style.border_color.alpha)
-            return;
         if (collapsed_table(style)) {
             // Only half of a collapsed border contributes to the table wrapper.
             bounds = { bounds.x - border.left, bounds.y - border.top,
@@ -672,13 +669,13 @@ class DocumentLayout {
             border = { border.top * 2, border.right * 2, border.bottom * 2, border.left * 2 };
         }
         const auto [x, y, width, height] = bounds;
-        if (border.top > 0)
+        if (border.top > 0 && style.border_color_at(0).alpha)
             result_.draws_[index++].bounds = { x, y, width, border.top };
-        if (border.right > 0)
+        if (border.right > 0 && style.border_color_at(1).alpha)
             result_.draws_[index++].bounds = { x + width - border.right, y + border.top, border.right, height - border.vertical() };
-        if (border.bottom > 0)
+        if (border.bottom > 0 && style.border_color_at(2).alpha)
             result_.draws_[index++].bounds = { x, y + height - border.bottom, width, border.bottom };
-        if (border.left > 0)
+        if (border.left > 0 && style.border_color_at(3).alpha)
             result_.draws_[index].bounds = { x, y + border.top, border.left, height - border.vertical() };
     }
 
@@ -831,7 +828,13 @@ class DocumentLayout {
             result_.boxes_.push({ placed.id, bounds, { border.left, border.top }, { border.right, border.bottom },
                                   {}, { content.width, content.height }, { padding.left, padding.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
-            draw_image(placed.id, format, content, intrinsic_size(node));
+            if (node.has_image())
+                draw_image(placed.id, format, content, intrinsic_size(node));
+            else {
+                auto rendered = control(placed.id, { content.x, content.y }, content.width, Some(Scalar(content.height)));
+                if (!rendered)
+                    return Err(rendered.unwrap_err());
+            }
         }
         return Ok(Scalar(size.height));
     }
@@ -1027,10 +1030,9 @@ class DocumentLayout {
             paragraph.append(node.text.as_str(), format, link);
         else if (node.role == ContentRole::LineBreak)
             paragraph.line_break(format, link);
-        else if (node.role == ContentRole::TextInput || node.role == ContentRole::TextArea || node.role == ContentRole::Select)
-            paragraph.append(document_.control_text(id), format, link);
-        else if (node.has_image()) {
-            const auto size = inline_image_size(node, format, width, height);
+        else if (node.has_image() || node.role == ContentRole::TextInput || node.role == ContentRole::TextArea ||
+                 node.role == ContentRole::Select) {
+            const auto size = inline_replaced_size(node, format, width, height);
             if (!valid_extent(size.width) || !valid_extent(size.height))
                 return Err(Error::Limit);
             paragraph.image(id, node, format, size, link);
@@ -1077,17 +1079,40 @@ class DocumentLayout {
             NodeId id;
             Index column, columns;
             usize row, end_row;
+            Vec<NodeId> contents;
             FragmentMark begin {}, end {};
             Scalar height {};
         };
-        Vec<NodeId> rows, captions;
+        struct Row {
+            NodeId id, parent;
+            Point offset {};
+            Option<Scalar> specified;
+            Scalar height {}, target {};
+            bool constrained {};
+        };
+        struct Range {
+            NodeId id;
+            usize first, end;
+        };
+        Vec<Row> rows;
+        Vec<NodeId> captions;
+        Vec<Range> groups, column_boxes;
         Scalar caption_height {};
+        Size spacing {};
         Vec<Cell> cells;
         Vec<Scalar> columns;
+
+        auto horizontal_spacing() const -> Scalar {
+            return columns.is_empty() ? 0. : spacing.width * (Scalar(columns.len().to_primitive()) + 1);
+        }
+        auto column_share(const Cell &cell, Scalar outer) const -> Scalar {
+            return max(0., outer - spacing.width * (cell.columns - 1)) / cell.columns;
+        }
     };
     auto measure_cell(NodeId id, Scalar width, Option<Scalar> height, Link link, Index depth) -> Result<Scalar, Error>;
     auto table_grid(NodeId id) -> Result<TableGrid, Error>;
     auto table_width(TableGrid &grid, Scalar available) -> Option<Scalar>;
+    void table_rules(const TableGrid &grid, Point origin, Scalar width, slice<Scalar> edges, slice<Scalar> tops, bool rtl);
     auto table(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth, TableGrid &grid)
         -> Result<Scalar, Error>;
 
@@ -1103,7 +1128,8 @@ class DocumentLayout {
             return Err(Error::Limit);
         const auto &node = document_.node(item.id);
         const auto &format = style(item.id);
-        if (!participates(node) || format.display == Display::None || node.top_layer != TopLayerKind::None)
+        if (!participates(node) || format.display == Display::None || node.top_layer != TopLayerKind::None ||
+            format.display == Display::TableColumn || format.display == Display::TableColumnGroup)
             return Ok(false);
         if (out_of_flow(format.position) || (!node.is_text() && format.display != Display::Inline)) {
             items.push(rstd::move(item));
@@ -1131,7 +1157,7 @@ class DocumentLayout {
     }
 
     auto flow(NodeId id, Point origin, Scalar width, Link link, Index depth, Option<Scalar> height = {},
-              FloatBottoms *inherited = nullptr) -> Result<Scalar, Error> {
+              FloatBottoms *inherited = nullptr, Option<slice<NodeId>> contents = {}) -> Result<Scalar, Error> {
         const auto &parent = document_.node(id);
         const auto &format = style(id);
         FloatBottoms local;
@@ -1151,7 +1177,7 @@ class DocumentLayout {
                 return Ok(empty {});
             if (!empty_line)
                 next_float_row();
-            auto laid_out = paragraph(text, format, { origin.x, y }, width, id);
+            auto laid_out = paragraph(text, format, { origin.x, y }, width, contents ? no_node : id);
             if (laid_out.is_err())
                 return Err(laid_out.unwrap_err());
             y += laid_out.unwrap();
@@ -1161,7 +1187,7 @@ class DocumentLayout {
             return Ok(empty {});
         };
         Vec<FlowItem> items;
-        for (auto child : document_.layout_children(id)) {
+        for (auto child : contents ? *contents : document_.layout_children(id)) {
             auto added = append_flow_item(items, { child, link, depth + 1, {} }, width, height);
             if (!added)
                 return Err(added.unwrap_err());
@@ -1350,7 +1376,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (definite_height)
         *definite_height = vertical_limits.clamp(*definite_height);
     if (!force_width && image && (format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent))
-        content_width = image_size.automatic_width(definite_height, vertical_limits, content_width);
+        content_width = image_size.automatic_width(definite_height, vertical_limits, format.font_size);
     else if (!force_width && format.width.unit == LengthUnit::MaxContent) {
         auto preferred = preferred_width(id, width, depth, placement.containing_height);
         if (!preferred)
@@ -1358,7 +1384,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         content_width = max(0., *preferred - margin.horizontal() - horizontal);
     }
     TableGrid table_data;
-    if (format.display == Display::Table) {
+    if (format.is_table()) {
         auto prepared = table_grid(id);
         if (!prepared)
             return Err(prepared.unwrap_err());
@@ -1377,6 +1403,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         }
     }
     content_width = width_limits(format, width, horizontal).clamp(content_width);
+    if (format.is_table())
+        content_width = max(content_width, table_data.horizontal_spacing());
     if (!valid_extent(content_width))
         return Err(Error::Limit);
     const bool auto_left = format.margin.left.unit == LengthUnit::Auto;
@@ -1422,7 +1450,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
             return Ok(Scalar(format.font_size));
         if (node.role == ContentRole::TextInput || node.role == ContentRole::TextArea || node.role == ContentRole::Select)
             return control(id, content, content_width, definite_height);
-        if (format.display == Display::Table)
+        if (format.is_table())
             return table(id, content, content_width, definite_height, link, depth, table_data);
         if (format.display == Display::Flex)
             return flex(id, content, content_width, definite_height, vertical_limits, link, depth);
@@ -1444,7 +1472,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         return Err(laid_out.unwrap_err());
     const auto natural_height = laid_out.unwrap();
     auto content_height = definite_height.unwrap_or(Scalar(natural_height));
-    if (format.display == Display::Table)
+    if (format.is_table())
         content_height = max(content_height, natural_height);
     if (image && !definite_height)
         content_height = image_size.automatic_height(content_width, content_height);
@@ -1456,7 +1484,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     outer.bounds = { x, y, box_width, height };
     outer.content_size = { content_width, content_height };
     outer.content_offset = { padding.left, padding.top };
-    if (format.display == Display::Table) {
+    if (format.is_table()) {
         // DOM geometry describes the borderless wrapper, including the caption.
         outer.border = outer.trailing = {};
         outer.content_offset = { padding.left + border.left, padding.top + border.top + table_data.caption_height };
@@ -1505,7 +1533,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     if (format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
         return Ok(content_size(format.width, width, format.font_size, extra, format.border_box) + outer);
     if (node.has_image())
-        return Ok(Scalar(inline_image_size(node, format, width, height_basis).width));
+        return Ok(Scalar(inline_replaced_size(node, format, width, height_basis).width));
     Option<Scalar> height;
     if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
         height = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size,
@@ -1621,7 +1649,7 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
         Placement placement { .containing_height = Some(Scalar(containing.height)), .external_margins = true };
         if (format.width.unit == LengthUnit::Auto && document_.node(child.id).role != ContentRole::Image) {
             const auto available = max(0., containing.width - left - right);
-            if (has_left && has_right && format.display != Display::Table)
+            if (has_left && has_right && !format.is_table())
                 placement.outer_width = Some(Scalar(available));
             else {
                 auto preferred = preferred_width(child.id, containing.width, child.depth);
@@ -1631,7 +1659,7 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
                 placement.outer_width = Some(unwrapped ? Scalar(*preferred) : min(available, *preferred));
             }
         }
-        if (format.height.unit == LengthUnit::Auto && has_top && has_bottom && format.display != Display::Table)
+        if (format.height.unit == LengthUnit::Auto && has_top && has_bottom && !format.is_table())
             placement.outer_height = Some(max(0., containing.height - top - bottom));
         const auto start = mark();
         auto placed = block(child.id, {}, containing.width, child.link, child.depth, 1, placement);
@@ -2133,7 +2161,7 @@ auto DocumentLayout::measure_cell(NodeId id, Scalar width, Option<Scalar> height
             !node.link.is_empty() || out_of_flow(format.position) || !format.z_auto ||
             format.transformed || format.opacity < 1 ||
             format.overflow_y != Overflow::Visible || format.overflow_x != Overflow::Visible ||
-            format.has_background_image() || format.display == Display::Table || &format == canvas_background_)
+            format.has_background_image() || format.is_table() || &format == canvas_background_)
             return measured;
     }
     // Store local coordinates before the row stretches the outer box or its decoration.
@@ -2150,6 +2178,8 @@ auto DocumentLayout::measure_cell(NodeId id, Scalar width, Option<Scalar> height
 
 auto DocumentLayout::table_grid(NodeId id) -> Result<TableGrid, Error> {
     TableGrid grid;
+    if (!style(id).border_collapse)
+        grid.spacing = style(id).border_spacing;
     auto &rows = grid.rows;
     auto &captions = grid.captions;
     auto &cells = grid.cells;
@@ -2167,31 +2197,92 @@ auto DocumentLayout::table_grid(NodeId id) -> Result<TableGrid, Error> {
         while (limits.len() < rows.len())
             limits.push(rows.len());
     };
+    auto continuing_cell = [&] {
+        if (cells.is_empty() || rows.len() == limits.len())
+            return false;
+        const auto &last = cells[cells.len() - usize(1)];
+        return last.id == no_node && last.row + usize(1) == rows.len();
+    };
+    auto add_cell = [&](NodeId child) {
+        const auto row = rows.len() - usize(1);
+        if (style(child).display == Display::TableCell) {
+            cells.push({ child, 0, max(1u, document_.node(child).column_span), row, row + usize(1) });
+            return;
+        }
+        if (item_kind(document_.node(child), style(child)) == ItemKind::Skip &&
+            !(document_.node(child).is_text() && continuing_cell()))
+            return;
+        if (!continuing_cell())
+            cells.push({ no_node, 0, 1, row, row + usize(1) });
+        cells[cells.len() - usize(1)].contents.push(NodeId(child));
+    };
+    auto add_row_item = [&](NodeId parent, NodeId child) {
+        if (item_kind(document_.node(child), style(child)) == ItemKind::Skip) {
+            if (document_.node(child).is_text() && continuing_cell() && rows[rows.len() - usize(1)].id == no_node)
+                add_cell(child);
+            return;
+        }
+        if (style(child).display == Display::TableRow) {
+            rows.push({ child, parent });
+            for (auto cell : document_.layout_children(child))
+                add_cell(cell);
+        } else {
+            if (rows.is_empty() || rows.len() == limits.len() || rows[rows.len() - usize(1)].id != no_node)
+                rows.push({ no_node, parent });
+            add_cell(child);
+        }
+    };
     auto group = [&](NodeId child) {
         finish_group();
+        const auto first = rows.len();
         for (auto row : document_.layout_children(child))
-            if (document_.node(row).kind == NodeKind::Element && style(row).display == Display::TableRow)
-                rows.push(NodeId(row));
+            add_row_item(child, row);
+        if (rows.len() != first)
+            grid.groups.push({ child, first, rows.len() });
         finish_group();
+    };
+    usize declared {};
+    auto add_column = [&](NodeId column) {
+        const auto span = max(1u, document_.node(column).column_span);
+        const auto end = min(usize(max_table_columns), declared + usize(span));
+        if (declared < end)
+            grid.column_boxes.push({ column, declared, end });
+        declared = end;
     };
     if (header != no_node)
         group(header);
     for (auto child : document_.layout_children(id)) {
-        if (document_.node(child).kind != NodeKind::Element || child == header || child == footer)
+        if (child == header || child == footer)
             continue;
         switch (style(child).display) {
         case Display::TableCaption:
+            finish_group();
             captions.push(NodeId(child));
             break;
-        case Display::TableRow:
-            rows.push(NodeId(child));
+        case Display::TableColumn:
+            finish_group();
+            add_column(child);
             break;
+        case Display::TableColumnGroup: {
+            finish_group();
+            const auto index = grid.column_boxes.len();
+            grid.column_boxes.push({ child, declared, declared });
+            for (auto column : document_.layout_children(child))
+                if (style(column).display == Display::TableColumn)
+                    add_column(column);
+            auto &range = grid.column_boxes[index];
+            if (range.first == declared)
+                declared = min(usize(max_table_columns), declared + usize(max(1u, document_.node(child).column_span)));
+            range.end = declared;
+            break;
+        }
         case Display::TableHeaderGroup:
         case Display::TableFooterGroup:
         case Display::TableRowGroup:
             group(child);
             break;
         default:
+            add_row_item(id, child);
             break;
         }
     }
@@ -2199,36 +2290,69 @@ auto DocumentLayout::table_grid(NodeId id) -> Result<TableGrid, Error> {
         group(footer);
     finish_group();
     Vec<usize> occupied;
-    for (usize row {}; row < rows.len(); ++row) {
-        Index column {};
-        for (auto child : document_.layout_children(rows[row])) {
-            if (document_.node(child).kind != NodeKind::Element || style(child).display != Display::TableCell)
-                continue;
-            const auto &node = document_.node(child);
-            const auto columns = max(1u, node.column_span);
-            if (columns > max_table_columns)
+    Index column {};
+    usize previous {};
+    for (auto &cell : cells) {
+        const auto row = cell.row;
+        if (row != previous)
+            column = 0;
+        previous = row;
+        const auto columns = cell.columns;
+        if (columns > max_table_columns)
+            return Err(Error::Limit);
+        for (;;) {
+            if (column + columns > max_table_columns)
                 return Err(Error::Limit);
-            for (;;) {
-                if (column + columns > max_table_columns)
-                    return Err(Error::Limit);
-                Index free {};
-                while (free < columns && (usize(column + free) >= occupied.len() || occupied[usize(column + free)] <= row))
-                    ++free;
-                if (free == columns)
-                    break;
-                column += free + 1;
-            }
-            const auto remaining_rows = limits[row] - row;
-            const auto end_row = row + min(remaining_rows, usize(max(1u, node.row_span)));
-            if (usize(column + columns) > occupied.len())
-                occupied.resize(usize(column + columns), usize {});
-            for (Index i {}; i != columns; ++i)
-                occupied[usize(column + i)] = end_row;
-            cells.push({ child, column, columns, row, end_row });
-            column += columns;
+            Index free {};
+            while (free < columns && (usize(column + free) >= occupied.len() || occupied[usize(column + free)] <= row))
+                ++free;
+            if (free == columns)
+                break;
+            column += free + 1;
         }
+        cell.column = column;
+        const auto span = cell.id == no_node ? 1u : document_.node(cell.id).row_span;
+        cell.end_row = span ? row + min(limits[row] - row, usize(span)) : limits[row];
+        if (usize(column + columns) > occupied.len())
+            occupied.resize(usize(column + columns), usize {});
+        for (Index i {}; i != columns; ++i)
+            occupied[usize(column + i)] = cell.end_row;
+        column += columns;
     }
-    grid.columns.resize(occupied.len(), Scalar {});
+    // Slots covered only by spans do not create additional gutters in auto layout.
+    Vec<Index> starts;
+    starts.resize(occupied.len() + usize(1), Index {});
+    for (const auto &cell : cells)
+        starts[usize(cell.column)] = 1;
+    for (auto &range : grid.column_boxes) {
+        range.first = min(range.first, occupied.len());
+        range.end = min(range.end, occupied.len());
+        if (style(range.id).width.value > 0 && style(range.id).width.pixel_offset == 0)
+            for (auto i = range.first; i < range.end; ++i)
+                starts[i] = 1;
+    }
+    Index count {};
+    for (auto &start : starts) {
+        const auto active = start;
+        start = count;
+        count += active;
+    }
+    for (auto &cell : cells) {
+        const auto first = starts[usize(cell.column)];
+        cell.columns = starts[usize(cell.column + cell.columns)] - first;
+        cell.column = first;
+    }
+    for (auto &range : grid.column_boxes) {
+        range.first = usize(starts[range.first]);
+        range.end = usize(starts[range.end]);
+    }
+    grid.columns.resize(usize(count), Scalar {});
+    for (const auto &range : grid.column_boxes) {
+        const auto &width = style(range.id).width;
+        if (width.unit == LengthUnit::Px)
+            for (auto i = range.first; i < range.end; ++i)
+                grid.columns[i] = width.value;
+    }
     return Ok(rstd::move(grid));
 }
 
@@ -2237,9 +2361,10 @@ auto DocumentLayout::table_grid(NodeId id) -> Result<TableGrid, Error> {
 auto DocumentLayout::table_width(TableGrid &grid, Scalar available) -> Option<Scalar> {
     if (!grid.captions.is_empty() || grid.cells.is_empty())
         return None();
-    Vec<Scalar> widths;
-    widths.resize(grid.columns.len(), Scalar {});
+    auto widths = grid.columns.clone();
     for (const auto &cell : grid.cells) {
+        if (cell.id == no_node)
+            return None();
         const auto &format = style(cell.id);
         const auto padding = padding_edges(format, available).horizontal();
         const auto border = border_edges(format, available).horizontal();
@@ -2265,10 +2390,10 @@ auto DocumentLayout::table_width(TableGrid &grid, Scalar available) -> Option<Sc
         const auto outer = width_limits(format, available, padding + border).clamp(content) + padding + border;
         for (Index i {}; i < cell.columns; ++i) {
             auto &column = widths[usize(cell.column + i)];
-            column = max(column, outer / cell.columns);
+            column = max(column, grid.column_share(cell, outer));
         }
     }
-    Scalar total {};
+    auto total = grid.horizontal_spacing();
     for (auto width : widths)
         total += width;
     grid.columns = rstd::move(widths);
@@ -2294,16 +2419,26 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
     if (columns.is_empty())
         return Ok(Scalar {});
 
+    const auto dx = grid.spacing.width, dy = grid.spacing.height;
+    const auto tracks = max(0., width - grid.horizontal_spacing());
+    for (const auto &range : grid.column_boxes) {
+        const auto &format = style(range.id);
+        if (format.width.unit == LengthUnit::Percent && format.width.pixel_offset == 0)
+            for (auto i = range.first; i < range.end; ++i)
+                columns[i] = max(columns[i], used(format.width, tracks, format.font_size));
+    }
     for (const auto &cell : cells) {
+        if (cell.id == no_node)
+            continue;
         const auto &format = style(cell.id);
         if (format.width.unit == LengthUnit::Auto)
             continue;
         const auto insets = padding_edges(format, width).horizontal() +
                             border_edges(format, width).horizontal();
-        const auto hint = content_size(format.width, width, format.font_size, insets, format.border_box) + insets;
+        const auto hint = content_size(format.width, tracks, format.font_size, insets, format.border_box) + insets;
         for (Index i {}; i < cell.columns; ++i) {
             auto &column = columns[usize(cell.column + i)];
-            column = max(column, hint / cell.columns);
+            column = max(column, grid.column_share(cell, hint));
         }
     }
     Scalar assigned {};
@@ -2314,88 +2449,220 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
             ++automatic;
     }
     Vec<Scalar> edges;
-    edges.push(Scalar {});
-    const auto equal_share = width / Scalar(columns.len().to_primitive());
-    const auto leftover = (width - assigned) / Scalar((automatic != usize() ? automatic : columns.len()).to_primitive());
+    edges.push(Scalar(dx));
+    const auto equal_share = tracks / Scalar(columns.len().to_primitive());
+    const auto leftover = (tracks - assigned) / Scalar((automatic != usize() ? automatic : columns.len()).to_primitive());
     for (auto column : columns) {
-        const auto size = assigned > width || !__builtin_isfinite(assigned)
+        const auto size = assigned > tracks || !__builtin_isfinite(assigned)
                               ? equal_share
                               : column + ((automatic == usize() || column == 0) ? leftover : 0);
-        edges.push(edges[edges.len() - usize(1)] + size);
+        edges.push(edges[edges.len() - usize(1)] + size + dx);
     }
-    Vec<Scalar> heights;
-    heights.resize(rows.len(), Scalar {});
     if (tables_ && tables_->cells_.len() < styles_.len())
         tables_->cells_.resize_with(styles_.len(), [] { return None<Box<TableCache::Cell>>(); });
-    const auto first_row = mark();
-    Vec<Option<Scalar>> row_heights;
-    Vec<Point> offsets;
+    const auto first_column = mark();
+    for (const auto &column : grid.column_boxes) {
+        result_.boxes_.push({ column.id, {} });
+        result_.boxes_[result_.boxes_.len() - usize(1)].pointer_events = false;
+        reserve_background(style(column.id));
+    }
+    for (const auto &group : grid.groups) {
+        result_.boxes_.push({ group.id, {} });
+        reserve_background(style(group.id));
+    }
     auto block_size = [](const ComputedStyle &style, Option<Scalar> basis) -> Option<Scalar> {
         if (style.height.unit == LengthUnit::Auto || (style.height.unit == LengthUnit::Percent && !basis))
             return None();
         return Some(used(style.height, basis.unwrap_or(0.), style.font_size));
     };
-    for (auto row : rows) {
-        result_.boxes_.push({ row, {} });
-        reserve_background(style(row));
-        const auto parent = document_.node(row).parent;
+    auto constrain = [&](TableGrid::Row &row, const ComputedStyle &format) {
+        const auto size = block_size(format, height);
+        if (!size)
+            return;
+        row.constrained = true;
+        if (format.height.unit == LengthUnit::Percent)
+            row.target = max(row.target, *size);
+    };
+    for (auto &row : rows) {
         auto containing = height;
-        Point shift {};
-        if (parent != id && parent != no_node) {
-            shift = relative_offset(style(parent), width, height);
-            containing = block_size(style(parent), height);
+        if (row.parent != id && row.parent != no_node) {
+            row.offset = relative_offset(style(row.parent), width, height);
+            containing = block_size(style(row.parent), height);
         }
-        const auto local = relative_offset(style(row), width, containing);
-        offsets.push({ shift.x + local.x, shift.y + local.y });
-        auto specified = block_size(style(row), containing);
-        heights[row_heights.len()] = specified.unwrap_or(0.);
-        row_heights.push(rstd::move(specified));
+        if (row.id == no_node)
+            continue;
+        const auto &format = style(row.id);
+        result_.boxes_.push({ row.id, {} });
+        reserve_background(format);
+        const auto local = relative_offset(format, width, containing);
+        row.offset.x += local.x;
+        row.offset.y += local.y;
+        constrain(row, format);
+        row.specified = block_size(format, None());
+        if (row.specified)
+            row.height = *row.specified;
     }
     for (auto &cell : cells) {
         cell.begin = mark();
-        const auto left = edges[usize(cell.column)], right = edges[usize(cell.column + cell.columns)];
-        auto measured = measure_cell(cell.id, right - left, row_heights[cell.row], link, depth + 1);
+        const auto left = edges[usize(cell.column)], right = edges[usize(cell.column + cell.columns)] - dx;
+        auto &row = rows[cell.row];
+        auto basis = row.specified;
+        if (cell.id != no_node && cell.end_row == cell.row + usize(1)) {
+            const auto &format = style(cell.id);
+            constrain(row, format);
+            if (format.height.unit == LengthUnit::Percent)
+                basis = None();
+        }
+        auto measured = cell.id == no_node
+            ? flow(row.id == no_node ? row.parent : row.id, {}, right - left, link, depth + 1,
+                   row.specified, nullptr, Some(cell.contents.as_slice()))
+            : measure_cell(cell.id, right - left, basis, link, depth + 1);
         if (measured.is_err())
             return Err(measured.unwrap_err());
         cell.height = measured.unwrap();
         cell.end = mark();
         if (cell.row + usize(1) == cell.end_row)
-            heights[cell.row] = max(heights[cell.row], cell.height);
+            row.height = max(row.height, cell.height);
     }
     for (const auto &cell : cells) {
-        Scalar actual {};
+        auto actual = dy * Scalar((cell.end_row - cell.row - usize(1)).to_primitive());
         for (auto i = cell.row; i < cell.end_row; ++i)
-            actual += heights[i];
+            actual += rows[i].height;
         if (cell.height > actual)
-            heights[cell.end_row - usize(1)] += cell.height - actual;
+            rows[cell.end_row - usize(1)].height += cell.height - actual;
+    }
+    if (height) {
+        auto free = *height - dy * (Scalar(rows.len().to_primitive()) + 1);
+        Scalar deficit {};
+        usize automatic_rows {};
+        for (const auto &row : rows) {
+            free -= row.height;
+            deficit += max(0., row.target - row.height);
+            if (!row.constrained)
+                ++automatic_rows;
+        }
+        // Percentage heights can consume only space left after the row minimums.
+        if (free > 0 && deficit > 0) {
+            const auto budget = min(free, deficit);
+            for (auto &row : rows)
+                row.height += max(0., row.target - row.height) * budget / deficit;
+            free -= budget;
+        }
+        if (free > 0) {
+            const auto count = automatic_rows == usize() ? rows.len() : automatic_rows;
+            const auto share = free / Scalar(count.to_primitive());
+            for (auto &row : rows)
+                if (automatic_rows == usize() || !row.constrained)
+                    row.height += share;
+        }
     }
     Vec<Scalar> tops;
-    auto bottom = origin.y + caption_height;
-    for (auto height : heights) {
+    auto bottom = origin.y + caption_height + dy;
+    for (const auto &row : rows) {
         tops.push(Scalar(bottom));
-        bottom += height;
+        bottom += row.height + dy;
     }
-    auto draw = first_row.draws;
-    for (usize i {}; i < rows.len(); ++i) {
-        auto &box = result_.boxes_[first_row.boxes + i];
-        box.bounds = { origin.x + offsets[i].x, tops[i] + offsets[i].y, width, heights[i] };
-        draw = update_background(draw, box.bounds, box.bounds, style(box.id));
+    tops.push(Scalar(bottom));
+    const auto inner = max(0., width - 2 * dx);
+    const bool rtl = style(id).direction == Direction::Rtl;
+    auto draw = first_column.draws;
+    auto index = first_column.boxes;
+    auto set_bounds = [&](Rect bounds) {
+        auto &box = result_.boxes_[index++];
+        box.bounds = bounds;
+        box.content_size = { bounds.width, bounds.height };
+        draw = update_background(draw, bounds, bounds, style(box.id));
+    };
+    for (const auto &column : grid.column_boxes) {
+        const auto right = edges[column.end] - dx;
+        const auto left = column.first == column.end ? right : edges[column.first];
+        set_bounds({ origin.x + (rtl ? width - right : left), tops[usize()], right - left, bottom - dy - tops[usize()] });
     }
+    for (const auto &group : grid.groups) {
+        const auto shift = relative_offset(style(group.id), width, height);
+        set_bounds({ origin.x + dx + shift.x, tops[group.first] + shift.y, inner, tops[group.end] - dy - tops[group.first] });
+    }
+    for (usize i {}; i < rows.len(); ++i)
+        if (rows[i].id != no_node)
+            set_bounds({ origin.x + dx + rows[i].offset.x, tops[i] + rows[i].offset.y, inner, rows[i].height });
     for (const auto &cell : cells) {
         const auto offset = tops[cell.row];
-        const auto end = cell.end_row < tops.len() ? tops[cell.end_row] : bottom;
+        const auto end = tops[cell.end_row] - dy;
         const auto growth = max(0.0, end - offset - cell.height);
-        const auto &format = style(cell.id);
-        auto &bounds = result_.boxes_[cell.begin.boxes].bounds;
-        bounds.height += growth;
-        if (growth > 0) {
-            const auto cell_width = edges[usize(cell.column + cell.columns)] - edges[usize(cell.column)];
+        if (cell.id != no_node && growth > 0) {
+            const auto &format = style(cell.id);
+            auto &box = result_.boxes_[cell.begin.boxes];
+            auto &bounds = box.bounds;
+            bounds.height += growth;
+            box.content_size.height += growth;
+            const auto cell_width = edges[usize(cell.column + cell.columns)] - dx - edges[usize(cell.column)];
             update_decoration(cell.begin.draws, bounds, border_edges(format, cell_width),
                               padding_edges(format, cell_width), format);
         }
-        translate(cell.begin, cell.end, { origin.x + edges[usize(cell.column)] + offsets[cell.row].x, offset + offsets[cell.row].y });
+        const auto left = rtl ? width - edges[usize(cell.column + cell.columns)] + dx : edges[usize(cell.column)];
+        const auto shift = rows[cell.row].offset;
+        translate(cell.begin, cell.end, { origin.x + left + shift.x, offset + shift.y });
     }
+    if (style(id).border_collapse)
+        table_rules(grid, origin, width, edges.as_slice(), tops.as_slice(), rtl);
     return Ok(Scalar(bottom - origin.y - caption_height));
+}
+
+void DocumentLayout::table_rules(const TableGrid &grid, Point origin, Scalar width, slice<Scalar> edges,
+                                 slice<Scalar> tops, bool rtl) {
+    struct Rule {
+        BorderStyle style {};
+        Scalar width {};
+        Color color {};
+    };
+    Vec<Rule> horizontal, vertical;
+    horizontal.resize(grid.rows.len(), Rule {});
+    vertical.resize(grid.columns.len(), Rule {});
+    auto offer = [&](Vec<Rule> &rules, usize index, NodeId node, unsigned edge) {
+        if (index == usize() || index >= rules.len())
+            return;
+        const auto &format = style(node);
+        auto &current = rules[index];
+        if (current.style == BorderStyle::Hidden || format.visibility != Visibility::Visible)
+            return;
+        const auto border = border_edges(format, width);
+        const Scalar sizes[] { border.top, border.right, border.bottom, border.left };
+        const auto candidate = format.border_style[edge];
+        if (candidate == BorderStyle::Hidden || sizes[edge] > current.width)
+            current = { candidate, sizes[edge], format.border_color_at(edge) };
+    };
+    for (usize i {}; i < grid.rows.len(); ++i) {
+        if (grid.rows[i].id != no_node) {
+            offer(horizontal, i, grid.rows[i].id, 0);
+            offer(horizontal, i + usize(1), grid.rows[i].id, 2);
+        }
+    }
+    for (const auto &group : grid.groups) {
+        offer(horizontal, group.first, group.id, 0);
+        offer(horizontal, group.end, group.id, 2);
+    }
+    for (const auto &column : grid.column_boxes) {
+        if (column.first == column.end)
+            continue;
+        offer(vertical, column.first, column.id, rtl ? 1 : 3);
+        offer(vertical, column.end, column.id, rtl ? 3 : 1);
+    }
+    auto paint = [&](const Rule &rule, Rect bounds) {
+        if (rule.width <= 0 || !rule.color.alpha)
+            return;
+        const auto kind = rule.style == BorderStyle::Dashed ? Layout::Kind::Dashed :
+                          rule.style == BorderStyle::Dotted ? Layout::Kind::Dotted : Layout::Kind::Fill;
+        result_.draws_.push({ kind, bounds, rule.color });
+    };
+    for (usize i(1); i < horizontal.len(); ++i) {
+        const auto &line = horizontal[i];
+        paint(line, { origin.x, tops[i] - line.width / 2, width, line.width });
+    }
+    for (usize i(1); i < vertical.len(); ++i) {
+        const auto &line = vertical[i];
+        const auto x = origin.x + (rtl ? width - edges[i] : edges[i]);
+        paint(line, { x - line.width / 2, tops[usize()], line.width, tops[grid.rows.len()] - tops[usize()] });
+    }
 }
 
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text, LayoutOptions options)

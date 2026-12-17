@@ -22,6 +22,8 @@ struct HtmlDocument {
     Vec<LinkedStyle> linked_styles;
     bool scripting {};
 
+    enum class TableCollection { Bodies, Rows, Cells };
+    auto table_items(NodeId root, TableCollection collection) const -> Vec<NodeId>;
     auto tab_index(NodeId id) const -> Option<int>;
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
     auto create_element(ref<str> name, NodeId document = 0, Namespace ns = Namespace::Html, bool preserve_case = false) -> NodeId;
@@ -79,6 +81,7 @@ struct ParseOptions {
     Namespace context_namespace { Namespace::Html };
     CompatibilityMode context_mode { CompatibilityMode::NoQuirks };
     Option<bool> declarative_shadow_roots;
+    bool skip_bom { true };
 };
 struct ParserObservation {
     bool child_list {}, character_data {}, old_text {};

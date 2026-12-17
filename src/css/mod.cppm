@@ -11,12 +11,15 @@ enum class Display { None,
                      Flex,
                      Grid,
                      ListItem,
+                     InlineTable,
                      Table,
                      TableHeaderGroup,
                      TableFooterGroup,
                      TableRowGroup,
                      TableRow,
                      TableCell,
+                     TableColumnGroup,
+                     TableColumn,
                      TableCaption };
 enum class LengthUnit { Px,
                         Em,
@@ -33,7 +36,7 @@ constexpr auto out_of_flow(BoxPosition position) -> bool {
 }
 enum class Overflow { Visible, Hidden, Scroll, Auto };
 enum class Visibility { Visible, Hidden, Collapse };
-enum class BorderStyle { None, Solid, Dashed, Dotted };
+enum class BorderStyle { None, Solid, Dashed, Dotted, Hidden, Inset, Outset };
 enum class FloatSide { None, Left, Right };
 enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
 enum class FlexDirection { Row, Column, RowReverse, ColumnReverse };
@@ -141,8 +144,10 @@ struct GridStyle {
 };
 struct ComputedStyle {
     auto property_value(ref<str> name) const -> String;
+    auto is_table() const -> bool { return display == Display::Table || display == Display::InlineTable; }
     Display display { Display::Inline };
     bool border_box {}, border_collapse {};
+    Size border_spacing {};
     BoxPosition position { BoxPosition::Static };
     bool pointer_events { true };
     Visibility visibility { Visibility::Visible };
@@ -160,6 +165,10 @@ struct ComputedStyle {
     GridStyle grid;
     auto alignment() const -> const BoxAlignment & { return flex; }
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
+    Option<Color> border_side_colors[4];
+    auto border_color_at(unsigned side) const -> Color {
+        return border_side_colors[side] ? *border_side_colors[side] : border_color;
+    }
     Edges margin {}, padding {}, border_width {};
     BorderStyle border_style[4] {};
     Length border_radius;

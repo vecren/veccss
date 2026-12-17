@@ -101,6 +101,9 @@ struct ElementNamespace {
     String uri, qualified;
     usize prefix_length {};
 };
+struct TableHints {
+    String cell, row, section, column_group;
+};
 struct Node {
     NodeKind kind { NodeKind::Document };
     Namespace ns { Namespace::None };
@@ -109,6 +112,7 @@ struct Node {
     NodeId parent { no_node };
     NodeId document {};
     String name, text, hint, link, resource;
+    Option<Box<TableHints>> table_hints;
     Option<Box<DocumentTypeIds>> document_type_ids;
     Option<Box<ElementNamespace>> element_namespace;
     Option<Size> local_image;
@@ -311,6 +315,8 @@ class Document {
     auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     void set_control_value(NodeId id, ref<str> value);
     void set_hint(NodeId node, ref<str> css);
+    void set_table_hints(NodeId table, TableHints hints);
+    auto table_hint(NodeId id) const -> Option<ref<str>>;
     void set_link(NodeId node, ref<str> target);
     void set_resource(NodeId node, ref<str> source);
     void set_local_image(NodeId node, Size intrinsic);

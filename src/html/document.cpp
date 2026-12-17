@@ -17,7 +17,7 @@ constexpr auto default_css = R"css(
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
-head, title, style, script, meta, base, link, frame, param, col, colgroup, template { display:none; }
+head, title, style, script, meta, base, link, frame, param, template { display:none; }
 input, textarea, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
 input[type=hidden], [hidden] { display:none; }
 input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; padding:0; }
@@ -54,13 +54,19 @@ ul, dir, menu { list-style-type:disc; }
 ol { list-style-type:decimal; }
 ol ol, ul ul, ul ol, ol ul { margin-top:0; margin-bottom:0; }
 li { display:list-item; }
-table { display:table; box-sizing:border-box; }
+table { display:table; box-sizing:border-box; border-spacing:2px; border-collapse:separate; text-indent:initial; }
 caption { display:table-caption; text-align:center; }
+colgroup { display:table-column-group; }
+col { display:table-column; }
 thead { display:table-header-group; }
 tbody { display:table-row-group; }
 tfoot { display:table-footer-group; }
 tr { display:table-row; }
 td, th { display:table-cell; padding:1px; }
+thead, tbody, tfoot, table > tr { vertical-align:middle; }
+tr, td, th { vertical-align:inherit; }
+thead, tbody, tfoot, tr { border-color:inherit; }
+td[nowrap], th[nowrap] { white-space:nowrap; }
 th { text-align:center; }
 hr { margin:0.5em auto; border-top:1px solid #888; }
 )css"_str;
@@ -211,9 +217,84 @@ auto leading_integer(ref<str> value) -> Option<int> {
     return integer(cut(value, {}, end));
 }
 
+auto table_span(ref<str> value, Index minimum, Index maximum) -> Index {
+    value = trim(value);
+    const bool negative = byte(value, {}) == '-';
+    auto i = usize(negative || byte(value, {}) == '+');
+    if (!digit(byte(value, i)))
+        return 1;
+    Index parsed {};
+    while (digit(byte(value, i)) && parsed < maximum)
+        parsed = parsed * 10 + byte(value, i++) - '0';
+    if (negative && parsed)
+        return 1;
+    return rstd::cmp::min(maximum, rstd::cmp::max(minimum, parsed));
+}
+
 auto canvas_dimension(ref<str> value, int fallback) -> Scalar {
     auto parsed = leading_integer(value);
     return parsed && *parsed >= 0 ? *parsed : fallback;
+}
+
+void table_attributes(Document &tree, NodeId id, String &css) {
+    auto attr = [&](ref<str> key) { return tree.node(id).attribute(key).unwrap_or(""_str); };
+    TableHints hints;
+    hint_length(css, "border-spacing"_str, attr("cellspacing"_str), false);
+    hint_length(hints.cell, "padding"_str, attr("cellpadding"_str), false);
+    const auto rules = lower_name(attr("rules"_str));
+    const auto frame = lower_name(attr("frame"_str));
+    const auto rule = rules.as_str();
+    const bool has_rules = among(rule, { "none"_str, "groups"_str, "rows"_str, "cols"_str, "all"_str });
+    if (has_rules) {
+        css.push_str("border-collapse:collapse;border-style:hidden;"_str);
+        hints.cell.push_str("border-width:1px;border-color:black;"_str);
+        hint(hints.cell, "border-style"_str, rule == "all"_str ? "solid"_str :
+             rule == "cols"_str ? "none solid"_str : "none"_str);
+        if (rule == "rows"_str)
+            hints.row.push_str("border-width:1px;border-style:solid none;"_str);
+        if (rule == "groups"_str) {
+            hints.section.push_str("border-width:1px;border-style:solid none;"_str);
+            hints.column_group.push_str("border-width:1px;border-style:none solid;"_str);
+        }
+    }
+    if (auto border = tree.node(id).attribute("border"_str)) {
+        auto amount = leading_integer(*border).unwrap_or(1);
+        if (amount < 0)
+            amount = 1;
+        hint(css, "border-width"_str, rstd::format("{}px", amount).as_str());
+        if (amount) {
+            css.push_str("border-style:outset;"_str);
+            if (!has_rules)
+                hints.cell.push_str("border-width:1px;border-style:inset;"_str);
+        }
+    }
+    auto edges = ""_str;
+    const auto side = frame.as_str();
+    if (side == "void"_str)
+        edges = "hidden"_str;
+    else if (side == "above"_str)
+        edges = "outset hidden hidden"_str;
+    else if (side == "below"_str)
+        edges = "hidden hidden outset"_str;
+    else if (side == "hsides"_str)
+        edges = "outset hidden"_str;
+    else if (side == "lhs"_str)
+        edges = "hidden hidden hidden outset"_str;
+    else if (side == "rhs"_str)
+        edges = "hidden outset hidden hidden"_str;
+    else if (side == "vsides"_str)
+        edges = "hidden outset"_str;
+    else if (side == "box"_str || side == "border"_str)
+        edges = "outset"_str;
+    if (!edges->is_empty()) {
+        if (!tree.node(id).attribute("border"_str))
+            css.push_str("border-width:1px;"_str);
+        hint(css, "border-style"_str, edges);
+    }
+    if (has_rules || !edges->is_empty())
+        css.push_str("border-color:black;"_str);
+    hint(css, "border-color"_str, attr("bordercolor"_str));
+    tree.set_table_hints(id, rstd::move(hints));
 }
 
 void update_element(Document &tree, NodeId id) {
@@ -235,9 +316,9 @@ void update_element(Document &tree, NodeId id) {
     } else if (tag == "li"_str) {
         tree.set_list_value(id, integer(attr("value"_str)));
     } else if (among(tag, { "td"_str, "th"_str })) {
-        const auto columns = integer(attr("colspan"_str)).unwrap_or(1);
-        const auto rows = integer(attr("rowspan"_str)).unwrap_or(1);
-        tree.set_table_span(id, columns >= 0 ? Index(columns) : 1, rows >= 0 ? Index(rows) : 1);
+        tree.set_table_span(id, table_span(attr("colspan"_str), 1, 1000), table_span(attr("rowspan"_str), 0, 65534));
+    } else if (among(tag, { "col"_str, "colgroup"_str })) {
+        tree.set_table_span(id, table_span(attr("span"_str), 1, 1000), 1);
     }
 
     String css;
@@ -250,6 +331,9 @@ void update_element(Document &tree, NodeId id) {
             hint(css, "vertical-align"_str, align.as_str());
     } else if (tag == "table"_str && align.as_str() == "center"_str) {
         css.push_str("margin-left:auto;margin-right:auto;"_str);
+    } else if (among(tag, { "thead"_str, "tbody"_str, "tfoot"_str, "tr"_str, "td"_str, "th"_str }) &&
+               among(align.as_str(), { "absmiddle"_str, "middle"_str })) {
+        hint(css, "text-align"_str, "center"_str);
     } else if (among(align.as_str(), { "left"_str, "right"_str, "center"_str, "justify"_str })) {
         hint(css, "text-align"_str, align.as_str());
     }
@@ -290,27 +374,22 @@ void update_element(Document &tree, NodeId id) {
                                                                                       : ""_str;
         hint(css, "list-style-type"_str, marker);
     }
-    if (among(tag, { "td"_str, "th"_str, "tr"_str })) {
+    if (tag == "tr"_str)
+        hint_length(css, "height"_str, attr("height"_str));
+    if (among(tag, { "thead"_str, "tbody"_str, "tfoot"_str, "td"_str, "th"_str, "tr"_str })) {
         const auto valign = lower_name(trim(attr("valign"_str)));
         if (among(valign.as_str(), { "top"_str, "middle"_str, "bottom"_str, "baseline"_str }))
             hint(css, "vertical-align"_str, valign.as_str());
     }
-    if (tag == "table"_str || tag == "img"_str) {
+    if (tag == "img"_str) {
         if (auto border = tree.node(id).attribute("border"_str)) {
             const auto length = (*border)->is_empty() || same_ascii(*border, "border"_str) ? "1"_str : *border;
             hint_length(css, "border-width"_str, length, false);
             css.push_str("border-style:solid;"_str);
         }
     }
-    if (tag == "td"_str || tag == "th"_str) {
-        for (auto parent = tree.node(id).parent; parent != no_node; parent = tree.node(parent).parent) {
-            const auto &ancestor = tree.node(parent);
-            if (ancestor.is_html() && ancestor.name.as_str() == "table"_str) {
-                hint_length(css, "padding"_str, ancestor.attribute("cellpadding"_str).unwrap_or(""_str), false);
-                break;
-            }
-        }
-    }
+    if (tag == "table"_str)
+        table_attributes(tree, id, css);
     tree.set_hint(id, css.as_str());
 }
 
@@ -1766,7 +1845,7 @@ auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options =
         return Err(Error::Limit);
     HtmlDocument result;
     TreeBuilder builder(result, context, options, encoding, collect_styles, false, registry);
-    Tokenizer tokenizer(input);
+    Tokenizer tokenizer(input, options.skip_bom);
     tokenizer.enter_text(builder.initial_text_mode());
     if (auto parsed = pump(builder, tokenizer); !parsed)
         return Err(parsed.unwrap_err());
@@ -1784,7 +1863,7 @@ struct DocumentParser::State {
 
     State(HtmlDocument &document, String source, ParseOptions options)
         : builder(document, None(), options, ""_str, true, options.scripting), input(rstd::move(source)),
-          offset(Tokenizer(input.as_str()).position()), total(input.len()) {}
+          offset(Tokenizer(input.as_str(), options.skip_bom).position()), total(input.len()) {}
 
     auto next(ref<str> source, bool final) -> Result<NodeId, Error> {
         Tokenizer tokenizer(source, rstd::move(context), final);
@@ -1881,6 +1960,45 @@ auto DocumentParser::write(ref<str> markup, ref<InsertedScript> execute) -> Resu
         chunk = rstd::move(next).unwrap();
     }
     return Ok(empty{});
+}
+
+auto HtmlDocument::table_items(NodeId root, TableCollection collection) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    auto has_tag = [&](NodeId id, ref<str> name) {
+        const auto &node = tree.node(id);
+        return node.is_html() && node.name.as_str() == name;
+    };
+    auto rows = [&](NodeId section) {
+        for (auto child : tree.node(section).children)
+            if (has_tag(child, "tr"_str))
+                result.push(NodeId(child));
+    };
+    const auto &children = tree.node(root).children;
+    if (collection == TableCollection::Bodies) {
+        for (auto child : children)
+            if (has_tag(child, "tbody"_str))
+                result.push(NodeId(child));
+    } else if (collection == TableCollection::Cells) {
+        for (auto child : children)
+            if (has_tag(child, "td"_str) || has_tag(child, "th"_str))
+                result.push(NodeId(child));
+    } else if (has_tag(root, "table"_str)) {
+        for (auto child : children)
+            if (has_tag(child, "thead"_str))
+                rows(child);
+        for (auto child : children) {
+            if (has_tag(child, "tr"_str))
+                result.push(NodeId(child));
+            else if (has_tag(child, "tbody"_str))
+                rows(child);
+        }
+        for (auto child : children)
+            if (has_tag(child, "tfoot"_str))
+                rows(child);
+    } else {
+        rows(root);
+    }
+    return result;
 }
 
 auto HtmlDocument::tab_index(NodeId id) const -> Option<int> {

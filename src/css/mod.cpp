@@ -755,6 +755,7 @@ enum class Property {
     Clear,
     BoxSizing,
     BorderCollapse,
+    BorderSpacing,
     Position,
     PointerEvents,
     Visibility,
@@ -787,7 +788,10 @@ enum class Property {
     ColumnGap,
     Color,
     Background,
-    BorderColor,
+    BorderTopColor,
+    BorderRightColor,
+    BorderBottomColor,
+    BorderLeftColor,
     BorderRadius,
     Width,
     Height,
@@ -856,6 +860,7 @@ constexpr Keyword<Property> properties[] {
     { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
     { "border-collapse"_str, P::BorderCollapse },
+    { "border-spacing"_str, P::BorderSpacing },
     { "position"_str, P::Position },
     { "pointer-events"_str, P::PointerEvents },
     { "visibility"_str, P::Visibility },
@@ -892,7 +897,10 @@ constexpr Keyword<Property> properties[] {
     { "grid-column-gap"_str, P::ColumnGap },
     { "color"_str, P::Color },
     { "background-color"_str, P::Background },
-    { "border-color"_str, P::BorderColor },
+    { "border-top-color"_str, P::BorderTopColor },
+    { "border-right-color"_str, P::BorderRightColor },
+    { "border-bottom-color"_str, P::BorderBottomColor },
+    { "border-left-color"_str, P::BorderLeftColor },
     { "border-radius"_str, P::BorderRadius },
     { "width"_str, P::Width },
     { "height"_str, P::Height },
@@ -925,6 +933,12 @@ constexpr Keyword<Property> properties[] {
     { "border-right-style"_str, P::BorderRightStyle },
     { "border-bottom-style"_str, P::BorderBottomStyle },
     { "border-left-style"_str, P::BorderLeftStyle },
+    { "border-block-start-width"_str, P::BorderTop },
+    { "border-block-end-width"_str, P::BorderBottom },
+    { "border-block-start-style"_str, P::BorderTopStyle },
+    { "border-block-end-style"_str, P::BorderBottomStyle },
+    { "border-block-start-color"_str, P::BorderTopColor },
+    { "border-block-end-color"_str, P::BorderBottomColor },
     { "font-family"_str, P::Family },
     { "font-size"_str, P::Size },
     { "font-weight"_str, P::Weight },
@@ -945,7 +959,10 @@ constexpr Keyword<Display> displays[] {
     { "grid"_str, Display::Grid },
     { "list-item"_str, Display::ListItem },
     { "table"_str, Display::Table },
+    { "inline-table"_str, Display::InlineTable },
     { "table-row"_str, Display::TableRow },
+    { "table-column-group"_str, Display::TableColumnGroup },
+    { "table-column"_str, Display::TableColumn },
     { "table-cell"_str, Display::TableCell },
     { "table-row-group"_str, Display::TableRowGroup },
     { "table-header-group"_str, Display::TableHeaderGroup },
@@ -1093,7 +1110,9 @@ constexpr Keyword<bool> italic_values[] {
 };
 constexpr Keyword<BorderStyle> border_styles[] {
     { "none"_str, BorderStyle::None },
-    { "hidden"_str, BorderStyle::None },
+    { "hidden"_str, BorderStyle::Hidden },
+    { "inset"_str, BorderStyle::Inset },
+    { "outset"_str, BorderStyle::Outset },
     { "solid"_str, BorderStyle::Solid },
     { "dashed"_str, BorderStyle::Dashed },
     { "dotted"_str, BorderStyle::Dotted },
@@ -1119,7 +1138,7 @@ constexpr Keyword<Scalar> physical_units[] {
 
 auto inherited(Property property) -> bool {
     return property == P::Color || property == P::ImageRendering || property == P::PointerEvents ||
-           property == P::Visibility || property == P::BorderCollapse ||
+           property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
 }
 
@@ -1552,6 +1571,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::OverflowY:
         return lookup(value, overflows).is_some();
     case P::Transform:
+    case P::BorderSpacing:
     case P::Opacity:
         return false;
     case P::Top:
@@ -1582,7 +1602,10 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, align_items).is_some();
     case P::Color:
     case P::Background:
-    case P::BorderColor: {
+    case P::BorderTopColor:
+    case P::BorderRightColor:
+    case P::BorderBottomColor:
+    case P::BorderLeftColor: {
         auto parsed = licolor::css::parse_color(value);
         return parsed.is_ok() && !parsed->system;
     }
@@ -1816,6 +1839,17 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (auto ratio = aspect_ratio(value))
             output.push({ .property = property, .value = String::make(value), .important = important,
                           .ratio = *ratio });
+    } else if (property == P::BorderSpacing) {
+        Declaration result { property, String::make(value), important };
+        Tokenizer cursor { value };
+        while (cursor.skip_space(), !cursor.end()) {
+            const auto term = length(cursor.read_components(""_str, true));
+            if (!term || term->unit == LengthUnit::Percent || term->value < 0 || result.terms.len() == usize(2))
+                return;
+            result.terms.push(Length(*term));
+        }
+        if (!result.terms.is_empty())
+            output.push(rstd::move(result));
     } else if (property == P::Transform) {
         Declaration result { property, String::make(value), important };
         if (translation(value, result.terms))
@@ -1908,7 +1942,7 @@ void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned f
             } else if (!style_set && lookup(word, border_styles)) {
                 style = word;
                 style_set = true;
-            } else if (!color_set && resolution(word) == Resolution::Specified && valid(P::BorderColor, word)) {
+            } else if (!color_set && resolution(word) == Resolution::Specified && valid(P::BorderTopColor, word)) {
                 color = word;
                 color_set = true;
             } else {
@@ -1921,8 +1955,8 @@ void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned f
     for (unsigned i = first; i < first + count; ++i) {
         declare(output, Property(static_cast<unsigned>(P::BorderTop) + i), width, important);
         declare(output, Property(static_cast<unsigned>(P::BorderTopStyle) + i), style, important);
+        declare(output, Property(static_cast<unsigned>(P::BorderTopColor) + i), color, important);
     }
-    declare(output, P::BorderColor, color, important);
 }
 
 void font(Vec<Declaration> &output, ref<str> value, bool important) {
@@ -2138,13 +2172,15 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         edges(output, P::BorderTop, value, important);
     } else if (same_keyword(name, "border-style"_str)) {
         edges(output, P::BorderTopStyle, value, important);
+    } else if (same_keyword(name, "border-color"_str)) {
+        edges(output, P::BorderTopColor, value, important);
     } else if (same_keyword(name, "border"_str)) {
         border(output, value, important, 0, 4);
-    } else if (same_keyword(name, "border-top"_str)) {
+    } else if (same_keyword(name, "border-top"_str) || same_keyword(name, "border-block-start"_str)) {
         border(output, value, important, 0, 1);
     } else if (same_keyword(name, "border-right"_str)) {
         border(output, value, important, 1, 1);
-    } else if (same_keyword(name, "border-bottom"_str)) {
+    } else if (same_keyword(name, "border-bottom"_str) || same_keyword(name, "border-block-end"_str)) {
         border(output, value, important, 2, 1);
     } else if (same_keyword(name, "border-left"_str)) {
         border(output, value, important, 3, 1);
@@ -2594,6 +2630,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BorderCollapse:
         style.border_collapse = other.border_collapse;
         break;
+    case P::BorderSpacing:
+        style.border_spacing = other.border_spacing;
+        break;
     case P::BoxSizing:
         style.border_box = other.border_box;
         break;
@@ -2698,9 +2737,14 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Background:
         style.background = other.background;
         break;
-    case P::BorderColor:
-        style.border_color = other.border_color;
+    case P::BorderTopColor:
+    case P::BorderRightColor:
+    case P::BorderBottomColor:
+    case P::BorderLeftColor: {
+        const auto side = unsigned(property) - unsigned(P::BorderTopColor);
+        style.border_side_colors[side] = Some(other.border_color_at(side));
         break;
+    }
     case P::BorderRadius:
         style.border_radius = other.border_radius;
         break;
@@ -2870,6 +2914,14 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderCollapse:
         style.border_collapse = lookup(value, border_collapse).unwrap();
         break;
+    case P::BorderSpacing: {
+        const auto &terms = declaration.terms;
+        style.border_spacing = {
+            computed_length(terms[usize()], style.font_size, root_em, viewport).value,
+            computed_length(terms[terms.len() - usize(1)], style.font_size, root_em, viewport).value
+        };
+        break;
+    }
     case P::BoxSizing:
         style.border_box = lookup(value, box_sizing).unwrap();
         break;
@@ -2980,8 +3032,12 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Background:
         style.background = resolved_color(value, parent.color, style.color).unwrap_or(style.color);
         break;
-    case P::BorderColor:
-        style.border_color = resolved_color(value, parent.color, style.color).unwrap_or(style.color);
+    case P::BorderTopColor:
+    case P::BorderRightColor:
+    case P::BorderBottomColor:
+    case P::BorderLeftColor:
+        style.border_side_colors[unsigned(property) - unsigned(P::BorderTopColor)] =
+            resolved_color(value, parent.color, style.color);
         break;
     case P::BorderRadius:
         style.border_radius = dimension();
@@ -3409,6 +3465,17 @@ void serialize_value(String &result, const Declaration &declaration) {
 }
 } // namespace
 
+static auto shorthand_count(usize count, auto equal) -> usize {
+    if (count == usize(4) && equal(1, 3)) {
+        count = usize(3);
+        if (equal(0, 2))
+            count = usize(2);
+    }
+    if (count == usize(2) && equal(0, 1))
+        count = usize(1);
+    return count;
+}
+
 struct StyleDeclaration::State {
     String source;
     Vec<Declaration> entries;
@@ -3498,17 +3565,9 @@ struct StyleDeclaration::State {
         const auto important = members[usize()]->important;
         if (!value)
             return important;
-        auto count = members.len();
-        auto equal = [&](unsigned i, unsigned j) {
+        const auto count = shorthand_count(members.len(), [&](unsigned i, unsigned j) {
             return members[usize(i)]->value == members[usize(j)]->value;
-        };
-        if (count == usize(4) && equal(1, 3)) {
-            count = usize(3);
-            if (equal(0, 2))
-                count = usize(2);
-        }
-        if (count == usize(2) && equal(0, 1))
-            count = usize(1);
+        });
         if (count > usize(4))
             return important;
         for (usize i {}; i < count; ++i) {
@@ -3901,7 +3960,9 @@ struct StyleCache::State {
         }
     };
 
-    void resolve(const Document &document, NodeId id, RelativeMatches &relative) {
+    using HintCache = rstd::collections::HashMap<String, Vec<Declaration>>;
+
+    void resolve(const Document &document, NodeId id, RelativeMatches &relative, HintCache &shared_hints) {
         const LineHeight default_flags;
         const auto &node = document.node(id);
         flags[usize(id)].shadow = node.host != no_node ? id :
@@ -3917,6 +3978,11 @@ struct StyleCache::State {
         Cascade cascade;
         if (node.kind == NodeKind::Element) {
             match_rules(document, id, cascade, relative);
+            if (const auto shared = document.table_hint(id)) {
+                if (!shared_hints.get(*shared))
+                    shared_hints.insert(String::make(*shared), inline_declarations(*shared));
+                offer(cascade, **shared_hints.get(*shared), 1);
+            }
             if (!node.hint.is_empty()) {
                 hints = inline_declarations(node.hint.as_str());
                 offer(cascade, hints, 1);
@@ -3970,8 +4036,8 @@ struct StyleCache::State {
                              { width.unwrap_or(0.), height.unwrap_or(0.) });
             else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
                 copy_property(property, style, metadata, parent, parent_flags);
-            else if (property == P::BorderColor)
-                style.border_color = style.color;
+            else if (property >= P::BorderTopColor && property <= P::BorderLeftColor)
+                style.border_side_colors[unsigned(property) - unsigned(P::BorderTopColor)] = None();
             else
                 copy_property(property, style, metadata, defaults, default_flags);
         };
@@ -3990,14 +4056,30 @@ struct StyleCache::State {
             style.overflow_y = Overflow::Auto;
         if (style.overflow_y != Overflow::Visible && style.overflow_x == Overflow::Visible)
             style.overflow_x = Overflow::Auto;
-        if (style.border_style[0] == BorderStyle::None)
+        style.border_color = style.color;
+        const auto first_color = style.border_color_at(0);
+        if (first_color == style.border_color_at(1) && first_color == style.border_color_at(2) &&
+            first_color == style.border_color_at(3)) {
+            style.border_color = first_color;
+            for (auto &side : style.border_side_colors)
+                side = None();
+        }
+        auto invisible = [](BorderStyle edge) { return edge == BorderStyle::None || edge == BorderStyle::Hidden; };
+        if (invisible(style.border_style[0]))
             style.border_width.top = {};
-        if (style.border_style[1] == BorderStyle::None)
+        if (invisible(style.border_style[1]))
             style.border_width.right = {};
-        if (style.border_style[2] == BorderStyle::None)
+        if (invisible(style.border_style[2]))
             style.border_width.bottom = {};
-        if (style.border_style[3] == BorderStyle::None)
+        if (invisible(style.border_style[3]))
             style.border_width.left = {};
+        if (node.role != ContentRole::Normal && node.role != ContentRole::LineBreak) {
+            if (style.display == Display::Table)
+                style.display = Display::Block;
+            else if (style.display == Display::InlineTable ||
+                     (style.display >= Display::TableHeaderGroup && style.display <= Display::TableCaption))
+                style.display = Display::Inline;
+        }
         if (node.kind == NodeKind::Document)
             style.display = Display::Block;
         else if (node.kind == NodeKind::DocumentType || (node.is_character_data() && !node.is_text()))
@@ -4273,10 +4355,11 @@ struct StyleCache::State {
             expand(document);
         usize computed {};
         RelativeMatches relative;
+        HintCache shared_hints;
         auto resolve_subtree = [&](NodeId start) {
             auto cursor = document.shadow_including_subtree(start);
             while (auto id = cursor.next()) {
-                resolve(document, *id, relative);
+                resolve(document, *id, relative, shared_hints);
                 if (!detached) {
                     if (validity_selector)
                         flags[usize(*id)].validity = document.validity(*id);
@@ -4362,6 +4445,12 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<S
 }
 
 auto ComputedStyle::property_value(ref<str> name) const -> String {
+    if (name->starts_with("border-inline-start-"_str) || name->starts_with("border-inline-end-"_str)) {
+        const bool start = name->starts_with("border-inline-start-"_str);
+        const auto prefix = start ? "border-inline-start-"_str : "border-inline-end-"_str;
+        const auto side = start == (direction == Direction::Rtl) ? "right"_str : "left"_str;
+        return property_value(rstd::format("border-{}-{}", side, part(name, prefix->len(), name->len())).as_str());
+    }
     auto keyword = [](const auto &table, auto value) -> String {
         for (const auto &entry : table)
             if (entry.value == value)
@@ -4374,6 +4463,54 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return keyword(positions, position);
     if (name == "box-sizing"_str)
         return keyword(box_sizing, border_box);
+    if (name == "border-collapse"_str)
+        return String::make(border_collapse ? "collapse"_str : "separate"_str);
+    if (name == "border-spacing"_str)
+        return border_spacing.width == border_spacing.height ? rstd::format("{}px", border_spacing.width)
+            : rstd::format("{}px {}px", border_spacing.width, border_spacing.height);
+    if (name == "text-align"_str)
+        return keyword(alignments, text_align);
+    if (name == "vertical-align"_str)
+        return keyword(verticals, vertical_align);
+    auto dimension = [](Length value) -> String {
+        if (value.unit == LengthUnit::Px)
+            return rstd::format("{}px", value.value);
+        if (value.unit == LengthUnit::Percent && value.pixel_offset == 0)
+            return rstd::format("{}%", value.value);
+        if (value.unit == LengthUnit::Auto)
+            return String::make("auto"_str);
+        return {};
+    };
+    if (name == "text-indent"_str)
+        return dimension(text_indent);
+    auto sides = [&](const auto &values, auto serialize) -> String {
+        const auto count = shorthand_count(usize(4), [&](unsigned i, unsigned j) { return values[i] == values[j]; });
+        String output;
+        for (unsigned i {}; i < count.to_primitive(); ++i) {
+            auto value = serialize(values[i]);
+            if (value.is_empty())
+                return {};
+            if (i)
+                output.push_ascii(' ');
+            output.push_str(value.as_str());
+        }
+        return output;
+    };
+    if (name == "border-style"_str)
+        return sides(border_style, [&](BorderStyle value) { return keyword(border_styles, value); });
+    if (name == "padding"_str || name == "border-width"_str || name == "margin"_str) {
+        const auto &edges = name == "padding"_str ? padding : name == "margin"_str ? margin : border_width;
+        const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
+        return sides(values, dimension);
+    }
+    const auto p = lookup(name, properties);
+    if (p && *p >= P::MarginTop && *p <= P::BorderLeftStyle) {
+        if (*p >= P::BorderTopStyle)
+            return keyword(border_styles, border_style[border_index(*p)]);
+        const auto &edges = *p >= P::BorderTop ? border_width : *p >= P::PaddingTop ? padding : margin;
+        const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
+        return dimension(values[(unsigned(*p) - unsigned(P::MarginTop)) % 4]);
+    }
     if (name == "overflow-x"_str || name == "overflow-y"_str)
         return keyword(overflows, name == "overflow-x"_str ? overflow_x : overflow_y);
     if (name == "visibility"_str)
@@ -4403,12 +4540,19 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return rstd::format("{}", opacity);
     if (name == "z-index"_str)
         return z_auto ? String::make("auto"_str) : rstd::format("{}", z_index);
-    if (name == "color"_str || name == "background-color"_str) {
-        const auto c = name == "color"_str ? color : background;
+    auto serialize_color = [](Color c) -> String {
         if (c.alpha == 255)
             return rstd::format("rgb({}, {}, {})", unsigned(c.red), unsigned(c.green), unsigned(c.blue));
         auto a = double((unsigned(c.alpha) * 1000 + 127) / 255) / 1000;
         return rstd::format("rgba({}, {}, {}, {})", unsigned(c.red), unsigned(c.green), unsigned(c.blue), a);
+    };
+    if (name == "color"_str || name == "background-color"_str)
+        return serialize_color(name == "color"_str ? color : background);
+    if (p && *p >= P::BorderTopColor && *p <= P::BorderLeftColor)
+        return serialize_color(border_color_at(unsigned(*p) - unsigned(P::BorderTopColor)));
+    if (name == "border-color"_str) {
+        const Color values[] { border_color_at(0), border_color_at(1), border_color_at(2), border_color_at(3) };
+        return sides(values, serialize_color);
     }
     return {};
 }
