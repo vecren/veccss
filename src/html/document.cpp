@@ -197,6 +197,8 @@ auto role_for(ref<str> name) -> ContentRole {
         return ContentRole::Select;
     if (name == "img"_str || name == "canvas"_str)
         return ContentRole::Image;
+    if (name == "iframe"_str)
+        return ContentRole::Frame;
     if (name == "br"_str)
         return ContentRole::LineBreak;
     return ContentRole::Normal;
@@ -348,7 +350,7 @@ void update_element(Document &tree, NodeId id) {
             auto ratio = rstd::format("auto {} / {}", *width, *height);
             hint(css, "aspect-ratio"_str, ratio.as_str());
         }
-    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
+    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str, "iframe"_str })) {
         hint_length(css, "width"_str, attr("width"_str));
         hint_length(css, "height"_str, attr("height"_str));
     }

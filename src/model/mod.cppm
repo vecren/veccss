@@ -69,6 +69,7 @@ enum class TopLayerKind { None, Modal, Popover };
 enum class ContentRole { Normal,
                          LineBreak,
                          Image,
+                         Frame,
                          TextInput,
                          TextArea,
                          Select };
@@ -155,6 +156,7 @@ struct Node {
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool { return role == ContentRole::Image && (local_image || !resource.is_empty()); }
+    auto is_replaced() const -> bool { return role == ContentRole::Image || role == ContentRole::Frame; }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
     auto storage_parent() const -> NodeId { return template_owner != no_node ? template_owner : parent_or_host(); }
 };

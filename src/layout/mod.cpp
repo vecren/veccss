@@ -645,13 +645,14 @@ class DocumentLayout {
         Option<Scalar> definite;
         if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
             definite = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, vertical, format.border_box));
+        const bool frame = node.role == ContentRole::Frame;
         const auto fallback = definite ? *definite : format.font_size;
         const auto vertical_limits = height_limits(format, height_basis, vertical);
         const auto desired = format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent
-            ? image.automatic_width(definite, vertical_limits, fallback)
+            ? image.automatic_width(definite, vertical_limits, frame ? 300.0 : fallback)
             : content_size(format.width, width, format.font_size, horizontal, format.border_box);
         const auto advance = width_limits(format, width, horizontal).clamp(desired);
-        const auto height = vertical_limits.clamp(definite.unwrap_or(image.automatic_height(advance, fallback)));
+        const auto height = vertical_limits.clamp(definite.unwrap_or(image.automatic_height(advance, frame ? 150.0 : fallback)));
         return { max(0.0, advance + horizontal + margin.horizontal()), max(0.0, height + vertical + margin.vertical()) };
     }
 
@@ -1011,7 +1012,7 @@ class DocumentLayout {
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
             if (node.has_image())
                 draw_image(placed.id, format, content, intrinsic_size(node));
-            else {
+            else if (node.role != ContentRole::Frame) {
                 auto rendered = control(placed.id, { content.x, content.y }, content.width, Some(Scalar(content.height)));
                 if (!rendered)
                     return Err(rendered.unwrap_err());
@@ -1213,7 +1214,7 @@ class DocumentLayout {
             paragraph.append(node.text.as_str(), format, link);
         else if (node.role == ContentRole::LineBreak)
             paragraph.line_break(format, link);
-        else if (node.has_image() || node.role == ContentRole::TextInput || node.role == ContentRole::TextArea ||
+        else if (node.has_image() || node.role == ContentRole::Frame || node.role == ContentRole::TextInput || node.role == ContentRole::TextArea ||
                  node.role == ContentRole::Select) {
             const auto size = inline_replaced_size(node, format, width, height);
             if (!valid_extent(size.width) || !valid_extent(size.height))
@@ -1439,7 +1440,7 @@ class DocumentLayout {
                 }
                 const auto first = mark();
                 Placement placement { .containing_height = height };
-                if (child_style.width.unit == LengthUnit::Auto && document_.node(child).role != ContentRole::Image) {
+                if (child_style.width.unit == LengthUnit::Auto && !document_.node(child).is_replaced()) {
                     auto preferred = preferred_width(child, width, item.depth);
                     if (!preferred)
                         return Err(preferred.unwrap_err());
@@ -1598,6 +1599,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto available = max(0.0, placement.outer_width.unwrap_or(width) - margin.horizontal() - horizontal);
     auto content_width = force_width ? available : content_size(format.width, width, format.font_size, horizontal, format.border_box, available);
     const bool image = node.has_image();
+    const bool frame = node.role == ContentRole::Frame;
     const ImageSize image_size { image ? intrinsic_size(node) : None<Size>(), format };
     const auto basis_height = placement.containing_height.unwrap_or(0.);
     Option<Scalar> definite_height;
@@ -1609,8 +1611,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto vertical_limits = height_limits(format, placement.containing_height, vertical);
     if (definite_height)
         *definite_height = vertical_limits.clamp(*definite_height);
-    if (!force_width && image && (format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent))
-        content_width = image_size.automatic_width(definite_height, vertical_limits, format.font_size);
+    if (!force_width && (image || frame) && (format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent))
+        content_width = image_size.automatic_width(definite_height, vertical_limits, frame ? 300.0 : format.font_size);
     else if (!force_width && format.width.unit == LengthUnit::MaxContent) {
         auto preferred = preferred_width(id, width, depth, placement.containing_height);
         if (!preferred)
@@ -1679,8 +1681,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     }
     Option<Scalar> last_baseline;
     auto layout_content = [&]() -> Result<Scalar, Error> {
-        if (image)
-            return Ok(Scalar(format.font_size));
+        if (image || frame)
+            return Ok(Scalar(frame ? 150.0 : format.font_size));
         if (node.role == ContentRole::TextInput || node.role == ContentRole::TextArea || node.role == ContentRole::Select)
             return control(id, content, content_width, definite_height);
         if (format.is_table())
@@ -1707,7 +1709,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     auto content_height = definite_height.unwrap_or(Scalar(natural_height));
     if (format.is_table())
         content_height = max(content_height, natural_height);
-    if (image && !definite_height)
+    if ((image || frame) && !definite_height)
         content_height = image_size.automatic_height(content_width, content_height);
     content_height = vertical_limits.clamp(content_height);
     if (!valid_extent(content_height))
@@ -1771,7 +1773,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     const auto outer = extra + margin.horizontal();
     if (format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
         return Ok(content_size(format.width, width, format.font_size, extra, format.border_box) + outer);
-    if (node.has_image())
+    if (node.has_image() || node.role == ContentRole::Frame)
         return Ok(Scalar(inline_replaced_size(node, format, width, height_basis).width));
     Option<Scalar> height;
     if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
@@ -1888,7 +1890,7 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
         const bool has_top = offset.top.unit != LengthUnit::Auto;
         const bool has_bottom = offset.bottom.unit != LengthUnit::Auto;
         Placement placement { .containing_height = Some(Scalar(containing.height)), .external_margins = true };
-        if (format.width.unit == LengthUnit::Auto && document_.node(child.id).role != ContentRole::Image) {
+        if (format.width.unit == LengthUnit::Auto && !document_.node(child.id).is_replaced()) {
             const auto available = max(0., containing.width - left - right);
             if (has_left && has_right && !format.is_table())
                 placement.outer_width = Some(Scalar(available));
@@ -2323,7 +2325,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         if (!row.automatic && row.fraction == 0) {
             box.containing_height = Some(Scalar(row.size));
             if (alignment.align == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
-                document_.node(cell.id).role != ContentRole::Image)
+                !document_.node(cell.id).is_replaced())
                 box.outer_height = box.containing_height;
         }
         auto measured = block(cell.id, {}, columns[cell.column].size, link, depth + 1, 1, box);
@@ -2348,7 +2350,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto &format = style(cell.id);
         const auto free = row.size - fragment.height;
         if (free > 0 && alignment.align == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
-            document_.node(cell.id).role != ContentRole::Image) {
+            !document_.node(cell.id).is_replaced()) {
             auto &box = result_.boxes_[fragment.begin.boxes];
             auto &bounds = box.bounds;
             bounds.height += free;
