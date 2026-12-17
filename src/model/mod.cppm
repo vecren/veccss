@@ -44,6 +44,7 @@ enum class ContentRole { Normal,
                          Image,
                          TextInput,
                          Select };
+enum class ControlKind { None, Text, Checkbox, Select, Button, Hidden };
 struct Attribute {
     String name, value;
 };
@@ -58,6 +59,8 @@ struct Node {
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
     Option<String> control_value;
+    Option<bool> control_checked;
+    Option<NodeId> control_selection;
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
 };
@@ -88,11 +91,22 @@ class Document {
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
+    auto move_children(NodeId from, NodeId to) -> bool;
     auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
     auto append_text(NodeId parent, ref<str> text) -> NodeId;
+    auto append_text_data(NodeId text, ref<str> value) -> bool;
     void set_text_content(NodeId node, ref<str> text);
     void set_attribute(NodeId node, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId node, ref<str> name) -> bool;
+    auto control_kind(NodeId id) const -> ControlKind;
+    auto control_disabled(NodeId id) const -> bool;
+    auto control_checked(NodeId id) const -> bool;
+    void set_control_checked(NodeId id, bool checked);
+    auto option_select(NodeId option) const -> NodeId;
+    auto select_options(NodeId id) const -> Vec<NodeId>;
+    auto selected_option(NodeId id) const -> NodeId;
+    auto set_selected_option(NodeId id, NodeId option) -> bool;
+    auto option_label(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto control_value(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     void set_control_value(NodeId id, ref<str> value);

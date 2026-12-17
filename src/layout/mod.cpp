@@ -89,6 +89,22 @@ auto white(u8 byte) -> bool {
     return byte == u8(' ') || byte == u8('\t') || byte == u8('\n') || byte == u8('\r') || byte == u8('\f');
 }
 
+enum class FlexChild { Skip, Positioned, Item };
+
+auto flex_child(const Node &node, const ComputedStyle &format) -> FlexChild {
+    if (format.display == Display::None)
+        return FlexChild::Skip;
+    if (format.position == BoxPosition::Absolute)
+        return FlexChild::Positioned;
+    if (node.kind == NodeKind::Text) {
+        for (auto byte : node.text.as_str()->as_bytes())
+            if (!white(byte))
+                return FlexChild::Item;
+        return FlexChild::Skip;
+    }
+    return FlexChild::Item;
+}
+
 struct Link {
     NodeId id { no_node };
     ref<str> target { ""_str };
@@ -539,6 +555,168 @@ class DocumentLayout {
         return Ok(Scalar(size.height));
     }
 
+    void fill(Rect bounds, Color color, Scalar radius = 0) {
+        result_.draws_.push({ .kind = Layout::Kind::Fill, .bounds = bounds, .color = color, .radius = radius });
+    }
+
+    auto control_line(const TextRequest &request, Point origin, Option<Scalar> height, NodeId editor = no_node)
+        -> Result<Scalar, Error> {
+        ParagraphLayout line;
+        if (!request.text->is_empty()) {
+            auto measured = text_->layout(request);
+            if (!measured)
+                return Err(measured.unwrap_err());
+            line = rstd::move(measured).unwrap();
+            if (!valid_extent(line.size.width) || !valid_extent(line.size.height))
+                return Err(Error::Backend);
+        }
+        if (line.size.height == 0)
+            line.size.height = request.line_height > 0 ? request.line_height : request.style.font_size * 1.2;
+        const auto extent = height.unwrap_or(Scalar(line.size.height));
+        const auto top = (extent - line.size.height) / 2;
+        const bool active = editor != no_node && editor == options_.focus;
+        Rect caret { 0, 0, 1, line.size.height };
+        Scalar scroll {};
+        if (active) {
+            if (line.caret)
+                caret = { line.caret->x, line.caret->y, 1, line.caret->height };
+            scroll = max(0., caret.x + caret.width - request.width);
+            for (const auto &box : line.selection) {
+                const auto left = max(0., box.x - scroll), right = min(request.width, box.x + box.width - scroll);
+                const auto start = max(0., top + box.y), bottom = min(extent, top + box.y + box.height);
+                if (right > left && bottom > start)
+                    fill({ origin.x + left, origin.y + start, right - left, bottom - start }, { 78, 145, 238, 128 });
+            }
+        }
+        line.clip = Some(Rect { scroll, -top, request.width, extent });
+        result_.draws_.push({ .kind = Layout::Kind::Text,
+                              .bounds = { origin.x - scroll, origin.y + top, max(request.width + scroll, line.size.width), line.size.height },
+                              .paragraph = Some(rstd::move(line)), .editor = editor });
+        if (active && request.width > 0 && extent > 0) {
+            const auto y = max(0., top + caret.y);
+            const auto bottom = min(extent, top + caret.y + caret.height);
+            const auto color = request.selection.begin == request.selection.end ? request.style.color : Color {};
+            result_.caret_draw_ = Some(result_.draws_.len());
+            fill({ origin.x + max(0., caret.x - scroll), origin.y + y, min(1., request.width), max(0., bottom - y) }, color);
+        }
+        return Ok(Scalar(extent));
+    }
+
+    auto control(NodeId id, Point origin, Scalar width, Option<Scalar> height) -> Result<Scalar, Error> {
+        const auto &format = style(id);
+        const auto kind = document_.control_kind(id);
+        if (kind == ControlKind::Checkbox) {
+            const auto extent = height.unwrap_or(Scalar(width));
+            if (document_.control_checked(id)) {
+                const auto side = min(width, extent);
+                const auto x = origin.x + (width - side) / 2, y = origin.y + (extent - side) / 2;
+                fill({ x, y, side, side }, document_.control_disabled(id) ? disabled_ : accent_, side / 9);
+                const auto unit = side / 12;
+                for (int col = 2; col < 10; ++col) {
+                    const auto row = col <= 4 ? 3 + col : 11 - col;
+                    fill({ x + unit * col, y + unit * row, unit, unit * 2.5 }, { 255, 255, 255, 255 });
+                }
+            }
+            return Ok(Scalar(extent));
+        }
+        const auto editor = kind == ControlKind::Text ? id : no_node;
+        const bool focused = editor != no_node && editor == options_.focus;
+        const bool composing = focused && options_.editing_text;
+        const bool placeholder = editor != no_node && !composing && document_.control_value(id)->is_empty();
+        const auto label = composing ? *options_.editing_text : document_.control_text(id);
+        const auto length = static_cast<Index>(label->len().to_primitive());
+        const auto start = focused && !placeholder ? min(length, options_.selection.begin) : 0;
+        const auto end = focused && !placeholder ? min(length, options_.selection.end) : 0;
+        const auto arrow = kind == ControlKind::Select ? min(width, format.font_size) : 0;
+        auto font = text_style(format);
+        if (document_.control_disabled(id))
+            font.color = disabled_;
+        auto line = control_line({ .text = label, .style = font, .width = width - arrow,
+                                   .line_height = format.line_height, .alignment = format.text_align,
+                                   .white_space = WhiteSpace::NoWrap, .direction = format.direction,
+                                   .editable = editor != no_node && !placeholder && length != 0,
+                                   .cursor = end, .selection = { min(start, end), max(start, end) } },
+                                 origin, height, editor);
+        if (line && arrow > 0) {
+            const auto unit = min(arrow / 14, *line / 4);
+            for (unsigned i {}; i < 4; ++i) {
+                const auto half = (4 - i) * unit;
+                fill({ origin.x + width - arrow / 2 - half, origin.y + *line / 2 + (Scalar(i) - 2) * unit,
+                       2 * half, unit }, font.color);
+            }
+        }
+        return line;
+    }
+
+    static constexpr Color accent_ { 33, 103, 196, 255 };
+    static constexpr Color disabled_ { 128, 128, 128, 255 };
+
+    auto controls(Scalar width) -> Result<empty, Error> {
+        if (options_.focus != no_node) {
+            if (auto box = result_.bounds(options_.focus); box && box->width > 0 && box->height > 0) {
+                const auto [x, y, w, h] = *box;
+                fill({ x - 2, y - 2, w + 4, 2 }, accent_);
+                fill({ x - 2, y + h, w + 4, 2 }, accent_);
+                fill({ x - 2, y, 2, h }, accent_);
+                fill({ x + w, y, 2, h }, accent_);
+            }
+        }
+        const auto id = options_.open_select;
+        if (document_.control_kind(id) != ControlKind::Select || document_.control_disabled(id))
+            return Ok(empty {});
+        const auto box = result_.bounds(id);
+        if (!box || box->width <= 0 || width <= 0)
+            return Ok(empty {});
+        const auto items = document_.select_options(id);
+        if (items.is_empty())
+            return Ok(empty {});
+        const auto &format = style(id);
+        const auto row = max(24., format.font_size * 1.4 + 6);
+        auto count = min(usize(12), items.len());
+        const auto below = box->y + box->height;
+        const auto top = options_.scroll_y;
+        const auto bottom = top + options_.viewport_height;
+        const bool bounded = options_.viewport_height > 0;
+        const auto space_below = bottom - below, space_above = box->y - top;
+        const bool above = bounded && space_below < row * Scalar(count.to_primitive()) && space_above > space_below;
+        if (bounded) {
+            const auto space = above ? space_above : space_below;
+            while (count > usize(1) && row * Scalar(count.to_primitive()) > space)
+                --count;
+        }
+        const auto w = min(width, box->width), h = row * Scalar(count.to_primitive());
+        const auto x = max(0., min(box->x, width - w));
+        auto y = above ? box->y - h : below;
+        if (bounded)
+            y = max(top, min(y, bottom - h));
+        const auto selected = options_.highlighted_option == no_node ? document_.selected_option(id) : options_.highlighted_option;
+        usize first {};
+        for (auto i = count; i < items.len(); ++i) {
+            if (items[i] == selected) {
+                first = i + usize(1) - count;
+                break;
+            }
+        }
+        fill({ x - 1, y - 1, w + 2, h + 2 }, { 80, 80, 80, 255 });
+        for (auto i = first; i < first + count; ++i, y += row) {
+            const auto option = items[i];
+            const bool highlight = option == selected;
+            const Rect bounds { x, y, w, row };
+            result_.boxes_.push({ option, bounds });
+            fill(bounds, highlight ? accent_ : Color { 255, 255, 255, 255 });
+            auto font = text_style(format);
+            font.color = document_.control_disabled(option) ? disabled_
+                       : highlight ? Color { 255, 255, 255, 255 } : Color { 0, 0, 0, 255 };
+            auto line = control_line({ .text = document_.option_label(option), .style = font,
+                                       .width = max(0., w - 12), .white_space = WhiteSpace::NoWrap,
+                                       .direction = format.direction },
+                                     { x + 6, y }, Some(Scalar(row)));
+            if (!line)
+                return Err(line.unwrap_err());
+        }
+        return Ok(empty {});
+    }
+
     auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth)
         -> Result<empty, Error> {
         if (depth > max_depth)
@@ -716,6 +894,8 @@ class DocumentLayout {
             append_link_label(label, link.id, link.id, 0);
             link.label = label.text.is_empty() ? String::make(document_.node(link.id).link.as_str()) : rstd::move(label.text);
         }
+        if (auto placed = controls(width); !placed)
+            return Err(placed.unwrap_err());
         result_.size_ = { width, height.unwrap() };
         return Ok(rstd::move(result_));
     }
@@ -782,6 +962,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     auto layout_content = [&]() -> Result<Scalar, Error> {
         if (image)
             return Ok(Scalar(format.font_size));
+        if (node.role == ContentRole::TextInput || node.role == ContentRole::Select)
+            return control(id, content, content_width, definite_height);
         if (format.display == Display::Table)
             return table(id, content, content_width, link, depth);
         if (format.display == Display::Flex)
@@ -791,8 +973,6 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
             auto appended = inline_content(inline_only, id, content_width, link, depth);
             if (appended.is_err())
                 return Err(appended.unwrap_err());
-            if ((node.role == ContentRole::TextInput || node.role == ContentRole::Select) && inline_only.text.is_empty())
-                return Ok(format.line_height > 0 ? Scalar(format.line_height) : format.font_size * 1.2);
             return paragraph(inline_only, format, content, content_width);
         }
         return flow(id, content, content_width, link, depth, definite_height);
@@ -855,8 +1035,21 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth) -> Re
         auto added = inline_content(source, id, width, {}, depth);
         if (!added)
             return Err(added.unwrap_err());
+    } else if (format.display == Display::Flex) {
+        const bool row = format.flex.direction == FlexDirection::Row;
+        // Percentage gutters have no definite basis during intrinsic sizing.
+        const auto gap = used(format.flex.column_gap, 0, format.font_size);
+        bool first = true;
+        for (auto child : node.children) {
+            if (flex_child(document_.node(child), style(child)) != FlexChild::Item)
+                continue;
+            auto item = preferred_width(child, width, depth + 1);
+            if (!item)
+                return Err(item.unwrap_err());
+            maximum = row ? maximum + (first ? 0 : gap) + *item : max(maximum, *item);
+            first = false;
+        }
     } else {
-        const bool row = format.display == Display::Flex && format.flex.direction == FlexDirection::Row;
         for (auto child : node.children) {
             const auto &child_style = style(child);
             if (child_style.display == Display::None || child_style.position == BoxPosition::Absolute)
@@ -873,7 +1066,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth) -> Re
             auto child_width = preferred_width(child, width, depth + 1);
             if (!child_width)
                 return Err(child_width.unwrap_err());
-            maximum = row ? maximum + *child_width : max(maximum, *child_width);
+            maximum = max(maximum, *child_width);
         }
     }
     auto measured = flush();
@@ -1025,14 +1218,15 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     for (auto child : document_.node(id).children) {
         const auto &node = document_.node(child);
         const auto &format = style(child);
-        if (format.display == Display::None)
+        switch (flex_child(node, format)) {
+        case FlexChild::Skip:
             continue;
-        if (format.position == BoxPosition::Absolute) {
+        case FlexChild::Positioned:
             positioned_.push({ child, origin, link, depth + 1 });
             continue;
+        case FlexChild::Item:
+            break;
         }
-        if (node.kind == NodeKind::Text && node.text.as_str()->trim()->is_empty())
-            continue;
         const auto margin = resolve_edges(format.margin, width, format.font_size);
         const auto padding = resolve_edges(format.padding, width, format.font_size);
         const auto border = resolve_edges(format.border_width, width, format.font_size);
@@ -1322,6 +1516,25 @@ auto Layout::hit_test(Point point) const -> Option<NodeId> {
         const auto &box = boxes_[--i];
         if (box.bounds.contains(point))
             return Some(NodeId(box.id));
+    }
+    return None();
+}
+
+auto Layout::caret() const -> Option<Rect> {
+    if (caret_draw_)
+        return Some(Rect(draws_[*caret_draw_].bounds));
+    return None();
+}
+
+auto Layout::text_offset(NodeId id, Point point) const -> Option<Index> {
+    if (id == no_node)
+        return None();
+    for (const auto &draw : draws_) {
+        if (draw.editor != id || !draw.paragraph)
+            continue;
+        if (!draw.paragraph->hit)
+            return Some(Index {});
+        return draw.paragraph->hit(*draw.paragraph, { point.x - draw.bounds.x, point.y - draw.bounds.y });
     }
     return None();
 }

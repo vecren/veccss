@@ -51,6 +51,9 @@ struct TextRequest {
     slice<InlineRange> inlines;
     slice<InlineSpace> spaces;
     bool intrinsic {};
+    bool editable {};
+    Index cursor {};
+    TextRange selection;
 };
 struct TextBox {
     Index index;
@@ -60,6 +63,11 @@ struct ParagraphLayout {
     Size size;
     Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
     Vec<TextBox> images, links, inlines;
+    // Paragraph-local coordinates. The backend returns a UTF-8 grapheme boundary.
+    auto (*hit)(const ParagraphLayout &, Point) -> Option<Index> {};
+    Option<Rect> caret;
+    Vec<Rect> selection;
+    Option<Rect> clip;
 };
 
 struct TextBackend {
@@ -121,12 +129,14 @@ class Layout {
         BackgroundRepeat repeat { BackgroundRepeat::NoRepeat };
         ImageRendering rendering { ImageRendering::Auto };
         Scalar radius {};
+        NodeId editor { no_node };
     };
     Size size_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
+    Option<usize> caret_draw_;
     friend class DocumentLayout;
 
   public:
@@ -139,6 +149,8 @@ class Layout {
     // Union of the node's fragments, in document coordinates.
     auto bounds(NodeId id) const -> Option<Rect>;
     auto hit_test(Point point) const -> Option<NodeId>;
+    auto text_offset(NodeId id, Point point) const -> Option<Index>;
+    auto caret() const -> Option<Rect>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
 };
 
@@ -148,6 +160,12 @@ struct LayoutOptions {
     bool inline_boxes { true };
     Scalar viewport_height {};
     NodeId canvas_background { no_node };
+    NodeId focus { no_node };
+    TextRange selection;
+    NodeId open_select { no_node };
+    NodeId highlighted_option { no_node };
+    Scalar scroll_y {};
+    Option<ref<str>> editing_text;
 };
 
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text,

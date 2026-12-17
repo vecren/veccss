@@ -235,7 +235,7 @@ auto Tokenizer::read_tag() -> Result<Option<Token>, Error> {
         }
         auto attribute = name(input_.text(attribute_name).unwrap());
         skip_space(cursor_);
-        auto value = consume_literal(cursor_, "="_str) ? read_value(input_, cursor_) : attribute.clone();
+        auto value = consume_literal(cursor_, "="_str) ? read_value(input_, cursor_) : String {};
         if (closing)
             continue;
         if (++attribute_count > max_attributes)

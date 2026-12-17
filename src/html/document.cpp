@@ -19,6 +19,7 @@ noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { 
 head, title, style, script, meta, base, link, frame, param, col, colgroup { display:none; }
 input, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
 input[type=hidden] { display:none; }
+input[type=checkbox] { width:13px; height:13px; box-sizing:border-box; padding:0; }
 select, button { box-sizing:border-box; }
 button { background:#eee; padding:2px 6px; text-align:center; }
 body { margin:8px; }
@@ -163,7 +164,7 @@ auto role_for(ref<str> name) -> ContentRole {
 }
 
 auto is_void(ref<str> tag) -> bool {
-    return among(tag, { "area"_str, "base"_str, "basefont"_str, "br"_str, "col"_str, "embed"_str, "frame"_str,
+    return among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "br"_str, "col"_str, "embed"_str, "frame"_str,
                         "hr"_str, "img"_str, "input"_str, "isindex"_str, "link"_str, "meta"_str, "param"_str,
                         "source"_str, "track"_str, "wbr"_str });
 }
@@ -237,7 +238,7 @@ void update_element(Document &tree, NodeId id) {
     }
     if (tag == "table"_str || tag == "img"_str) {
         if (auto border = tree.node(id).attribute("border"_str)) {
-            const auto length = same_ascii(*border, "border"_str) ? "1"_str : *border;
+            const auto length = (*border)->is_empty() || same_ascii(*border, "border"_str) ? "1"_str : *border;
             hint_length(css, "border-width"_str, length, false);
             css.push_str("border-style:solid;"_str);
         }
@@ -254,6 +255,59 @@ void update_element(Document &tree, NodeId id) {
     tree.set_hint(id, css.as_str());
 }
 
+auto heading(ref<str> tag) -> bool {
+    return size(tag) == usize(2) && byte(tag, usize()) == 'h' && byte(tag, usize(1)) >= '1' && byte(tag, usize(1)) <= '6';
+}
+
+auto formatting(ref<str> tag) -> bool {
+    return among(tag, { "a"_str, "b"_str, "big"_str, "code"_str, "em"_str, "font"_str, "i"_str, "nobr"_str,
+                        "s"_str, "small"_str, "strike"_str, "strong"_str, "tt"_str, "u"_str });
+}
+
+auto block(ref<str> tag) -> bool {
+    return among(tag, { "address"_str, "article"_str, "aside"_str, "blockquote"_str, "center"_str, "details"_str,
+                        "dialog"_str, "dir"_str, "div"_str, "dl"_str, "fieldset"_str, "figcaption"_str, "figure"_str,
+                        "footer"_str, "header"_str, "hgroup"_str, "listing"_str, "main"_str, "menu"_str, "nav"_str,
+                        "ol"_str, "pre"_str, "search"_str, "section"_str, "summary"_str, "ul"_str });
+}
+
+auto marker(ref<str> tag) -> bool {
+    return among(tag, { "applet"_str, "caption"_str, "marquee"_str, "object"_str, "td"_str, "th"_str, "template"_str });
+}
+
+auto scope_boundary(ref<str> tag) -> bool {
+    return tag == "table"_str || tag == "html"_str || tag == "select"_str || marker(tag);
+}
+
+auto table_group(ref<str> tag) -> bool {
+    return among(tag, { "tbody"_str, "tfoot"_str, "thead"_str });
+}
+
+auto table_container(ref<str> tag) -> bool {
+    return tag == "table"_str || tag == "tr"_str || table_group(tag);
+}
+
+auto table_part(ref<str> tag) -> bool {
+    return table_group(tag) || among(tag, { "caption"_str, "col"_str, "colgroup"_str, "tr"_str, "td"_str, "th"_str });
+}
+
+auto special(ref<str> tag) -> bool {
+    return (tag != "dialog"_str && block(tag)) || heading(tag) || scope_boundary(tag) || table_part(tag) ||
+           among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "body"_str, "br"_str, "button"_str,
+                        "dd"_str, "dt"_str, "embed"_str, "form"_str, "frame"_str, "frameset"_str, "head"_str,
+                        "hr"_str, "iframe"_str, "img"_str, "input"_str, "keygen"_str, "li"_str, "link"_str,
+                        "meta"_str, "noembed"_str, "noframes"_str, "noscript"_str, "p"_str, "param"_str,
+                        "plaintext"_str, "script"_str, "source"_str, "style"_str, "textarea"_str, "title"_str,
+                        "track"_str, "wbr"_str, "xmp"_str });
+}
+
+auto position(const Vec<NodeId> &list, NodeId id) -> usize {
+    for (auto i = list.len(); i > usize();)
+        if (list[--i] == id)
+            return i;
+    return list.len();
+}
+
 class TreeBuilder {
     struct TextElement {
         NodeId node;
@@ -261,7 +315,10 @@ class TreeBuilder {
     };
 
     HtmlDocument result_;
-    Vec<NodeId> stack_;
+    Vec<NodeId> stack_, formatting_;
+    usize copied_bytes_ {};
+    Option<Error> failure_;
+    NodeId form_ { no_node };
     ParseOptions options_;
     bool fragment_;
     String context_;
@@ -280,7 +337,7 @@ class TreeBuilder {
 
     void start_body(ref<str> tag = "body"_str) {
         if (body_ == no_node) {
-            stack_.clear();
+            pop_to(usize());
             body_ = result_.tree.append_element(html_, tag);
         }
         if (stack_.is_empty())
@@ -295,40 +352,233 @@ class TreeBuilder {
         }
     }
 
-    auto close_open(initializer_list<ref<str>> targets, initializer_list<ref<str>> boundaries = {}) -> bool {
-        for (auto i = stack_.len(); i > usize(fragment_ ? 0 : 1); --i) {
-            auto open = name(stack_[i - usize(1)]);
-            if (among(open, targets)) {
-                stack_.truncate(i - usize(1));
-                return true;
-            }
-            if (among(open, boundaries))
-                return false;
+    // Formatting entries can outlive their stack entries, until a marker is crossed.
+    void pop_to(usize keep) {
+        while (stack_.len() > keep) {
+            const auto id = stack_.pop().unwrap();
+            if (!marker(name(id)))
+                continue;
+            while (!formatting_.is_empty())
+                if (formatting_.pop().unwrap() == no_node)
+                    break;
         }
-        return false;
     }
 
-    void implied_end(ref<str> open) {
-        if (among(open, { "address"_str, "blockquote"_str, "center"_str, "dd"_str, "dir"_str, "div"_str, "dl"_str, "dt"_str, "fieldset"_str, "form"_str, "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "hr"_str, "li"_str, "menu"_str, "ol"_str, "p"_str, "pre"_str, "table"_str, "ul"_str }))
-            close_open({ "p"_str }, { "td"_str, "th"_str, "table"_str });
-        if (open == "li"_str)
-            close_open({ "li"_str }, { "ol"_str, "ul"_str, "dir"_str, "menu"_str });
-        if (among(open, { "dt"_str, "dd"_str }))
-            close_open({ "dt"_str, "dd"_str }, { "dl"_str });
-        if (among(open, { "option"_str, "optgroup"_str }))
-            close_open({ "option"_str }, { "optgroup"_str, "select"_str });
-        if (open == "optgroup"_str)
-            close_open({ "optgroup"_str }, { "select"_str });
-        if (among(open, { "td"_str, "th"_str }))
-            close_open({ "td"_str, "th"_str }, { "tr"_str, "table"_str });
-        if (open == "tr"_str)
-            close_open({ "tr"_str }, { "thead"_str, "tbody"_str, "tfoot"_str, "table"_str });
-        if (among(open, { "thead"_str, "tbody"_str, "tfoot"_str }))
-            close_open({ "thead"_str, "tbody"_str, "tfoot"_str }, { "table"_str });
-        if (among(open, { "colgroup"_str, "thead"_str, "tbody"_str, "tfoot"_str, "tr"_str }))
-            close_open({ "colgroup"_str }, { "table"_str });
-        if (open == "a"_str)
-            close_open({ "a"_str });
+    enum class Scope { Normal, Button, List, Table, ListStart, Ordinary };
+
+    auto in_scope(auto matches, Scope scope = Scope::Normal) const -> usize {
+        for (auto i = stack_.len(); i > usize(fragment_ ? 0 : 1);) {
+            const auto tag = name(stack_[--i]);
+            if (matches(tag))
+                return i;
+            if (scope == Scope::Table) {
+                if (tag == "table"_str || tag == "template"_str)
+                    break;
+            } else if (scope == Scope::Ordinary || scope == Scope::ListStart) {
+                if (special(tag) && (scope == Scope::Ordinary || !among(tag, { "p"_str, "address"_str, "div"_str })))
+                    break;
+            } else if (scope_boundary(tag) ||
+                       (scope == Scope::Button && tag == "button"_str) ||
+                       (scope == Scope::List && (tag == "ol"_str || tag == "ul"_str))) {
+                break;
+            }
+        }
+        return stack_.len();
+    }
+
+    auto close_open(ref<str> tag, Scope scope = Scope::Normal) -> bool {
+        const auto i = in_scope([&](ref<str> open) { return open == tag; }, scope);
+        if (i == stack_.len())
+            return false;
+        pop_to(i);
+        return true;
+    }
+
+    struct Location {
+        NodeId parent, before { no_node };
+    };
+
+    auto location(NodeId target, bool foster) const -> Location {
+        if (foster && table_container(name(target))) {
+            for (auto i = stack_.len(); i > usize();) {
+                const auto id = stack_[--i];
+                if (name(id) == "template"_str)
+                    return { id };
+                if (name(id) == "table"_str)
+                    return { result_.tree.node(id).parent, id };
+            }
+            return { result_.tree.root() };
+        }
+        return { target };
+    }
+
+    void place(NodeId id, Location at) {
+        if (!result_.tree.insert_before(at.parent, id, at.before))
+            failure_ = Some(Error::InvalidInput);
+    }
+
+    void insert_text(ref<str> value, bool foster = false) {
+        if (value->is_empty())
+            return;
+        auto &tree = result_.tree;
+        const auto at = location(parent(), foster);
+        const auto &siblings = tree.node(at.parent).children;
+        const auto i = at.before == no_node ? siblings.len() : position(siblings, at.before);
+        if (i > usize()) {
+            const auto prev = siblings[i - usize(1)];
+            if (tree.node(prev).kind == NodeKind::Text) {
+                tree.append_text_data(prev, value);
+                return;
+            }
+        }
+        if (at.before == no_node)
+            tree.append_text(at.parent, value);
+        else
+            place(tree.create_text(value), at);
+    }
+
+    auto active(ref<str> tag) const -> NodeId {
+        for (auto i = formatting_.len(); i > usize();) {
+            const auto id = formatting_[--i];
+            if (id == no_node || name(id) == tag)
+                return id;
+        }
+        return no_node;
+    }
+
+    void remember(NodeId id) {
+        const auto &node = result_.tree.node(id);
+        unsigned duplicates {};
+        for (auto i = formatting_.len(); i > usize();) {
+            const auto other = formatting_[--i];
+            if (other == no_node)
+                break;
+            const auto &entry = result_.tree.node(other);
+            if (node.name != entry.name || node.attributes.len() != entry.attributes.len())
+                continue;
+            bool equal = true;
+            for (const auto &attribute : node.attributes) {
+                const auto value = entry.attribute(attribute.name.as_str());
+                if (!value || *value != attribute.value.as_str()) {
+                    equal = false;
+                    break;
+                }
+            }
+            if (equal && ++duplicates == 3) {
+                formatting_.remove(i);
+                break;
+            }
+        }
+        formatting_.push(NodeId(id));
+    }
+
+    auto copy_format(NodeId id) -> NodeId {
+        for (const auto &attr : result_.tree.node(id).attributes) {
+            copied_bytes_ += attr.name.len() + attr.value.len();
+            if (copied_bytes_ > max_input) {
+                failure_ = Some(Error::Limit);
+                return no_node;
+            }
+        }
+        auto copy = result_.clone_node(id, false, max_nodes);
+        if (!copy) {
+            failure_ = Some(copy.unwrap_err());
+            return no_node;
+        }
+        return *copy;
+    }
+
+    void reconstruct(bool foster) {
+        auto first = formatting_.len();
+        while (first > usize()) {
+            const auto entry = formatting_[first - usize(1)];
+            if (entry == no_node || position(stack_, entry) != stack_.len())
+                break;
+            --first;
+        }
+        for (auto i = first; i < formatting_.len() && within_limits(); ++i) {
+            const auto copy = copy_format(formatting_[i]);
+            if (copy == no_node)
+                return;
+            place(copy, location(parent(), foster));
+            stack_.push(NodeId(copy));
+            formatting_[i] = copy;
+        }
+    }
+
+    // HTML adoption agency algorithm. The stack and the actual parent chain diverge
+    // when a formatting element straddles a block or is displaced by a table.
+    void adopt(ref<str> tag, bool foster) {
+        if (!stack_.is_empty() && current_name() == tag && position(formatting_, parent()) == formatting_.len()) {
+            stack_.pop_back();
+            return;
+        }
+        for (unsigned pass {}; pass < 8 && within_limits(); ++pass) {
+            const auto format = active(tag);
+            if (format == no_node) {
+                close_open(tag, Scope::Ordinary);
+                return;
+            }
+            const auto entry = position(formatting_, format);
+            const auto start = position(stack_, format);
+            if (start == stack_.len()) {
+                formatting_.remove(entry);
+                return;
+            }
+            auto furthest = stack_.len();
+            for (auto i = start + usize(1); i < stack_.len(); ++i) {
+                const auto open = name(stack_[i]);
+                if (scope_boundary(open))
+                    return;
+                if (furthest == stack_.len() && special(open))
+                    furthest = i;
+            }
+            if (furthest == stack_.len()) {
+                pop_to(start);
+                formatting_.remove(entry);
+                return;
+            }
+            const auto common = start == usize() ? result_.tree.root() : stack_[start - usize(1)];
+            const auto block_id = stack_[furthest];
+            auto last = block_id;
+            auto bookmark = entry;
+            unsigned depth {};
+            for (auto i = furthest; i > start + usize(1);) {
+                auto &node = stack_[--i];
+                const auto j = position(formatting_, node);
+                if (++depth > 3 || j == formatting_.len()) {
+                    if (j != formatting_.len()) {
+                        formatting_.remove(j);
+                        if (j < bookmark)
+                            --bookmark;
+                    }
+                    stack_.remove(i);
+                    continue;
+                }
+                const auto copy = copy_format(node);
+                if (copy == no_node)
+                    return;
+                node = formatting_[j] = copy;
+                if (last == block_id)
+                    bookmark = j + usize(1);
+                place(last, { copy });
+                last = copy;
+            }
+            place(last, location(common, foster));
+            const auto copy = copy_format(format);
+            if (copy == no_node)
+                return;
+            if (!result_.tree.move_children(block_id, copy)) {
+                failure_ = Some(Error::InvalidInput);
+                return;
+            }
+            place(copy, { block_id });
+            const auto remove = position(formatting_, format);
+            formatting_.remove(remove);
+            formatting_.insert(bookmark - usize(remove < bookmark), NodeId(copy));
+            stack_.remove(start);
+            stack_.insert(position(stack_, block_id) + usize(1), NodeId(copy));
+        }
     }
 
     auto stylesheet(NodeId id, bool linked) -> Result<empty, Error> {
@@ -381,7 +631,8 @@ class TreeBuilder {
                 if (raw->starts_with("<![CDATA["_str) && raw->ends_with("]]>"_str))
                     value = cut(raw, usize(9), size(raw) - usize(3));
             }
-            result_.tree.append_text(text_element_->node, value);
+            if (!value->is_empty())
+                result_.tree.append_text(text_element_->node, value);
             text_element_ = None();
         }
     }
@@ -390,27 +641,84 @@ class TreeBuilder {
         return element.children.is_empty() ? ""_str : result_.tree.node(element.children[usize()]).text.as_str();
     }
 
-    auto prepare_table_child(ref<str> tag) -> bool {
+    // Choose the nearest legal container, including the fragment's virtual context.
+    auto prepare_table_part(ref<str> tag) -> bool {
         const bool cell = tag == "td"_str || tag == "th"_str;
         const bool row = tag == "tr"_str;
-        const auto current = current_name();
-        if (tag == "table"_str && among(current, { "table"_str, "tbody"_str, "thead"_str, "tfoot"_str, "tr"_str }))
-            return close_open({ "table"_str });
-        if (cell || row) {
-            if (current == "table"_str)
-                stack_.push(result_.tree.append_element(parent(), "tbody"_str));
-            const auto group = among(current_name(), { "tbody"_str, "thead"_str, "tfoot"_str });
-            if (cell && group)
-                stack_.push(result_.tree.append_element(parent(), "tr"_str));
-            return row ? group : current_name() == "tr"_str;
+        const auto accepts = [&](ref<str> container) {
+            return container == "table"_str || ((cell || row) && table_group(container)) ||
+                   (cell && container == "tr"_str) || (tag == "col"_str && container == "colgroup"_str);
+        };
+        const auto i = in_scope(accepts, Scope::Table);
+        if (i == stack_.len()) {
+            if (!fragment_ || !accepts(context_.as_str()))
+                return false;
+            pop_to(usize());
+        } else {
+            pop_to(i + usize(1));
         }
-        if (tag == "col"_str) {
-            if (current == "table"_str)
-                stack_.push(result_.tree.append_element(parent(), "colgroup"_str));
-            return current_name() == "colgroup"_str;
+        if ((cell || row) && current_name() == "table"_str)
+            stack_.push(result_.tree.append_element(parent(), "tbody"_str));
+        if (cell && table_group(current_name()))
+            stack_.push(result_.tree.append_element(parent(), "tr"_str));
+        if (tag == "col"_str && current_name() == "table"_str)
+            stack_.push(result_.tree.append_element(parent(), "colgroup"_str));
+        return true;
+    }
+
+    auto in_table() const -> bool {
+        for (auto i = stack_.len(); i > usize();) {
+            const auto tag = name(stack_[--i]);
+            if (table_container(tag))
+                return true;
+            if (among(tag, { "td"_str, "th"_str, "caption"_str, "template"_str }))
+                return false;
         }
-        if (among(tag, { "caption"_str, "colgroup"_str, "thead"_str, "tbody"_str, "tfoot"_str }))
-            return current == "table"_str;
+        return fragment_ && table_container(context_.as_str());
+    }
+
+    auto prepare_body(ref<str> tag, bool foster) -> bool {
+        if (tag == "select"_str && (context_.as_str() == tag || close_open(tag)))
+            return false;
+        if (tag == "form"_str && form_ != no_node)
+            return false;
+        if (tag == "li"_str)
+            close_open(tag, Scope::ListStart);
+        if (tag == "dd"_str || tag == "dt"_str)
+            pop_to(in_scope([](ref<str> open) { return open == "dd"_str || open == "dt"_str; }, Scope::ListStart));
+        if (block(tag) || heading(tag) ||
+            among(tag, { "p"_str, "hr"_str, "li"_str, "dd"_str, "dt"_str, "table"_str, "form"_str, "xmp"_str })) {
+            close_open("p"_str, Scope::Button);
+            if (heading(tag) && !stack_.is_empty() && heading(current_name()))
+                stack_.pop_back();
+            return true;
+        }
+        if (tag == "option"_str || tag == "optgroup"_str) {
+            if (!stack_.is_empty() && current_name() == "option"_str)
+                stack_.pop_back();
+            if (tag == "optgroup"_str && !stack_.is_empty() && current_name() == tag)
+                stack_.pop_back();
+        }
+        if (tag == "button"_str)
+            close_open(tag);
+        if (tag == "a"_str) {
+            const auto existing = active(tag);
+            if (existing != no_node) {
+                adopt(tag, foster);
+                if (auto index = position(formatting_, existing); index < formatting_.len())
+                    formatting_.remove(index);
+                if (auto index = position(stack_, existing); index < stack_.len())
+                    stack_.remove(index);
+            }
+        }
+        if (!among(tag, { "base"_str, "basefont"_str, "bgsound"_str, "link"_str, "meta"_str, "script"_str,
+                          "style"_str, "template"_str, "title"_str, "textarea"_str, "iframe"_str, "noembed"_str,
+                          "param"_str, "source"_str, "track"_str }))
+            reconstruct(foster);
+        if (tag == "nobr"_str && active(tag) != no_node) {
+            adopt(tag, foster);
+            reconstruct(foster);
+        }
         return true;
     }
 
@@ -440,12 +748,13 @@ class TreeBuilder {
     }
 
     auto initial_text_mode() const -> TextMode { return text_mode(context_.as_str()); }
+    auto failure() const -> Error { return failure_ ? *failure_ : Error::Limit; }
     auto within_limits() const -> bool {
-        return stack_.len() + usize(text_element_.is_some()) <= max_depth && result_.tree.nodes().len() <= max_nodes;
+        return !failure_ && stack_.len() + usize(text_element_.is_some()) <= max_depth && result_.tree.nodes().len() <= max_nodes;
     }
 
     auto open(const Token &tag) -> TextMode {
-        const auto tag_name = tag.value.as_str();
+        const auto tag_name = tag.value.as_str() == "image"_str ? "img"_str : tag.value.as_str();
         if (fragment_) {
             if (among(tag_name, { "html"_str, "head"_str, "body"_str, "frameset"_str }))
                 return TextMode::Data;
@@ -458,34 +767,98 @@ class TreeBuilder {
         const bool head_object = in_head() && (parent() != head_ || tag_name == "object"_str);
         const bool head_content = !fragment_ && body_ == no_node &&
                                   (head_object || among(tag_name, { "title"_str, "style"_str, "script"_str, "base"_str, "meta"_str, "link"_str, "isindex"_str }));
+        bool foster {}, table_form {};
         if (!head_content) {
             if (!fragment_)
                 start_body();
-            implied_end(tag_name);
-            if (!prepare_table_child(tag_name))
-                return TextMode::Data;
+            if (table_part(tag_name)) {
+                if (!prepare_table_part(tag_name))
+                    return TextMode::Data;
+            } else {
+                if (current_name() == "colgroup"_str && tag_name != "template"_str) {
+                    if (stack_.is_empty())
+                        return TextMode::Data;
+                    stack_.pop_back();
+                }
+                if (tag_name == "table"_str && in_table() && !close_open(tag_name, Scope::Table))
+                    return TextMode::Data;
+                table_form = tag_name == "form"_str && in_table();
+                foster = !table_form && !among(tag_name, { "style"_str, "script"_str, "template"_str });
+                if (tag_name == "input"_str)
+                    for (const auto &attr : tag.attributes)
+                        if (attr.name.as_str() == "type"_str && same_ascii(attr.value.as_str(), "hidden"_str))
+                            foster = false;
+                if (!prepare_body(tag_name, foster))
+                    return TextMode::Data;
+            }
         }
 
-        const auto id = result_.tree.append_element(head_content && !in_head() ? head_ : parent(), tag_name, role_for(tag_name));
+        const auto at = location(head_content && !in_head() ? head_ : parent(), foster);
+        const auto id = result_.tree.append_element(at.before == no_node ? at.parent : no_node, tag_name, role_for(tag_name));
+        if (at.before != no_node)
+            place(id, at);
         attributes(id, tag);
         update_element(result_.tree, id);
+        if (tag_name == "form"_str)
+            form_ = id;
 
         const auto mode = text_mode(tag_name);
         if (mode != TextMode::Data) {
             text_element_ = Some(TextElement { id });
-        } else if (!is_void(tag_name)) {
+        } else if (!is_void(tag_name) && !table_form) {
             stack_.push(NodeId(id));
+            if (formatting(tag_name))
+                remember(id);
+            if (marker(tag_name))
+                formatting_.push(NodeId(no_node));
         }
         return mode;
     }
 
-    void close(ref<str> tag_name) {
-        if (text_element_)
+    void close(ref<str> tag) {
+        if (text_element_) {
             finish_text_element();
-        else if (tag_name == "head"_str && in_head())
-            stack_.clear();
-        else
-            close_open({ tag_name });
+            return;
+        }
+        if (!fragment_ && body_ == no_node && !(in_head() && parent() != head_)) {
+            if (tag == "head"_str)
+                stack_.clear();
+            if (!among(tag, { "html"_str, "body"_str, "br"_str }))
+                return;
+            start_body();
+        }
+        if (current_name() == "colgroup"_str && tag != "col"_str && tag != "template"_str) {
+            if (stack_.is_empty())
+                return;
+            stack_.pop_back();
+            if (tag == "colgroup"_str)
+                return;
+        }
+        if (table_part(tag) || tag == "table"_str) {
+            close_open(tag, Scope::Table);
+        } else if (formatting(tag)) {
+            adopt(tag, in_table());
+        } else if (tag == "p"_str) {
+            if (!close_open(tag, Scope::Button))
+                place(result_.tree.create_element(tag), location(parent(), in_table()));
+        } else if (tag == "br"_str) {
+            const auto foster = in_table();
+            reconstruct(foster);
+            place(result_.tree.create_element(tag, ContentRole::LineBreak), location(parent(), foster));
+        } else if (heading(tag)) {
+            pop_to(in_scope(heading));
+        } else if (tag == "li"_str) {
+            close_open(tag, Scope::List);
+        } else if (tag == "form"_str) {
+            const auto form = rstd::exchange(form_, no_node);
+            auto i = in_scope([](ref<str> open) { return open == "form"_str; });
+            if (i != stack_.len() && stack_[i] == form)
+                stack_.remove(i);
+        } else if (block(tag) || marker(tag) || among(tag, { "button"_str, "select"_str, "dd"_str, "dt"_str })) {
+            close_open(tag);
+        } else {
+            close_open(tag, Scope::Ordinary);
+        }
     }
 
     void text(ref<str> value) {
@@ -500,7 +873,23 @@ class TreeBuilder {
             if (!in_head_object)
                 start_body();
         }
-        result_.tree.append_text(parent(), value);
+        if (current_name() == "colgroup"_str) {
+            usize spaces {};
+            while (spaces < size(value) && white(byte(value, spaces)))
+                ++spaces;
+            insert_text(cut(value, usize(), spaces));
+            if (spaces == size(value) || stack_.is_empty())
+                return;
+            stack_.pop_back();
+            value = cut(value, spaces, size(value));
+        }
+        const auto foster = table_container(current_name());
+        if (foster && trim(value)->is_empty()) {
+            insert_text(value);
+            return;
+        }
+        reconstruct(foster);
+        insert_text(value, foster);
     }
 
     auto finish() -> Result<HtmlDocument, Error> {
@@ -508,7 +897,7 @@ class TreeBuilder {
         if (!fragment_ && body_ == no_node)
             start_body();
         if (!within_limits())
-            return Err(Error::Limit);
+            return Err(failure());
 
         auto defaults = StyleSheet::parse(default_css, StyleOrigin::UserAgent);
         if (defaults.is_err())
@@ -516,15 +905,15 @@ class TreeBuilder {
         result_.sheets.push(rstd::move(defaults).unwrap());
 
         bool titled {};
-        auto nodes = result_.tree.nodes();
-        for (usize i {}; i < nodes.len(); ++i) {
-            const auto &node = nodes[i];
+        auto walk = result_.tree.subtree(result_.tree.root());
+        while (auto id = walk.next()) {
+            const auto &node = result_.tree.node(*id);
             const auto tag_name = node.name.as_str();
             if (tag_name == "title"_str && !titled) {
                 result_.title = String::make(trim(element_text(node)));
                 titled = true;
             } else if (tag_name == "style"_str || tag_name == "link"_str) {
-                auto parsed = stylesheet(static_cast<NodeId>(i.to_primitive()), tag_name == "link"_str);
+                auto parsed = stylesheet(*id, tag_name == "link"_str);
                 if (parsed.is_err())
                     return Err(parsed.unwrap_err());
             }
@@ -561,7 +950,7 @@ auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options =
             return builder.finish();
         }
     }
-    return Err(Error::Limit);
+    return Err(builder.failure());
 }
 } // namespace
 
@@ -620,6 +1009,8 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             target.set_attribute(result, attr.name.as_str(), attr.value.as_str());
         if (const auto &value = source.node(id).control_value)
             target.set_control_value(result, value->as_str());
+        if (const auto &checked = source.node(id).control_checked)
+            target.set_control_checked(result, *checked);
         update_element(target, result);
         return result;
     };

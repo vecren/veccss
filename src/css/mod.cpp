@@ -46,6 +46,9 @@ enum class Match { Tag,
                    Dash,
                    FirstChild,
                    LastChild,
+                   Checked,
+                   Disabled,
+                   Enabled,
                    Root,
                    Link };
 enum class Relation { Descendant,
@@ -130,6 +133,12 @@ auto parse_selector(Tokenizer &cursor) -> Option<Selector> {
                     compound.conditions.push({ Match::FirstChild });
                 else if (same_keyword(word, "last-child"_str))
                     compound.conditions.push({ Match::LastChild });
+                else if (same_keyword(word, "checked"_str))
+                    compound.conditions.push({ Match::Checked });
+                else if (same_keyword(word, "disabled"_str))
+                    compound.conditions.push({ Match::Disabled });
+                else if (same_keyword(word, "enabled"_str))
+                    compound.conditions.push({ Match::Enabled });
                 else if (same_keyword(word, "root"_str))
                     compound.conditions.push({ Match::Root });
                 else if (same_keyword(word, "link"_str))
@@ -241,6 +250,19 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         return element_sibling(doc, id, false) == no_node;
     case Match::LastChild:
         return element_sibling(doc, id, true) == no_node;
+    case Match::Checked:
+        if (doc.control_kind(id) == ControlKind::Checkbox)
+            return doc.control_checked(id);
+        if (const auto parent = doc.option_select(id); parent != no_node)
+            return doc.selected_option(parent) == id;
+        return false;
+    case Match::Disabled:
+    case Match::Enabled:
+        if (doc.control_kind(id) == ControlKind::None && node.name.as_str() != "option"_str &&
+            node.name.as_str() != "optgroup"_str && node.name.as_str() != "fieldset"_str &&
+            node.name.as_str() != "textarea"_str)
+            return false;
+        return doc.control_disabled(id) == (condition.match == Match::Disabled);
     case Match::Root:
         return node.parent == doc.root() && element_sibling(doc, id, false) == no_node;
     case Match::Link:
