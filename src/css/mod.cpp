@@ -954,6 +954,7 @@ constexpr Keyword<Property> properties[] {
 constexpr Keyword<Display> displays[] {
     { "none"_str, Display::None },
     { "inline"_str, Display::Inline },
+    { "inline-block"_str, Display::InlineBlock },
     { "block"_str, Display::Block },
     { "flex"_str, Display::Flex },
     { "grid"_str, Display::Grid },
@@ -2525,9 +2526,62 @@ struct Winner {
     auto value() const -> ref<str> { return specified() ? declaration->value.as_str() : ""_str; }
 };
 
+struct GeneratedCascade {
+    Winner content, display, clear, white_space, position, floating, color;
+
+    auto target(Property property) -> Winner * {
+        switch (property) {
+        case P::Content: return &content;
+        case P::Color: return &color;
+        case P::Display: return &display;
+        case P::Clear: return &clear;
+        case P::WhiteSpace: return &white_space;
+        case P::Position: return &position;
+        case P::Float: return &floating;
+        default: return nullptr;
+        }
+    }
+
+    auto box_type(const ComputedStyle &host) const -> Display {
+        auto box = lookup(display.value(), displays).unwrap_or(Display::Inline);
+        if (display.declaration && display.declaration->resolved == Resolution::Inherit)
+            box = host.display;
+        if (out_of_flow(lookup(position.value(), positions).unwrap_or(BoxPosition::Static)) ||
+            lookup(floating.value(), float_sides).unwrap_or(FloatSide::None) != FloatSide::None)
+            return Display::None;
+        return box;
+    }
+
+    auto spaces(const ComputedStyle &host) const -> WhiteSpace {
+        return lookup(white_space.value(), whitespace_modes).unwrap_or(
+            white_space.declaration && white_space.declaration->resolved == Resolution::Initial ?
+                WhiteSpace::Normal : host.white_space);
+    }
+
+    auto clears(const ComputedStyle &host) const -> bool {
+        if (!content.specified() || !same_keyword(clear.value(), "both"_str) || !trim(content.value())->is_empty())
+            return false;
+        const auto box = box_type(host);
+        if (box != Display::Block && box != Display::Table)
+            return false;
+        const auto mode = spaces(host);
+        return content.value()->is_empty() || mode == WhiteSpace::Normal || mode == WhiteSpace::NoWrap;
+    }
+
+    auto inline_text(const ComputedStyle &host) const -> Option<Box<GeneratedText>> {
+        if (!content.specified() || !content.declaration->quoted || content.value()->is_empty() ||
+            box_type(host) != Display::Inline)
+            return None();
+        auto ink = host.color;
+        if (color.specified())
+            ink = parse_color(color.value(), host.color).unwrap_or(Color(host.color));
+        return Some(Box<GeneratedText>::make(GeneratedText { String::make(content.value()), ink, spaces(host) }));
+    }
+};
+
 struct Cascade {
     Winner element[property_count];
-    Winner content, display, clear, white_space, position, floating;
+    GeneratedCascade before, after;
     Vec<Winner> variables;
 
     auto target(const Declaration &declaration) -> Winner * {
@@ -2539,40 +2593,14 @@ struct Cascade {
         variables.push({});
         return &variables[variables.len() - usize(1)];
     }
-
-    auto after(Property property) -> Winner * {
-        switch (property) {
-        case P::Content: return &content;
-        case P::Display: return &display;
-        case P::Clear: return &clear;
-        case P::WhiteSpace: return &white_space;
-        case P::Position: return &position;
-        case P::Float: return &floating;
-        default: return nullptr;
-        }
-    }
-
-    auto clears_after(const ComputedStyle &host) const -> bool {
-        if (!content.specified() || !same_keyword(clear.value(), "both"_str) || !trim(content.value())->is_empty())
-            return false;
-        auto box = lookup(display.value(), displays).unwrap_or(Display::Inline);
-        if (display.declaration && display.declaration->resolved == Resolution::Inherit)
-            box = host.display;
-        if ((box != Display::Block && box != Display::Table) || same_keyword(position.value(), "absolute"_str) ||
-            lookup(floating.value(), float_sides).unwrap_or(FloatSide::None) != FloatSide::None)
-            return false;
-        const auto spaces = lookup(white_space.value(), whitespace_modes).unwrap_or(
-            white_space.declaration && white_space.declaration->resolved == Resolution::Initial ?
-                WhiteSpace::Normal : host.white_space);
-        return content.value()->is_empty() || spaces == WhiteSpace::Normal || spaces == WhiteSpace::NoWrap;
-    }
 };
 
 void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
            bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
     for (const auto &declaration : declarations) {
-        auto *target = pseudo == PseudoElement::After ? cascade.after(declaration.property)
-                                                     : cascade.target(declaration);
+        auto *target = pseudo == PseudoElement::After ? cascade.after.target(declaration.property)
+                     : pseudo == PseudoElement::Before ? cascade.before.target(declaration.property)
+                                                       : cascade.target(declaration);
         if (!target)
             continue;
         auto &winner = *target;
@@ -2852,6 +2880,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::LineHeight:
         metadata.line_factor = other_metadata.line_factor;
+        style.normal_line_height = other.normal_line_height;
         style.line_height = metadata.line_factor < 0 ? other.line_height : metadata.line_factor * style.font_size;
         break;
     case P::WhiteSpace:
@@ -3170,7 +3199,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.italic = style.oblique_angle ? *style.oblique_angle != 0 : !same_keyword(value, "normal"_str);
         break;
     case P::LineHeight:
-        if (same_keyword(value, "normal"_str))
+        style.normal_line_height = same_keyword(value, "normal"_str);
+        if (style.normal_line_height)
             style.line_height = 0;
         else if (auto factor = nonnegative_number(value)) {
             metadata.line_factor = *factor;
@@ -3768,8 +3798,6 @@ struct StyleCache::State {
     }
 
     void index(Candidate candidate) {
-        if (candidate.selector->pseudo == PseudoElement::Before)
-            return;
         const auto &parts = candidate.selector->compounds;
         dependencies(*candidate.selector);
         const Condition *key {};
@@ -4086,13 +4114,15 @@ struct StyleCache::State {
             style.display = Display::None;
         else if (node.is_text())
             style.vertical_align = parent.vertical_align;
-        else if (style.display == Display::Inline && (out_of_flow(style.position) ||
+        else if ((style.display == Display::Inline || style.atomic_inline()) && (out_of_flow(style.position) ||
                      style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
-            style.display = Display::Block;
+            style.display = style.is_table() ? Display::Table : Display::Block;
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;
-        style.clears_floats_after = cascade.clears_after(style);
+        style.clears_floats_after = cascade.after.clears(style);
+        style.before = cascade.before.inline_text(style);
+        style.after = cascade.after.inline_text(style);
     }
 
     void invalidate(NodeId id) {

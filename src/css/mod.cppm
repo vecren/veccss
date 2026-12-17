@@ -7,6 +7,7 @@ enum class StyleOrigin { UserAgent,
                          Author };
 enum class Display { None,
                      Inline,
+                     InlineBlock,
                      Block,
                      Flex,
                      Grid,
@@ -142,9 +143,15 @@ struct GridStyle {
     Index row {}, column {};
     Vec<GridTrack> rows, columns;
 };
+struct GeneratedText {
+    String text;
+    Color color;
+    WhiteSpace white_space;
+};
 struct ComputedStyle {
     auto property_value(ref<str> name) const -> String;
     auto is_table() const -> bool { return display == Display::Table || display == Display::InlineTable; }
+    auto atomic_inline() const -> bool { return display == Display::InlineBlock || display == Display::InlineTable; }
     Display display { Display::Inline };
     bool border_box {}, border_collapse {};
     Size border_spacing {};
@@ -195,6 +202,7 @@ struct ComputedStyle {
     Length text_indent;
     String font_family;
     Scalar font_size { 16 }, line_height {};
+    bool normal_line_height { true };
     unsigned font_weight { 400 };
     bool italic {}, underline {}, strike {};
     bool oblique {};
@@ -204,6 +212,7 @@ struct ComputedStyle {
     Direction direction { Direction::Auto };
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     ListStyle list_style { ListStyle::Disc };
+    Option<Box<GeneratedText>> before, after;
 };
 
 struct Font {

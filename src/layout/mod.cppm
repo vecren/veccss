@@ -37,6 +37,8 @@ struct InlineImage {
     Size size;
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     NodeId id { no_node };
+    Option<Scalar> baseline;
+    auto ascent() const -> Scalar { return baseline ? *baseline : size.height; }
 };
 struct TextRequest {
     ref<str> text;
@@ -68,6 +70,7 @@ struct ParagraphLayout {
     Option<Rect> caret;
     Vec<Rect> selection;
     Option<Rect> clip;
+    Option<Scalar> last_baseline;
 };
 
 struct TextBackend {
@@ -142,6 +145,8 @@ class Layout {
         Scalar scroll_height {}, scroll_top {};
         Option<Rect> clip;
         bool pointer_events { true };
+        bool shared_borders {};
+        Option<Scalar> last_baseline;
     };
     enum class Kind { Fill,
                       Dashed,
@@ -163,9 +168,10 @@ class Layout {
         Scalar opacity { 1 };
         Option<NodeHandle> local;
         Option<rstd::sync::Arc<LinearGradient>> gradient;
+        bool foreground {};
         auto clone() const -> Draw {
             return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip,
-                     opacity, local, gradient.clone() };
+                     opacity, local, gradient.clone(), foreground };
         }
     };
     Size size_;
@@ -220,6 +226,7 @@ class ParagraphCache {
         Size size;
         Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
         bool used;
+        Option<Scalar> last_baseline;
     };
     rstd::collections::HashMap<usize, Entry> entries_;
     friend class DocumentLayout;
