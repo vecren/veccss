@@ -24,7 +24,8 @@ enum class LengthUnit { Px,
                         Vw,
                         Vh,
                         Percent,
-                        Auto };
+                        Auto,
+                        MaxContent };
 enum class BoxPosition { Static, Relative, Absolute, Fixed };
 
 constexpr auto out_of_flow(BoxPosition position) -> bool {
@@ -110,14 +111,13 @@ struct BackgroundImage {
     auto has_url() const -> bool { return !gradient && !source.is_empty(); }
 };
 struct BoxAlignment {
-    FlexAlign justify { FlexAlign::Start }, align { FlexAlign::Stretch };
+    FlexAlign justify { FlexAlign::Stretch }, align { FlexAlign::Stretch }, align_content { FlexAlign::Stretch };
     Length row_gap, column_gap;
 };
 struct FlexStyle : BoxAlignment {
     FlexDirection direction { FlexDirection::Row };
     bool wrap {}, wrap_reverse {};
     Option<FlexAlign> align_self;
-    FlexAlign align_content { FlexAlign::Stretch };
     auto row() const -> bool {
         return direction == FlexDirection::Row || direction == FlexDirection::RowReverse;
     }
@@ -126,6 +126,7 @@ struct FlexStyle : BoxAlignment {
     }
     Scalar grow {}, shrink { 1 };
     Length basis { 0, LengthUnit::Auto };
+    bool content_basis {};
 };
 struct GridTrack {
     Length size { 0, LengthUnit::Auto };
@@ -140,7 +141,7 @@ struct GridStyle {
 struct ComputedStyle {
     auto property_value(ref<str> name) const -> String;
     Display display { Display::Inline };
-    bool border_box {};
+    bool border_box {}, border_collapse {};
     BoxPosition position { BoxPosition::Static };
     bool pointer_events { true };
     FloatSide floating { FloatSide::None };
@@ -162,7 +163,7 @@ struct ComputedStyle {
     Length border_radius;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
     Option<Length> max_width, max_height;
-    Length min_width, min_height;
+    Length min_width { 0, LengthUnit::Auto }, min_height { 0, LengthUnit::Auto };
     Option<Scalar> aspect_ratio;
     bool aspect_ratio_fallback {};
     ObjectFit object_fit { ObjectFit::Fill };
@@ -185,6 +186,8 @@ struct ComputedStyle {
     Scalar font_size { 16 }, line_height {};
     unsigned font_weight { 400 };
     bool italic {}, underline {}, strike {};
+    bool oblique {};
+    Option<float> oblique_angle;
     WhiteSpace white_space { WhiteSpace::Normal };
     TextAlign text_align { TextAlign::Start };
     Direction direction { Direction::Auto };
@@ -199,6 +202,7 @@ struct Font {
     bool italic;
 };
 auto parse_font(ref<str> value) -> Option<Font>;
+auto parse_font_sources(ref<str> value) -> Option<Vec<String>>;
 auto parse_color(ref<str> value, Color current = { 0, 0, 0, 255 }) -> Option<Color>;
 
 struct MediaQuery {
@@ -226,7 +230,7 @@ struct FontFace {
 class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
-    NodeHandle scope_;
+    NodeHandle scope_, owner_;
     explicit StyleSheet(rstd::sync::Arc<State> state);
     friend class StyleCache;
 
@@ -242,6 +246,8 @@ class StyleSheet {
     auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
+    auto owner() const -> NodeHandle { return owner_; }
+    void set_owner(NodeHandle owner) { owner_ = owner; }
 };
 
 class StyleDeclaration {
@@ -295,6 +301,7 @@ class StyleCache {
 auto try_query_selector(const Document &document, NodeId scope, ref<str> selector) -> Result<Option<NodeId>, Error>;
 auto try_query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Result<Vec<NodeId>, Error>;
 auto try_matches_selector(const Document &document, NodeId id, ref<str> selector) -> Result<bool, Error>;
+auto try_closest(const Document &document, NodeId id, ref<str> selector) -> Result<Option<NodeId>, Error>;
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;
 auto query_selector_all(const Document &document, NodeId scope, ref<str> selector) -> Vec<NodeId>;
 auto matches_selector(const Document &document, NodeId id, ref<str> selector) -> bool;

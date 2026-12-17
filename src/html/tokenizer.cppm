@@ -50,7 +50,8 @@ class Tokenizer {
     auto read_text(bool foreign = false) -> Token;
 
   public:
-    explicit Tokenizer(ref<str> input);
+    explicit Tokenizer(ref<str> input, bool skip_bom = true);
+    auto position() const -> usize { return cursor_.position(); }
     void enter_text(TextMode mode, ref<str> end_tag = ""_str);
     auto next(ForeignMode mode) -> Result<Token, Error>;
 };

@@ -126,7 +126,11 @@ class Document {
     void clear_top_layer(NodeId subtree);
     NameCase names_;
     rstd::uint64_t radio_revision_ {};
-    void update_textarea(NodeId id);
+    bool has_selected_content_ {};
+    mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
+    void update_text_controls(NodeId id);
+    bool selection_changed_ {};
+    void options_removed(NodeId parent, NodeId child);
     void control_attribute_changed(NodeId id, ref<str> name);
     void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
@@ -205,10 +209,16 @@ class Document {
     auto radio_group(NodeId id) const -> Vec<NodeId>;
     auto radio_revision() const -> rstd::uint64_t { return radio_revision_; }
     auto option_select(NodeId option) const -> NodeId;
+    auto containing_select(NodeId id) const -> NodeId;
+    auto selected_content_select(NodeId id) const -> NodeId;
+    auto has_selected_content() const -> bool { return has_selected_content_; }
     auto select_options(NodeId id) const -> Vec<NodeId>;
+    auto select_size(NodeId id) const -> unsigned;
     auto selected_option(NodeId id) const -> NodeId;
     auto set_selected_option(NodeId id, NodeId option) -> bool;
+    auto set_option_selected(NodeId option, bool selected) -> bool;
     auto option_label(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
+    auto option_text(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto control_value(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     void set_control_value(NodeId id, ref<str> value);

@@ -229,7 +229,9 @@ class ParagraphCache {
 
 struct LayoutOptions {
     using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
+    using ImageWithoutNaturalSize = dyn<rstd::Fn<bool(ref<str>)>>;
     Option<ref<ImageSize>> image_size;
+    Option<ref<ImageWithoutNaturalSize>> image_without_natural_size;
     bool inline_boxes { true };
     Scalar viewport_height {};
     NodeId canvas_background { no_node };

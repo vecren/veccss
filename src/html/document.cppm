@@ -15,6 +15,7 @@ struct LinkedStyle {
 struct HtmlDocument {
     // Optional last chance to release unreachable detached trees before a bulk insertion.
     using Reclaim = dyn<rstd::Fn<void()>>;
+    using ContentReplaced = dyn<rstd::Fn<void(NodeId, slice<NodeId>)>>;
     Document tree { NameCase::AsciiInsensitive };
     Vec<StyleSheet> sheets;
     String title;
@@ -32,11 +33,18 @@ struct HtmlDocument {
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
+    auto refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim = {}, bool force = false,
+                                  Option<ref<ContentReplaced>> replaced = {}, NodeId pending_option = no_node) -> Result<empty, Error>;
     auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}, NodeId context_id = no_node) -> Result<empty, Error>;
     auto inner_html(NodeId id) const -> String;
     auto outer_html(NodeId id) const -> String;
 
   private:
+    struct Selection {
+        NodeHandle target, owner, option;
+        auto operator==(const Selection &) const -> bool = default;
+    };
+    rstd::collections::HashMap<NodeId, Selection> selected_contents_;
     struct ShadowSheet {
         StyleSheet sheet;
         bool used {};
@@ -51,6 +59,19 @@ struct ParseOptions {
     Namespace context_namespace { Namespace::Html };
     CompatibilityMode context_mode { CompatibilityMode::NoQuirks };
 };
+// The document must be fresh and outlive the parser. A pause exposes a closed script.
+// Writes at that insertion point precede the unread input on the next advance.
+class DocumentParser {
+    struct State;
+    Box<State> state_;
+
+  public:
+    DocumentParser(HtmlDocument &document, String input, ParseOptions options = {});
+    ~DocumentParser();
+    auto advance() -> Result<NodeId, Error>;
+    auto write(ref<str> markup) -> bool;
+};
+
 auto parse(ref<str> input, ParseOptions options = {}) -> Result<HtmlDocument, Error>;
 // The context controls parsing. The result's root owns the fragment children.
 auto parse_fragment(ref<str> input, ref<str> context_tag = "body"_str, ParseOptions options = {}) -> Result<HtmlDocument, Error>;

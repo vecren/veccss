@@ -56,17 +56,30 @@ enum class Match { Tag,
                    Disabled,
                    Enabled,
                    Root,
+                   Scope,
+                   NoNamespace,
+                   Visited,
                    Link };
 enum class Relation { Descendant,
                       Child,
-                      Adjacent };
+                      Adjacent,
+                      Subsequent };
 struct Condition {
     Match match;
     String name, value;
 };
+struct Selector;
+enum class Function { Is, Where, Not, Has, Nth, Host, HostContext };
+struct Predicate {
+    Function kind;
+    Vec<Selector> arguments;
+    int a {}, b { 1 };
+    bool from_end {}, of_type {}, only {};
+};
+
 struct Compound {
     Vec<Condition> conditions;
-    Vec<Vec<Condition>> excluded;
+    Vec<Predicate> predicates;
     Relation relation { Relation::Descendant };
     bool host {};
 };
@@ -119,12 +132,93 @@ auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
     return Some(Condition { match, rstd::move(name).unwrap(), rstd::move(value).unwrap() });
 }
 
-auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> {
+auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
+    cursor.skip_space();
+    if (lower(cursor.peek()) == 'o' || lower(cursor.peek()) == 'e') {
+        const auto keyword = cursor.identifier();
+        if (!keyword || !(same_keyword(keyword->as_str(), "odd"_str) || same_keyword(keyword->as_str(), "even"_str)))
+            return false;
+        predicate.a = 2;
+        predicate.b = same_keyword(keyword->as_str(), "odd"_str) ? 1 : 0;
+    } else {
+        const auto number = [&](bool negative) {
+            const auto sign = negative ? -1LL : 1LL;
+            const auto limit = negative ? 2147483648LL : 2147483647LL;
+            long long value {};
+            while (digit(cursor.peek())) {
+                value = rstd::cmp::min(limit, value * 10 + cursor.peek() - '0');
+                cursor.advance();
+            }
+            return int(value * sign);
+        };
+        const bool minus = cursor.take('-');
+        if (!minus)
+            cursor.take('+');
+        const bool coefficient = digit(cursor.peek());
+        const auto value = coefficient ? number(minus) : minus ? -1 : 1;
+        if (lower(cursor.peek()) == 'n') {
+            cursor.advance();
+            predicate.a = value;
+            predicate.b = 0;
+            const auto gap = cursor.checkpoint();
+            cursor.skip_space();
+            const bool negative = cursor.take('-');
+            if (negative || cursor.take('+')) {
+                cursor.skip_space();
+                if (!digit(cursor.peek()))
+                    return false;
+                predicate.b = number(negative);
+            } else {
+                cursor.rewind(gap);
+            }
+        } else if (coefficient) {
+            predicate.b = value;
+        } else {
+            return false;
+        }
+    }
+    const bool gap = cursor.skip_space();
+    if (cursor.end())
+        return true;
+    if (!gap || predicate.of_type)
+        return false;
+    const auto keyword = cursor.identifier();
+    if (!keyword || !same_keyword(keyword->as_str(), "of"_str))
+        return false;
+    cursor.skip_space();
+    return !cursor.end();
+}
+
+auto combinator(Tokenizer &cursor) -> Option<Relation> {
+    if (cursor.take('>'))
+        return Some(Relation::Child);
+    if (cursor.take('+'))
+        return Some(Relation::Adjacent);
+    if (cursor.take('~'))
+        return Some(Relation::Subsequent);
+    return None();
+}
+
+auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = false, bool relative = false) -> Option<Selector> {
+    if (depth > 16)
+        return None();
     Selector selector;
     auto relation = Relation::Descendant;
+    if (relative) {
+        relation = combinator(cursor).unwrap_or(Relation::Descendant);
+        cursor.skip_space();
+    }
     for (;;) {
         Compound compound;
         compound.relation = relation;
+        const bool any_namespace = cursor.peek() == '*' && cursor.peek(usize(1)) == '|';
+        if (any_namespace) {
+            cursor.advance();
+            cursor.advance();
+        }
+        const bool no_namespace = !any_namespace && cursor.take('|');
+        if (no_namespace)
+            compound.conditions.push({ Match::NoNamespace });
         bool present = cursor.take('*');
         if (!present && cursor.starts_identifier()) {
             auto type = cursor.identifier();
@@ -134,6 +228,8 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
             ++selector.weight.tags;
             present = true;
         }
+        if (!present && (any_namespace || no_namespace))
+            return None();
         for (;;) {
             if (cursor.take('[')) {
                 auto condition = attribute_condition(cursor);
@@ -155,29 +251,67 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                 }
                 if (pseudo)
                     return None();
-                if (same_keyword(word, "host"_str) && !nested && selector.compounds.is_empty() && !present) {
+                if (same_keyword(word, "host"_str) && cursor.peek() != '(' && selector.compounds.is_empty() && !present) {
                     compound.host = true;
                     ++selector.weight.classes;
                     present = true;
                     break;
                 }
-                if (same_keyword(word, "not"_str) && !nested && cursor.take('(')) {
+                if (cursor.take('(')) {
+                    Predicate predicate { Function::Nth };
+                    if (same_keyword(word, "not"_str))
+                        predicate.kind = Function::Not;
+                    else if (same_keyword(word, "is"_str))
+                        predicate.kind = Function::Is;
+                    else if (same_keyword(word, "where"_str))
+                        predicate.kind = Function::Where;
+                    else if (same_keyword(word, "has"_str) && !inside_has)
+                        predicate.kind = Function::Has;
+                    else if ((same_keyword(word, "host"_str) || same_keyword(word, "host-context"_str)) &&
+                             selector.compounds.is_empty() && !present) {
+                        predicate.kind = same_keyword(word, "host"_str) ? Function::Host : Function::HostContext;
+                        compound.host = true;
+                        ++selector.weight.classes;
+                    } else if (same_keyword(word, "nth-last-child"_str))
+                        predicate.from_end = true;
+                    else if (same_keyword(word, "nth-of-type"_str))
+                        predicate.of_type = true;
+                    else if (same_keyword(word, "nth-last-of-type"_str))
+                        predicate.from_end = predicate.of_type = true;
+                    else if (!same_keyword(word, "nth-child"_str))
+                        return None();
                     Tokenizer arguments { cursor.read_components(")"_str) };
                     if (!cursor.take(')'))
                         return None();
-                    Specificity highest;
-                    do {
-                        arguments.skip_space();
-                        auto item = parse_selector(arguments, true);
-                        if (!item || item->compounds.len() != usize(1) || item->pseudo != PseudoElement::None)
+                    const bool nth = predicate.kind == Function::Nth;
+                    const bool has = predicate.kind == Function::Has;
+                    const bool forgiving = predicate.kind == Function::Is || predicate.kind == Function::Where;
+                    if (nth) {
+                        if (!parse_anb(arguments, predicate))
                             return None();
-                        if (item->weight > highest)
-                            highest = item->weight;
-                        compound.excluded.push(rstd::move(item->compounds[usize()].conditions));
-                    } while (arguments.take(','));
+                        ++selector.weight.classes;
+                    }
+                    Specificity highest;
+                    if (!(nth && arguments.end())) {
+                        do {
+                            Tokenizer branch { trim(arguments.read_components(","_str)) };
+                            auto item = parse_selector(branch, depth + 1, inside_has || has, has);
+                            if (!item || !branch.end() || item->pseudo != PseudoElement::None) {
+                                if (forgiving)
+                                    continue;
+                                return None();
+                            }
+                            if (compound.host && (!predicate.arguments.is_empty() || item->compounds.len() != usize(1)))
+                                return None();
+                            if (item->weight > highest && predicate.kind != Function::Where)
+                                highest = item->weight;
+                            predicate.arguments.push(rstd::move(item).unwrap());
+                        } while (arguments.take(','));
+                    }
                     selector.weight.ids += highest.ids;
                     selector.weight.classes += highest.classes;
                     selector.weight.tags += highest.tags;
+                    compound.predicates.push(rstd::move(predicate));
                     present = true;
                     continue;
                 }
@@ -185,7 +319,14 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                     compound.conditions.push({ Match::FirstChild });
                 else if (same_keyword(word, "last-child"_str))
                     compound.conditions.push({ Match::LastChild });
-                else if (same_keyword(word, "empty"_str))
+                else if (same_keyword(word, "first-of-type"_str) || same_keyword(word, "last-of-type"_str) ||
+                         same_keyword(word, "only-child"_str) || same_keyword(word, "only-of-type"_str)) {
+                    Predicate predicate { Function::Nth };
+                    predicate.from_end = same_keyword(word, "last-of-type"_str);
+                    predicate.of_type = !same_keyword(word, "only-child"_str);
+                    predicate.only = same_keyword(word, "only-child"_str) || same_keyword(word, "only-of-type"_str);
+                    compound.predicates.push(rstd::move(predicate));
+                } else if (same_keyword(word, "empty"_str))
                     compound.conditions.push({ Match::Empty });
                 else if (same_keyword(word, "modal"_str))
                     compound.conditions.push({ Match::Modal });
@@ -199,7 +340,11 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                     compound.conditions.push({ Match::Enabled });
                 else if (same_keyword(word, "root"_str))
                     compound.conditions.push({ Match::Root });
-                else if (same_keyword(word, "link"_str))
+                else if (same_keyword(word, "scope"_str))
+                    compound.conditions.push({ Match::Scope });
+                else if (same_keyword(word, "visited"_str))
+                    compound.conditions.push({ Match::Visited });
+                else if (same_keyword(word, "link"_str) || same_keyword(word, "any-link"_str))
                     compound.conditions.push({ Match::Link });
                 else
                     return None();
@@ -228,10 +373,8 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
             return Some(rstd::move(selector));
         if (selector.pseudo != PseudoElement::None)
             return None();
-        if (cursor.take('>'))
-            relation = Relation::Child;
-        else if (cursor.take('+'))
-            relation = Relation::Adjacent;
+        if (const auto next = combinator(cursor))
+            relation = *next;
         else if (separated)
             relation = Relation::Descendant;
         else
@@ -276,7 +419,7 @@ auto previous_element(const Document &doc, NodeId id) -> NodeId {
     }
     return no_node;
 }
-auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool {
+auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId scope) -> bool {
     const auto &node = doc.node(id);
     const auto name = condition.name.as_str();
     const auto wanted = condition.value.as_str();
@@ -350,54 +493,201 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
             node.name.as_str() != "optgroup"_str && node.name.as_str() != "fieldset"_str)
             return false;
         return doc.control_disabled(id) == (condition.match == Match::Disabled);
+    case Match::Scope:
+        if (scope != no_node)
+            return id == scope || (node.parent == scope && doc.node(scope).kind == NodeKind::Document);
+        [[fallthrough]];
     case Match::Root:
         return node.parent != no_node && doc.node(node.parent).kind == NodeKind::Document;
+    case Match::NoNamespace:
+        return node.ns == Namespace::None;
+    case Match::Visited:
+        // Query APIs must not expose navigation history. The cascade computes unvisited styles.
+        return false;
     case Match::Link:
+        if (node.is_html() && (node.name.as_str() == "a"_str || node.name.as_str() == "area"_str))
+            return doc.unqualified_attribute(id, "href"_str).is_some();
+        if (node.ns == Namespace::Svg && node.name.as_str() == "a"_str)
+            return doc.unqualified_attribute(id, "href"_str) || doc.attribute_ns(id, namespace_uri(Namespace::XLink), "href"_str);
         return !node.link.is_empty();
     }
     return false;
 }
 
-auto matches_at(const Selector &selector, usize index, const Document &doc, NodeId id, unsigned &steps, NodeId scope) -> bool {
-    if (selector.compounds[index].host)
-        return scope != no_node && (id == scope || id == doc.node(scope).host);
-    if (id == no_node || !steps || doc.node(id).kind != NodeKind::Element)
-        return false;
-    --steps;
-    const auto &compound = selector.compounds[index];
-    const auto accepts = [&](const Vec<Condition> &conditions) {
-        for (const auto &condition : conditions)
-            if (!accept(condition, doc, id))
-                return false;
-        return true;
-    };
-    if (!accepts(compound.conditions))
-        return false;
-    for (const auto &excluded : compound.excluded)
-        if (accepts(excluded))
-            return false;
-    if (index == usize())
-        return true;
-    const auto preceding = index - usize(1);
-    if (compound.relation == Relation::Adjacent)
-        return matches_at(selector, preceding, doc, previous_element(doc, id), steps, scope);
-    auto parent = doc.node(id).parent;
-    if (compound.relation == Relation::Child)
-        return matches_at(selector, preceding, doc, parent, steps, scope);
-    while (parent != no_node && steps) {
-        if (matches_at(selector, preceding, doc, parent, steps, scope))
-            return true;
-        parent = doc.node(parent).parent;
-    }
-    return false;
-}
+struct MatchingContext {
+    const Document &doc;
+    NodeId scope, shadow;
+    unsigned remaining { 65536 };
 
-auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId scope = no_node) -> bool {
-    unsigned steps { 65536 };
-    return matches_at(selector, selector.compounds.len() - usize(1), doc, id, steps, scope);
+    auto matches(const Selector &selector, NodeId id, NodeId anchor = no_node) -> bool {
+        return matches_at(selector, selector.compounds.len() - usize(1), id, anchor) && remaining;
+    }
+
+    auto any(const Vec<Selector> &selectors, NodeId id) -> bool {
+        for (const auto &selector : selectors)
+            if (matches(selector, id))
+                return true;
+        return false;
+    }
+
+    auto nth(const Predicate &test, NodeId id) -> bool {
+        const auto &node = doc.node(id);
+        const auto included = [&](NodeId item) {
+            const auto &sibling = doc.node(item);
+            if (sibling.kind != NodeKind::Element)
+                return false;
+            if (test.of_type && (node.ns != sibling.ns || node.name != sibling.name))
+                return false;
+            return test.arguments.is_empty() || any(test.arguments, item);
+        };
+        if (!included(id))
+            return false;
+        long long position = 1;
+        if (node.parent != no_node) {
+            const auto &siblings = doc.node(node.parent).children;
+            for (usize i {}; i < siblings.len() && remaining; ++i) {
+                const auto sibling = siblings[test.from_end ? siblings.len() - usize(1) - i : i];
+                if (sibling == id) {
+                    if (!test.only)
+                        break;
+                } else if (included(sibling)) {
+                    if (test.only)
+                        return false;
+                    ++position;
+                }
+            }
+        }
+        const auto delta = position - test.b;
+        return test.a ? (delta % test.a == 0 && delta / test.a >= 0) : delta == 0;
+    }
+
+    auto anchored(NodeId id, NodeId anchor, Relation relation) const -> bool {
+        if (relation == Relation::Child)
+            return doc.node(id).parent == anchor;
+        if (relation == Relation::Adjacent)
+            return previous_element(doc, id) == anchor;
+        if (relation == Relation::Subsequent) {
+            const auto parent = doc.node(id).parent;
+            if (parent == no_node || doc.node(anchor).parent != parent)
+                return false;
+            for (auto sibling : doc.node(parent).children) {
+                if (sibling == id)
+                    return false;
+                if (sibling == anchor)
+                    return true;
+            }
+            return false;
+        }
+        for (auto parent = doc.node(id).parent; parent != no_node; parent = doc.node(parent).parent)
+            if (parent == anchor)
+                return true;
+        return false;
+    }
+
+    auto has(const Selector &selector, NodeId anchor) -> bool {
+        const auto relation = selector.compounds[usize()].relation;
+        const bool sibling = relation == Relation::Adjacent || relation == Relation::Subsequent;
+        const auto root = sibling ? doc.node(anchor).parent : anchor;
+        if (root == no_node)
+            return false;
+        const bool direct = selector.compounds.len() == usize(1) && relation != Relation::Descendant;
+        bool following = !sibling;
+        for (auto child : doc.node(root).children) {
+            if (!following) {
+                following = child == anchor;
+                continue;
+            }
+            if (!remaining)
+                return false;
+            if (doc.node(child).kind != NodeKind::Element)
+                continue;
+            if (direct) {
+                if (matches(selector, child, anchor))
+                    return true;
+                if (relation == Relation::Adjacent)
+                    return false;
+            } else {
+                auto walk = doc.subtree(child);
+                while (auto candidate = walk.next()) {
+                    if (!remaining)
+                        return false;
+                    if (matches(selector, *candidate, anchor))
+                        return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    auto evaluate(const Predicate &test, NodeId id) -> bool {
+        switch (test.kind) {
+        case Function::Host:
+        case Function::Is:
+        case Function::Where: return any(test.arguments, id);
+        case Function::HostContext:
+            for (auto current = id; current != no_node && remaining; current = doc.node(current).parent_or_host())
+                if (any(test.arguments, current))
+                    return true;
+            return false;
+        case Function::Not: return !any(test.arguments, id);
+        case Function::Nth: return nth(test, id);
+        case Function::Has:
+            for (const auto &selector : test.arguments)
+                if (has(selector, id))
+                    return true;
+            return false;
+        }
+    }
+
+    auto matches_at(const Selector &selector, usize index, NodeId id, NodeId anchor) -> bool {
+        const auto &compound = selector.compounds[index];
+        if (compound.host) {
+            if (shadow == no_node || (id != shadow && id != doc.node(shadow).host))
+                return false;
+            id = doc.node(shadow).host;
+        }
+        if (id == no_node || !remaining || doc.node(id).kind != NodeKind::Element)
+            return false;
+        --remaining;
+        for (const auto &condition : compound.conditions)
+            if (!accept(condition, doc, id, scope))
+                return false;
+        for (const auto &predicate : compound.predicates)
+            if (!evaluate(predicate, id))
+                return false;
+        if (index == usize())
+            return anchor == no_node || anchored(id, anchor, compound.relation);
+        const auto preceding = index - usize(1);
+        if (compound.relation == Relation::Adjacent)
+            return matches_at(selector, preceding, previous_element(doc, id), anchor);
+        auto parent = doc.node(id).parent;
+        if (compound.relation == Relation::Subsequent) {
+            if (parent == no_node)
+                return false;
+            for (auto sibling : doc.node(parent).children) {
+                if (sibling == id || !remaining)
+                    break;
+                if (matches_at(selector, preceding, sibling, anchor))
+                    return true;
+            }
+            return false;
+        }
+        if (compound.relation == Relation::Child)
+            return matches_at(selector, preceding, parent, anchor);
+        while (parent != no_node && remaining) {
+            if (matches_at(selector, preceding, parent, anchor))
+                return true;
+            parent = doc.node(parent).parent;
+        }
+        return false;
+    }
+};
+
+auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId shadow = no_node) -> bool {
+    return MatchingContext { doc, no_node, shadow }.matches(selector, id);
 }
-auto matches(const Selector &selector, const Document &doc, NodeId id) -> bool {
-    return selector.pseudo == PseudoElement::None && matches_subject(selector, doc, id);
+auto matches(const Selector &selector, const Document &doc, NodeId id, NodeId scope) -> bool {
+    return selector.pseudo == PseudoElement::None && MatchingContext { doc, scope, no_node }.matches(selector, id);
 }
 
 enum class Property {
@@ -405,6 +695,7 @@ enum class Property {
     Content,
     Clear,
     BoxSizing,
+    BorderCollapse,
     Position,
     PointerEvents,
     Float,
@@ -504,6 +795,7 @@ constexpr Keyword<Property> properties[] {
     { "content"_str, P::Content },
     { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
+    { "border-collapse"_str, P::BorderCollapse },
     { "position"_str, P::Position },
     { "pointer-events"_str, P::PointerEvents },
     { "float"_str, P::Float },
@@ -535,6 +827,8 @@ constexpr Keyword<Property> properties[] {
     { "align-self"_str, P::AlignSelf },
     { "row-gap"_str, P::RowGap },
     { "column-gap"_str, P::ColumnGap },
+    { "grid-row-gap"_str, P::RowGap },
+    { "grid-column-gap"_str, P::ColumnGap },
     { "color"_str, P::Color },
     { "background-color"_str, P::Background },
     { "border-color"_str, P::BorderColor },
@@ -597,6 +891,10 @@ constexpr Keyword<Display> displays[] {
     { "table-footer-group"_str, Display::TableFooterGroup },
     { "table-caption"_str, Display::TableCaption },
 };
+constexpr Keyword<bool> border_collapse[] {
+    { "separate"_str, false },
+    { "collapse"_str, true },
+};
 constexpr Keyword<bool> box_sizing[] {
     { "border-box"_str, true },
     { "content-box"_str, false },
@@ -652,7 +950,8 @@ constexpr Keyword<FlexAlign> justify_contents[] {
     { "flex-start"_str, FlexAlign::Start },
     { "end"_str, FlexAlign::End },
     { "flex-end"_str, FlexAlign::End },
-    { "normal"_str, FlexAlign::Start },
+    { "normal"_str, FlexAlign::Stretch },
+    { "stretch"_str, FlexAlign::Stretch },
     { "center"_str, FlexAlign::Center },
     { "space-between"_str, FlexAlign::SpaceBetween },
     { "space-around"_str, FlexAlign::SpaceAround },
@@ -753,7 +1052,7 @@ constexpr Keyword<Scalar> physical_units[] {
 };
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents ||
+    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents || property == P::BorderCollapse ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
 }
 
@@ -1070,13 +1369,37 @@ auto sequential_weight(ref<str> value) -> Option<unsigned> {
     return None();
 }
 
-auto family(ref<str> value) -> Option<String> {
+auto oblique_degrees(ref<str> value) -> Option<float> {
+    Tokenizer cursor { value };
+    auto keyword = cursor.identifier();
+    if (!keyword || !same_keyword(keyword->as_str(), "oblique"_str) || !cursor.skip_space())
+        return None();
+    const auto angle = trim(cursor.read_components(""_str));
+    auto amount = numeric(angle);
+    if (!amount)
+        return None();
+    const auto unit = part(angle, amount->length, angle->len());
+    auto degrees = amount->number;
+    if (same_keyword(unit, "rad"_str))
+        degrees *= 57.29577951308232;
+    else if (same_keyword(unit, "grad"_str))
+        degrees *= 0.9;
+    else if (same_keyword(unit, "turn"_str))
+        degrees *= 360;
+    else if (!same_keyword(unit, "deg"_str))
+        return None();
+    if (!(degrees >= -90 && degrees <= 90))
+        return None();
+    return Some(float(degrees));
+}
+
+auto family_name(ref<str> value) -> Option<String> {
     Tokenizer cursor { value };
     cursor.skip_space();
     if (cursor.peek() == '\'' || cursor.peek() == '"') {
         auto word = cursor.quoted();
         cursor.skip_space();
-        if (word && !word->is_empty() && (cursor.end() || cursor.peek() == ','))
+        if (word && !word->is_empty() && cursor.end())
             return word;
         return None();
     }
@@ -1091,9 +1414,22 @@ auto family(ref<str> value) -> Option<String> {
         if (!cursor.skip_space())
             break;
     } while (!cursor.end() && cursor.peek() != ',');
-    if (cursor.end() || cursor.peek() == ',')
+    if (cursor.end())
         return Some(rstd::move(result));
     return None();
+}
+
+auto family(ref<str> value) -> Option<String> {
+    Tokenizer list { value };
+    Option<String> first;
+    do {
+        auto parsed = family_name(trim(list.read_components(","_str)));
+        if (!parsed)
+            return None();
+        if (!first)
+            first = rstd::move(parsed);
+    } while (list.take(','));
+    return first;
 }
 
 struct Decorations {
@@ -1131,6 +1467,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return same_keyword(value, "none"_str) || same_keyword(value, "normal"_str);
     case P::Clear:
         return lookup(value, clear_sides).is_some();
+    case P::BorderCollapse:
+        return lookup(value, border_collapse).is_some();
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
     case P::PointerEvents:
@@ -1165,9 +1503,6 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::GridTemplateColumns:
         return false;
     case P::AlignContent:
-        if (same_keyword(value, "stretch"_str))
-            return true;
-        [[fallthrough]];
     case P::JustifyContent:
         return lookup(value, justify_contents).is_some();
     case P::AlignSelf:
@@ -1240,6 +1575,10 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::PaddingRight:
     case P::PaddingBottom:
     case P::PaddingLeft: {
+        if (property == P::Width && same_keyword(value, "max-content"_str))
+            return true;
+        if (property == P::FlexBasis && same_keyword(value, "content"_str))
+            return true;
         auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis ||
                                    property == P::MinWidth || property == P::MinHeight);
         return parsed && parsed->value >= 0;
@@ -1266,7 +1605,7 @@ auto valid(Property property, ref<str> value) -> bool {
         return same_keyword(value, "normal"_str) || same_keyword(value, "bold"_str) ||
                same_keyword(value, "bolder"_str) || same_keyword(value, "lighter"_str) || sequential_weight(value).is_some();
     case P::Italic:
-        return lookup(value, italic_values).is_some();
+        return lookup(value, italic_values).is_some() || oblique_degrees(value).is_some();
     case P::LineHeight: {
         if (same_keyword(value, "normal"_str) || nonnegative_number(value))
             return true;
@@ -1340,8 +1679,8 @@ auto translation(ref<str> value, Vec<Length> &terms) -> bool {
     return true;
 }
 
-auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks) -> bool {
-    if (same_keyword(value, "none"_str))
+auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, bool allow_repeat = true) -> bool {
+    if (allow_repeat && same_keyword(value, "none"_str))
         return true;
     Tokenizer cursor(value);
     while (cursor.skip_space(), !cursor.end()) {
@@ -1350,6 +1689,22 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks) -> bool {
             return false;
         if (auto size = length(word, true); size && size->value >= 0) {
             tracks.push({ *size });
+        } else if (allow_repeat && word->contains("("_str)) {
+            Tokenizer function(word);
+            const auto name = function.identifier();
+            if (!name || !same_keyword(name->as_str(), "repeat"_str) || !function.take('('))
+                return false;
+            const auto count = rstd::from_str<u32>(trim(function.read_components(","_str)));
+            if (!count || *count == u32() || !function.take(','))
+                return false;
+            Vec<GridTrack> pattern;
+            if (!grid_tracks(trim(function.read_components(")"_str)), pattern, false) || !function.take(')') || !function.end())
+                return false;
+            if (usize(count->to_primitive()) > (usize(GridStyle::track_limit) - tracks.len()) / pattern.len())
+                return false;
+            for (Index i {}; i < count->to_primitive(); ++i)
+                for (const auto &track : pattern)
+                    tracks.push(GridTrack(track));
         } else {
             const auto factor = numeric(word);
             if (!factor || factor->number < 0 || !same_keyword(part(word, factor->length, word->len()), "fr"_str))
@@ -1421,6 +1776,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
             output.push(rstd::move(result));
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
+                property == P::RowGap || property == P::ColumnGap ||
                 (property >= P::MarginTop && property <= P::MarginLeft)) &&
                value->contains("("_str)) {
         Declaration result { property, String::make(value), important };
@@ -1675,15 +2031,34 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
             declare(output, P::OverflowX, x, important);
             declare(output, P::OverflowY, y, important);
         }
-    } else if (same_keyword(name, "gap"_str)) {
+    } else if (same_keyword(name, "grid-template"_str) || same_keyword(name, "grid"_str)) {
+        auto rows = value, columns = value;
+        if (resolution(value) == Resolution::Specified && !same_keyword(value, "none"_str)) {
+            Tokenizer cursor(value);
+            rows = trim(cursor.read_components("/"_str));
+            if (!cursor.take('/'))
+                return;
+            columns = trim(cursor.read_components(""_str));
+            if (!cursor.end() || resolution(rows) != Resolution::Specified || resolution(columns) != Resolution::Specified)
+                return;
+        }
+        const auto before = output.len();
+        declare(output, P::GridTemplateRows, rows, important);
+        declare(output, P::GridTemplateColumns, columns, important);
+        if (output.len() != before + usize(2))
+            output.truncate(before);
+    } else if (same_keyword(name, "gap"_str) || same_keyword(name, "grid-gap"_str)) {
         const auto list = words(value);
         if (list.is_empty() || list.len() > usize(2))
             return;
         const auto row = list[usize()], column = list[list.len() - usize(1)];
-        if (valid(P::RowGap, row) && valid(P::ColumnGap, column)) {
-            declare(output, P::RowGap, row, important);
-            declare(output, P::ColumnGap, column, important);
-        }
+        if (list.len() != usize(1) && (resolution(row) != Resolution::Specified || resolution(column) != Resolution::Specified))
+            return;
+        const auto before = output.len();
+        declare(output, P::RowGap, row, important);
+        declare(output, P::ColumnGap, column, important);
+        if (output.len() != before + usize(2))
+            output.truncate(before);
     } else if (same_keyword(name, "inset"_str)) {
         edges(output, P::Top, value, important);
     } else if (same_keyword(name, "margin"_str)) {
@@ -1882,11 +2257,20 @@ auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
     return true;
 }
 
-auto font_sources(ref<str> value) -> Vec<String> {
+auto font_sources(ref<str> value) -> Option<Vec<String>> {
     Tokenizer list { value };
     Vec<String> sources;
+    bool local {};
     do {
         Tokenizer entry { trim(list.read_components(","_str)) };
+        const auto start = entry.checkpoint();
+        if (auto fn = entry.identifier(); fn && same_keyword(fn->as_str(), "local"_str) && entry.take('(')) {
+            auto name = family_name(trim(entry.read_components(")"_str)));
+            if (name && entry.take(')') && entry.end())
+                local = true;
+            continue;
+        }
+        entry.rewind(start);
         auto source = url(entry);
         if (!source || source->is_empty())
             continue;
@@ -1900,10 +2284,19 @@ auto font_sources(ref<str> value) -> Vec<String> {
             entry.skip_space();
             if (!format || !entry.take(')') || !entry.end())
                 continue;
+            bool supported {};
+            for (auto known : { "woff"_str, "woff2"_str, "opentype"_str, "truetype"_str,
+                                "woff-variations"_str, "woff2-variations"_str, "opentype-variations"_str,
+                                "truetype-variations"_str })
+                supported |= same_keyword(format->as_str(), known);
+            if (!supported)
+                continue;
         }
         sources.push(source.unwrap());
     } while (list.take(','));
-    return sources;
+    if (sources.is_empty() && !local)
+        return None();
+    return Some(rstd::move(sources));
 }
 
 auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
@@ -1924,8 +2317,8 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
                 face.descriptor.family = parsed.unwrap();
         } else if (same_keyword(name->as_str(), "src"_str)) {
             auto sources = font_sources(value);
-            if (!sources.is_empty())
-                face.sources = rstd::move(sources);
+            if (sources)
+                face.sources = sources.unwrap();
         } else if (same_keyword(name->as_str(), "font-weight"_str)) {
             if (same_keyword(value, "bold"_str))
                 face.descriptor.weight = 700;
@@ -2107,6 +2500,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Display:
         style.display = other.display;
         break;
+    case P::BorderCollapse:
+        style.border_collapse = other.border_collapse;
+        break;
     case P::BoxSizing:
         style.border_box = other.border_box;
         break;
@@ -2170,6 +2566,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::FlexBasis:
         style.flex.basis = other.flex.basis;
+        style.flex.content_basis = other.flex.content_basis;
         break;
     case P::GridRow:
         style.grid.row = other.grid.row;
@@ -2312,6 +2709,8 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::Italic:
         style.italic = other.italic;
+        style.oblique = other.oblique;
+        style.oblique_angle = other.oblique_angle;
         break;
     case P::LineHeight:
         metadata.line_factor = other_metadata.line_factor;
@@ -2373,6 +2772,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     switch (property) {
     case P::Display:
         style.display = lookup(value, displays).unwrap();
+        break;
+    case P::BorderCollapse:
+        style.border_collapse = lookup(value, border_collapse).unwrap();
         break;
     case P::BoxSizing:
         style.border_box = lookup(value, box_sizing).unwrap();
@@ -2440,7 +2842,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.flex.shrink = nonnegative_number(value).unwrap();
         break;
     case P::FlexBasis:
-        style.flex.basis = dimension();
+        style.flex.content_basis = same_keyword(value, "content"_str);
+        style.flex.basis = style.flex.content_basis ? Length { 0, LengthUnit::Auto } : dimension();
         break;
     case P::GridRow:
         style.grid.row = declaration.grid_line;
@@ -2457,8 +2860,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     }
     case P::AlignContent:
-        style.flex.align_content = same_keyword(value, "normal"_str) ? FlexAlign::Stretch :
-                                   lookup(value, justify_contents).unwrap_or(FlexAlign::Stretch);
+        style.flex.align_content = lookup(value, justify_contents).unwrap();
         break;
     case P::JustifyContent:
         style.flex.justify = lookup(value, justify_contents).unwrap();
@@ -2488,7 +2890,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.border_radius = dimension();
         break;
     case P::Width:
-        style.width = dimension();
+        style.width = same_keyword(value, "max-content"_str) ? Length { 0, LengthUnit::MaxContent } : dimension();
         break;
     case P::Height:
         style.height = dimension();
@@ -2610,7 +3012,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
             style.font_weight = sequential_weight(value).unwrap();
         break;
     case P::Italic:
-        style.italic = lookup(value, italic_values).unwrap();
+        style.oblique_angle = oblique_degrees(value);
+        style.oblique = style.oblique_angle.is_some() || same_keyword(value, "oblique"_str);
+        style.italic = style.oblique_angle ? *style.oblique_angle != 0 : !same_keyword(value, "normal"_str);
         break;
     case P::LineHeight:
         if (same_keyword(value, "normal"_str))
@@ -2652,6 +3056,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     }
 }
 } // namespace
+
+auto parse_font_sources(ref<str> value) -> Option<Vec<String>> { return font_sources(value); }
 
 auto parse_font(ref<str> value) -> Option<Font> {
     Vec<Declaration> declarations;
@@ -2747,7 +3153,7 @@ auto query(const Document &document, NodeId scope, ref<str> selector, Vec<NodeId
     while (auto id = cursor.next()) {
         if (*id != scope)
             for (const auto &candidate : selectors)
-                if (matches(candidate, document, *id)) {
+                if (matches(candidate, document, *id, scope)) {
                     if (!all)
                         return Ok(rstd::move(id));
                     all->push(NodeId(*id));
@@ -2775,9 +3181,21 @@ auto try_matches_selector(const Document &document, NodeId id, ref<str> selector
     if (selectors.is_empty() || !document.contains(id))
         return Err(Error::InvalidInput);
     for (const auto &candidate : selectors)
-        if (matches(candidate, document, id))
+        if (matches(candidate, document, id, id))
             return Ok(true);
     return Ok(false);
+}
+
+auto try_closest(const Document &document, NodeId id, ref<str> selector) -> Result<Option<NodeId>, Error> {
+    const auto normalized = css::without_comments(selector);
+    const auto selectors = parse_selector_list(normalized ? normalized->as_str() : selector);
+    if (selectors.is_empty() || !document.contains(id))
+        return Err(Error::InvalidInput);
+    for (auto current = id; current != no_node; current = document.node(current).parent)
+        for (const auto &candidate : selectors)
+            if (matches(candidate, document, current, id))
+                return Ok(Some(NodeId(current)));
+    return Ok(None<NodeId>());
 }
 
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId> {
@@ -2819,6 +3237,15 @@ void serialize_quoted(String &result, ref<str> value) {
 void serialize_value(String &result, const Declaration &declaration) {
     if (declaration.quoted)
         return serialize_quoted(result, declaration.value.as_str());
+    if (declaration.property == P::Family && declaration.resolved == Resolution::Specified) {
+        Tokenizer list { declaration.value.as_str() };
+        do {
+            result.push_str(trim(list.read_components(","_str)));
+            if (!list.take(','))
+                return;
+            result.push_str(", "_str);
+        } while (true);
+    }
     if (declaration.images.is_empty())
         return result.push_str(declaration.value.as_str());
     for (usize i {}; i < declaration.images.len(); ++i) {
@@ -3026,7 +3453,8 @@ struct StyleCache::State {
     IndexMap tags, classes, ids;
     Bucket universal;
     unsigned adjacent {};
-    bool first_child {}, last_child {}, empty_selector {};
+    bool first_child {}, last_child {}, empty_selector {}, indexed_children {};
+    Vec<const Compound *> descendant_anchors, sibling_anchors, filtered_siblings;
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
     Vec<Flags> flags;
@@ -3062,25 +3490,48 @@ struct StyleCache::State {
         return true;
     }
 
+    void dependencies(const Selector &selector, bool nested = false) {
+        unsigned chain {};
+        for (const auto &part : selector.compounds) {
+            chain = part.relation == Relation::Adjacent ? chain + 1 : 0;
+            if (part.relation == Relation::Subsequent || (nested && chain))
+                adjacent = ~0u;
+            adjacent = rstd::cmp::max(adjacent, chain);
+            for (const auto &condition : part.conditions) {
+                first_child |= condition.match == Match::FirstChild;
+                last_child |= condition.match == Match::LastChild;
+                empty_selector |= condition.match == Match::Empty;
+            }
+            for (const auto &predicate : part.predicates) {
+                if (predicate.kind == Function::Nth) {
+                    indexed_children = true;
+                    if (!predicate.arguments.is_empty())
+                        filtered_siblings.push(&part);
+                }
+                bool descendants {}, siblings {};
+                for (const auto &argument : predicate.arguments) {
+                    if (predicate.kind == Function::Has) {
+                        const auto edge = argument.compounds[usize()].relation;
+                        if (edge == Relation::Adjacent || edge == Relation::Subsequent)
+                            siblings = true;
+                        else
+                            descendants = true;
+                    }
+                    dependencies(argument, true);
+                }
+                if (descendants)
+                    descendant_anchors.push(&part);
+                if (siblings)
+                    sibling_anchors.push(&part);
+            }
+        }
+    }
+
     void index(Candidate candidate) {
         if (candidate.selector->pseudo == PseudoElement::Before)
             return;
         const auto &parts = candidate.selector->compounds;
-        unsigned chain {};
-        for (const auto &part : parts) {
-            chain = part.relation == Relation::Adjacent ? chain + 1 : 0;
-            adjacent = rstd::cmp::max(adjacent, chain);
-            auto track_edges = [&](const auto &conditions) {
-                for (const auto &condition : conditions) {
-                    first_child |= condition.match == Match::FirstChild;
-                    last_child |= condition.match == Match::LastChild;
-                    empty_selector |= condition.match == Match::Empty;
-                }
-            };
-            track_edges(part.conditions);
-            for (const auto &excluded : part.excluded)
-                track_edges(excluded);
-        }
+        dependencies(*candidate.selector);
         const Condition *key {};
         for (const auto &condition : parts[parts.len() - usize(1)].conditions) {
             if (condition.match == Match::Id || condition.match == Match::Class || condition.match == Match::Tag)
@@ -3115,7 +3566,10 @@ struct StyleCache::State {
         sources.clear();
         scopes.clear();
         adjacent = 0;
-        first_child = last_child = empty_selector = false;
+        first_child = last_child = empty_selector = indexed_children = false;
+        descendant_anchors.clear();
+        sibling_anchors.clear();
+        filtered_siblings.clear();
         usize order {};
         for (const auto &sheet : sheets) {
             sources.push(sheet.state_.clone());
@@ -3431,12 +3885,58 @@ struct StyleCache::State {
         return parent == document.root();
     }
 
+    void invalidate_anchor(const Document &document, NodeId id, const Vec<const Compound *> &anchors) {
+        if (document.node(id).kind != NodeKind::Element || flags[usize(id)].dirty)
+            return;
+        for (const auto *anchor : anchors) {
+            bool candidate = true;
+            for (const auto &condition : anchor->conditions) {
+                if ((condition.match == Match::Tag || condition.match == Match::Id || condition.match == Match::Class) &&
+                    !accept(condition, document, id, no_node)) {
+                    candidate = false;
+                    break;
+                }
+            }
+            if (candidate) {
+                invalidate(id);
+                return;
+            }
+        }
+    }
+
+    // A relative selector can change on ancestors or on preceding siblings of the changed branch.
+    void invalidate_relatives(const Document &document, NodeId changed, bool structure) {
+        if ((descendant_anchors.is_empty() && sibling_anchors.is_empty()) || !document.contains(changed))
+            return;
+        auto child = structure ? no_node : changed;
+        auto parent = structure ? changed : document.node(changed).parent;
+        while (parent != no_node) {
+            if (!descendant_anchors.is_empty())
+                invalidate_anchor(document, parent, descendant_anchors);
+            if (!sibling_anchors.is_empty()) {
+                for (auto sibling : document.node(parent).children) {
+                    if (sibling == child)
+                        break;
+                    invalidate_anchor(document, sibling, sibling_anchors);
+                }
+            }
+            child = parent;
+            parent = document.node(parent).parent;
+        }
+    }
+
     void expand(const Document &document) {
+        const auto count = pending.len();
+        for (usize i {}; i < count; ++i)
+            invalidate_relatives(document, pending[i], false);
         for (auto parent : groups_changed) {
             if (!document.contains(parent))
                 continue;
-            if (empty_selector || parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str)
-                invalidate(parent);
+            invalidate_relatives(document, parent, true);
+            if (empty_selector || indexed_children || parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str) {
+                const auto host = document.node(parent).host;
+                invalidate(host == no_node ? parent : host);
+            }
             for (auto p = parent; p != no_node; p = document.node(p).parent)
                 if (document.node(p).role == ContentRole::Select)
                     invalidate(p);
@@ -3461,7 +3961,7 @@ struct StyleCache::State {
                 invalidate(parent);
                 break;
             }
-            if (adjacent && !flags[usize(parent)].siblings) {
+            if ((adjacent || !filtered_siblings.is_empty()) && !flags[usize(parent)].siblings) {
                 groups.push(NodeId(parent));
                 flags[usize(parent)].siblings = true;
             }
@@ -3481,6 +3981,8 @@ struct StyleCache::State {
             for (auto child : document.node(parent).children) {
                 if (document.node(child).kind != NodeKind::Element)
                     continue;
+                if (!filtered_siblings.is_empty())
+                    invalidate_anchor(document, child, filtered_siblings);
                 if (flags[usize(child)].dirty)
                     remaining = adjacent;
                 else if (remaining) {
@@ -3643,6 +4145,15 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return keyword(flex_directions, flex.direction);
     if (name == "font-size"_str)
         return rstd::format("{}px", font_size);
+    if (name == "font-family"_str)
+        return font_family.clone();
+    if (name == "font-style"_str) {
+        if (!italic)
+            return String::make("normal"_str);
+        if (oblique_angle)
+            return rstd::format("oblique {}deg", double(*oblique_angle));
+        return String::make(oblique ? "oblique"_str : "italic"_str);
+    }
     if (name == "font-weight"_str)
         return rstd::format("{}", font_weight);
     if (name == "opacity"_str)

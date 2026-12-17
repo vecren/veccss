@@ -199,8 +199,9 @@ auto read_value(const TextInput &input, Cursor<u8> &cursor) -> String {
 }
 } // namespace
 
-Tokenizer::Tokenizer(ref<str> input) : input_(text_input(input)), cursor_(input_) {
-    (void)consume_literal(cursor_, "\uFEFF"_str);
+Tokenizer::Tokenizer(ref<str> input, bool skip_bom) : input_(text_input(input)), cursor_(input_) {
+    if (skip_bom)
+        (void)consume_literal(cursor_, "\uFEFF"_str);
 }
 
 void Tokenizer::enter_text(TextMode mode, ref<str> end_tag) {
