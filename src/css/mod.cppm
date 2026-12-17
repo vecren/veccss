@@ -34,7 +34,7 @@ enum class Overflow { Visible, Hidden, Scroll, Auto };
 enum class BorderStyle { None, Solid, Dashed };
 enum class FloatSide { None, Left, Right };
 enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
-enum class FlexDirection { Row, Column };
+enum class FlexDirection { Row, Column, RowReverse, ColumnReverse };
 enum class FlexAlign { Start, End, Center, Stretch, SpaceBetween, SpaceAround, SpaceEvenly };
 enum class WhiteSpace { Normal,
                         Pre,
@@ -107,7 +107,15 @@ struct BoxAlignment {
 };
 struct FlexStyle : BoxAlignment {
     FlexDirection direction { FlexDirection::Row };
-    bool wrap {};
+    bool wrap {}, wrap_reverse {};
+    Option<FlexAlign> align_self;
+    FlexAlign align_content { FlexAlign::Stretch };
+    auto row() const -> bool {
+        return direction == FlexDirection::Row || direction == FlexDirection::RowReverse;
+    }
+    auto reversed() const -> bool {
+        return direction == FlexDirection::RowReverse || direction == FlexDirection::ColumnReverse;
+    }
     Scalar grow {}, shrink { 1 };
     Length basis { 0, LengthUnit::Auto };
 };
@@ -122,6 +130,7 @@ struct GridStyle {
     Vec<GridTrack> rows, columns;
 };
 struct ComputedStyle {
+    auto property_value(ref<str> name) const -> String;
     Display display { Display::Inline };
     bool border_box {};
     BoxPosition position { BoxPosition::Static };
@@ -145,7 +154,7 @@ struct ComputedStyle {
     Length border_radius;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
     Option<Length> max_width, max_height;
-    Length min_height;
+    Length min_width, min_height;
     Option<Scalar> aspect_ratio;
     bool aspect_ratio_fallback {};
     ObjectFit object_fit { ObjectFit::Fill };

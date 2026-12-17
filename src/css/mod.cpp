@@ -396,6 +396,7 @@ enum class Property {
     Position,
     PointerEvents,
     Float,
+    MinWidth,
     MinHeight,
     Top,
     Right,
@@ -417,6 +418,8 @@ enum class Property {
     GridTemplateColumns,
     JustifyContent,
     AlignItems,
+    AlignContent,
+    AlignSelf,
     RowGap,
     ColumnGap,
     Color,
@@ -490,6 +493,7 @@ constexpr Keyword<Property> properties[] {
     { "position"_str, P::Position },
     { "pointer-events"_str, P::PointerEvents },
     { "float"_str, P::Float },
+    { "min-width"_str, P::MinWidth },
     { "min-height"_str, P::MinHeight },
     { "top"_str, P::Top },
     { "right"_str, P::Right },
@@ -513,6 +517,8 @@ constexpr Keyword<Property> properties[] {
     { "grid-template-columns"_str, P::GridTemplateColumns },
     { "justify-content"_str, P::JustifyContent },
     { "align-items"_str, P::AlignItems },
+    { "align-content"_str, P::AlignContent },
+    { "align-self"_str, P::AlignSelf },
     { "row-gap"_str, P::RowGap },
     { "column-gap"_str, P::ColumnGap },
     { "color"_str, P::Color },
@@ -607,10 +613,14 @@ constexpr Keyword<Overflow> overflows[] {
 constexpr Keyword<FlexDirection> flex_directions[] {
     { "row"_str, FlexDirection::Row },
     { "column"_str, FlexDirection::Column },
+    { "row-reverse"_str, FlexDirection::RowReverse },
+    { "column-reverse"_str, FlexDirection::ColumnReverse },
 };
-constexpr Keyword<bool> flex_wrap[] {
-    { "nowrap"_str, false },
-    { "wrap"_str, true },
+enum class Wrap { None, Forward, Reverse };
+constexpr Keyword<Wrap> flex_wrap[] {
+    { "nowrap"_str, Wrap::None },
+    { "wrap"_str, Wrap::Forward },
+    { "wrap-reverse"_str, Wrap::Reverse },
 };
 constexpr Keyword<FlexAlign> align_items[] {
     { "start"_str, FlexAlign::Start },
@@ -1128,8 +1138,16 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::GridTemplateRows:
     case P::GridTemplateColumns:
         return false;
+    case P::AlignContent:
+        if (same_keyword(value, "stretch"_str))
+            return true;
+        [[fallthrough]];
     case P::JustifyContent:
         return lookup(value, justify_contents).is_some();
+    case P::AlignSelf:
+        if (same_keyword(value, "auto"_str))
+            return true;
+        [[fallthrough]];
     case P::AlignItems:
         return lookup(value, align_items).is_some();
     case P::Color:
@@ -1168,6 +1186,7 @@ auto valid(Property property, ref<str> value) -> bool {
         [[fallthrough]];
     case P::Width:
     case P::Height:
+    case P::MinWidth:
     case P::MinHeight:
     case P::FlexBasis:
     case P::RowGap:
@@ -1177,7 +1196,8 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::PaddingRight:
     case P::PaddingBottom:
     case P::PaddingLeft: {
-        auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis);
+        auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis ||
+                                   property == P::MinWidth || property == P::MinHeight);
         return parsed && parsed->value >= 0;
     }
     case P::BorderTop:
@@ -1356,7 +1376,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (grid_tracks(value, result.tracks))
             output.push(rstd::move(result));
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
-                property == P::MinHeight || property == P::MaxHeight ||
+                property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
                 (property >= P::MarginTop && property <= P::MarginLeft)) &&
                value->contains("("_str)) {
         Declaration result { property, String::make(value), important };
@@ -1976,6 +1996,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Float:
         style.floating = other.floating;
         break;
+    case P::MinWidth:
+        style.min_width = other.min_width;
+        break;
     case P::MinHeight:
         style.min_height = other.min_height;
         break;
@@ -2014,6 +2037,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::FlexWrap:
         style.flex.wrap = other.flex.wrap;
+        style.flex.wrap_reverse = other.flex.wrap_reverse;
         break;
     case P::FlexGrow:
         style.flex.grow = other.flex.grow;
@@ -2036,8 +2060,14 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::GridTemplateColumns:
         style.grid.columns = other.grid.columns.clone();
         break;
+    case P::AlignContent:
+        style.flex.align_content = other.flex.align_content;
+        break;
     case P::JustifyContent:
         style.flex.justify = other.flex.justify;
+        break;
+    case P::AlignSelf:
+        style.flex.align_self = other.flex.align_self;
         break;
     case P::AlignItems:
         style.flex.align = other.flex.align;
@@ -2228,6 +2258,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Float:
         style.floating = lookup(value, float_sides).unwrap();
         break;
+    case P::MinWidth:
+        style.min_width = dimension();
+        break;
     case P::MinHeight:
         style.min_height = dimension();
         break;
@@ -2266,9 +2299,12 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::FlexDirection:
         style.flex.direction = lookup(value, flex_directions).unwrap();
         break;
-    case P::FlexWrap:
-        style.flex.wrap = lookup(value, flex_wrap).unwrap();
+    case P::FlexWrap: {
+        const auto wrap = lookup(value, flex_wrap).unwrap();
+        style.flex.wrap = wrap != Wrap::None;
+        style.flex.wrap_reverse = wrap == Wrap::Reverse;
         break;
+    }
     case P::FlexGrow:
         style.flex.grow = nonnegative_number(value).unwrap();
         break;
@@ -2292,8 +2328,15 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
             track.size = computed_length(track.size, style.font_size, root_em, viewport);
         break;
     }
+    case P::AlignContent:
+        style.flex.align_content = same_keyword(value, "normal"_str) ? FlexAlign::Stretch :
+                                   lookup(value, justify_contents).unwrap_or(FlexAlign::Stretch);
+        break;
     case P::JustifyContent:
         style.flex.justify = lookup(value, justify_contents).unwrap();
+        break;
+    case P::AlignSelf:
+        style.flex.align_self = lookup(value, align_items);
         break;
     case P::AlignItems:
         style.flex.align = lookup(value, align_items).unwrap();
@@ -3407,5 +3450,46 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<S
     StyleCache::State state;
     state.update(document, sheets, viewport_width, viewport_height, true);
     return Ok(rstd::move(state.styles));
+}
+
+auto ComputedStyle::property_value(ref<str> name) const -> String {
+    auto keyword = [](const auto &table, auto value) -> String {
+        for (const auto &entry : table)
+            if (entry.value == value)
+                return String::make(entry.name);
+        return {};
+    };
+    if (name == "display"_str)
+        return keyword(displays, display);
+    if (name == "position"_str)
+        return keyword(positions, position);
+    if (name == "box-sizing"_str)
+        return keyword(box_sizing, border_box);
+    if (name == "overflow-x"_str || name == "overflow-y"_str)
+        return keyword(overflows, name == "overflow-x"_str ? overflow_x : overflow_y);
+    if (name == "pointer-events"_str)
+        return String::make(pointer_events ? "auto"_str : "none"_str);
+    if (name == "object-fit"_str)
+        return keyword(object_fits, object_fit);
+    if (name == "white-space"_str)
+        return keyword(whitespace_modes, white_space);
+    if (name == "flex-direction"_str)
+        return keyword(flex_directions, flex.direction);
+    if (name == "font-size"_str)
+        return rstd::format("{}px", font_size);
+    if (name == "font-weight"_str)
+        return rstd::format("{}", font_weight);
+    if (name == "opacity"_str)
+        return rstd::format("{}", opacity);
+    if (name == "z-index"_str)
+        return z_auto ? String::make("auto"_str) : rstd::format("{}", z_index);
+    if (name == "color"_str || name == "background-color"_str) {
+        const auto c = name == "color"_str ? color : background;
+        if (c.alpha == 255)
+            return rstd::format("rgb({}, {}, {})", unsigned(c.red), unsigned(c.green), unsigned(c.blue));
+        auto a = double((unsigned(c.alpha) * 1000 + 127) / 255) / 1000;
+        return rstd::format("rgba({}, {}, {}, {})", unsigned(c.red), unsigned(c.green), unsigned(c.blue), a);
+    }
+    return {};
 }
 } // namespace veccss

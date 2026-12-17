@@ -4,6 +4,14 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
+auto Node::public_id() const -> ref<str> {
+    return document_type_ids ? (*document_type_ids)->public_id.as_str() : ""_str;
+}
+
+auto Node::system_id() const -> ref<str> {
+    return document_type_ids ? (*document_type_ids)->system_id.as_str() : ""_str;
+}
+
 auto Node::attribute(ref<str> name) const -> Option<ref<str>> {
     for (const auto &attribute : attributes)
         if (attribute.name.as_str() == name)
@@ -149,8 +157,11 @@ auto Document::create_document() -> NodeId {
     return id;
 }
 
-auto Document::create_document_type(NodeId document, ref<str> name) -> NodeId {
-    return append(no_node, { .kind = NodeKind::DocumentType, .document = document, .name = String::make(name) });
+auto Document::create_document_type(NodeId document, ref<str> name, ref<str> public_id, ref<str> system_id) -> NodeId {
+    Node node { .kind = NodeKind::DocumentType, .document = document, .name = String::make(name) };
+    if (!public_id->is_empty() || !system_id->is_empty())
+        node.document_type_ids = Some(Box<DocumentTypeIds>::make(DocumentTypeIds { String::make(public_id), String::make(system_id) }));
+    return append(no_node, rstd::move(node));
 }
 
 auto Document::create_element(ref<str> name, ContentRole role, NodeId document) -> NodeId {
@@ -245,34 +256,45 @@ void Document::reparent(NodeId parent, NodeId child, NodeId reference) {
 }
 
 auto Document::pre_insert(NodeId parent, NodeId child, NodeId reference) -> Result<empty, InsertionError> {
+    return insert_nodes(parent, child, reference, false);
+}
+
+auto Document::replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError> {
+    return insert_nodes(parent, child, old, true);
+}
+
+auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool replacing) -> Result<empty, InsertionError> {
     if (!contains(parent) || !contains(child) || host_including_contains(child, parent))
         return Err(InsertionError::Hierarchy);
     const auto target = node(parent).kind;
     if (target != NodeKind::Document && target != NodeKind::Element && target != NodeKind::DocumentFragment)
         return Err(InsertionError::Hierarchy);
-    if (reference != no_node && (!contains(reference) || node(reference).parent != parent))
+    if ((replacing || reference != no_node) && (!contains(reference) || node(reference).parent != parent))
         return Err(InsertionError::NotFound);
     const auto kind = node(child).kind;
     if (kind == NodeKind::Document || (kind == NodeKind::DocumentType && target != NodeKind::Document))
         return Err(InsertionError::Hierarchy);
     const bool fragment = kind == NodeKind::DocumentFragment;
-    if (target == NodeKind::Document) {
-        if (fragment && node(child).children.is_empty())
-            return Ok(empty {});
+    if (target == NodeKind::Document && !(fragment && node(child).children.is_empty())) {
         if (kind == NodeKind::Text || (fragment && (node(child).children.len() != usize(1) ||
                 node(node(child).children[usize()]).kind != NodeKind::Element)))
             return Err(InsertionError::Hierarchy);
         const bool doctype = kind == NodeKind::DocumentType;
         bool before = true;
         for (auto sibling : node(parent).children) {
-            if (sibling == reference)
+            if (sibling == reference) {
                 before = false;
+                if (replacing)
+                    continue;
+            }
             const auto existing = node(sibling).kind;
             if ((existing == NodeKind::DocumentType && (doctype || !before)) ||
                 (existing == NodeKind::Element && (!doctype || before)))
                 return Err(InsertionError::Hierarchy);
         }
     }
+    if (replacing && child == reference)
+        return Ok(empty {});
     if (fragment) {
         const auto moved = rstd::move(nodes_[usize(child)].children);
         for (auto item : moved) {
@@ -282,6 +304,8 @@ auto Document::pre_insert(NodeId parent, NodeId child, NodeId reference) -> Resu
     } else {
         reparent(parent, child, reference);
     }
+    if (replacing)
+        remove_child(parent, reference);
     return Ok(empty {});
 }
 

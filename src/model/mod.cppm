@@ -1,6 +1,7 @@
 export module veccss:model;
 export import rstd;
 using namespace rstd::prelude;
+using namespace rstd::literals;
 
 export namespace veccss {
 using Scalar = double;
@@ -60,11 +61,15 @@ enum class ControlKind { None, Text, Checkbox, Radio, Select, Button, Hidden };
 struct Attribute {
     String name, value;
 };
+struct DocumentTypeIds {
+    String public_id, system_id;
+};
 struct Node {
     NodeKind kind { NodeKind::Document };
     NodeId parent { no_node };
     NodeId document {};
     String name, text, hint, link, resource;
+    Option<Box<DocumentTypeIds>> document_type_ids;
     Option<Size> local_image;
     Vec<Attribute> attributes;
     Vec<NodeId> children;
@@ -84,6 +89,8 @@ struct Node {
     Option<NodeId> control_selection;
     rstd::uint64_t generation {};
 
+    auto public_id() const [[clang::lifetimebound]] -> ref<str>;
+    auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool { return role == ContentRole::Image && (local_image || !resource.is_empty()); }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
@@ -105,6 +112,7 @@ class Document {
     void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
     void adopt(NodeId id, NodeId document);
+    auto insert_nodes(NodeId parent, NodeId child, NodeId reference, bool replacing) -> Result<empty, InsertionError>;
     void reparent(NodeId parent, NodeId child, NodeId reference);
 
   public:
@@ -133,7 +141,8 @@ class Document {
 
     // All documents in this arena share node identities, including after adoption.
     auto create_document() -> NodeId;
-    auto create_document_type(NodeId document, ref<str> name) -> NodeId;
+    auto create_document_type(NodeId document, ref<str> name, ref<str> public_id = ""_str,
+                              ref<str> system_id = ""_str) -> NodeId;
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0) -> NodeId;
     auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_fragment(NodeId document = 0) -> NodeId;
@@ -141,6 +150,7 @@ class Document {
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     // DOM insertion validates a complete fragment and enforces document structure.
     auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
+    auto replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError>;
     auto insert_before(NodeId parent, NodeId child, NodeId reference) -> bool;
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;

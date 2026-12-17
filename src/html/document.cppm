@@ -19,9 +19,11 @@ struct HtmlDocument {
     Vec<StyleSheet> sheets;
     String title;
     Vec<LinkedStyle> linked_styles;
+    bool scripting {};
 
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
     auto create_element(ref<str> name, NodeId document = 0) -> NodeId;
+    auto parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto create_html_document(Option<ref<str>> title, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId>;
     void refresh_shadow_styles();
@@ -42,8 +44,9 @@ struct HtmlDocument {
 
 struct ParseOptions {
     bool raw_text_cdata {};
+    bool scripting {};
 };
 auto parse(ref<str> input, ParseOptions options = {}) -> Result<HtmlDocument, Error>;
 // The context controls parsing. The result's root owns the fragment children.
-auto parse_fragment(ref<str> input, ref<str> context_tag = "body"_str) -> Result<HtmlDocument, Error>;
+auto parse_fragment(ref<str> input, ref<str> context_tag = "body"_str, ParseOptions options = {}) -> Result<HtmlDocument, Error>;
 } // namespace veccss::html

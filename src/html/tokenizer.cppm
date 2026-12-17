@@ -9,6 +9,7 @@ export namespace veccss::html::detail {
 enum class TokenKind {
     StartTag,
     EndTag,
+    Doctype,
     Text,
     Eof,
 };
@@ -17,12 +18,14 @@ struct Token {
     TokenKind kind;
     String value;
     Vec<Attribute> attributes;
+    String public_id, system_id;
 };
 
 enum class TextMode {
     Data,
     Rcdata,
     RawText,
+    PlainText,
 };
 
 class Tokenizer {
@@ -33,6 +36,7 @@ class Tokenizer {
 
     auto starts(ref<str> value, usize offset = {}, bool ignore_case = false) const -> bool;
     auto at_text_end() const -> bool;
+    auto read_doctype() -> Token;
     void skip_declaration();
     auto read_tag() -> Result<Option<Token>, Error>;
     auto read_text() -> Token;
