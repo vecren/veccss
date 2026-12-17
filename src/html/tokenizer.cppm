@@ -10,6 +10,8 @@ enum class TokenKind {
     StartTag,
     EndTag,
     Doctype,
+    Comment,
+    ProcessingInstruction,
     Text,
     Eof,
 };
@@ -18,8 +20,11 @@ struct Token {
     TokenKind kind;
     String value;
     Vec<Attribute> attributes;
-    String public_id, system_id;
+    String public_id, system_id, target;
+    bool self_closing {}, force_quirks {};
 };
+
+enum class ForeignMode { Html, IntegrationPoint, Foreign };
 
 enum class TextMode {
     Data,
@@ -37,13 +42,16 @@ class Tokenizer {
     auto starts(ref<str> value, usize offset = {}, bool ignore_case = false) const -> bool;
     auto at_text_end() const -> bool;
     auto read_doctype() -> Token;
-    void skip_declaration();
+    auto read_comment() -> Token;
+    auto read_bogus_comment() -> Token;
+    auto read_processing_instruction() -> Token;
+    auto read_cdata(bool replace_null) -> Token;
     auto read_tag() -> Result<Option<Token>, Error>;
-    auto read_text() -> Token;
+    auto read_text(bool foreign = false) -> Token;
 
   public:
     explicit Tokenizer(ref<str> input);
     void enter_text(TextMode mode, ref<str> end_tag = ""_str);
-    auto next() -> Result<Token, Error>;
+    auto next(ForeignMode mode) -> Result<Token, Error>;
 };
 } // namespace veccss::html::detail

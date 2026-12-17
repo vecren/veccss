@@ -145,6 +145,7 @@ class Layout {
     };
     enum class Kind { Fill,
                       Dashed,
+                      Dotted,
                       Text,
                       Image };
     struct Draw {
@@ -248,6 +249,7 @@ class TableCache {
         NodeHandle handle;
         rstd::uint64_t revision;
         Scalar width, height;
+        Option<Scalar> containing_height;
         Index depth;
         bool inline_boxes, used;
         Vec<Layout::Box> boxes;

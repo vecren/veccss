@@ -31,7 +31,7 @@ constexpr auto out_of_flow(BoxPosition position) -> bool {
     return position == BoxPosition::Absolute || position == BoxPosition::Fixed;
 }
 enum class Overflow { Visible, Hidden, Scroll, Auto };
-enum class BorderStyle { None, Solid, Dashed };
+enum class BorderStyle { None, Solid, Dashed, Dotted };
 enum class FloatSide { None, Left, Right };
 enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
 enum class FlexDirection { Row, Column, RowReverse, ColumnReverse };
@@ -101,6 +101,14 @@ struct LinearGradient {
     Point direction { 0, 1 };
     Vec<Stop> stops;
 };
+enum class BackgroundOrigin { BorderBox, PaddingBox, ContentBox };
+struct BackgroundImage {
+    String source;
+    Option<rstd::sync::Arc<LinearGradient>> gradient;
+
+    auto clone() const -> BackgroundImage { return { source.clone(), gradient.clone() }; }
+    auto has_url() const -> bool { return !gradient && !source.is_empty(); }
+};
 struct BoxAlignment {
     FlexAlign justify { FlexAlign::Start }, align { FlexAlign::Stretch };
     Length row_gap, column_gap;
@@ -160,8 +168,15 @@ struct ComputedStyle {
     ObjectFit object_fit { ObjectFit::Fill };
     ObjectPosition object_position;
     ImageRendering image_rendering { ImageRendering::Auto };
-    String background_image;
-    Option<rstd::sync::Arc<LinearGradient>> background_gradient;
+    Vec<BackgroundImage> background_images;
+    BackgroundOrigin background_origin { BackgroundOrigin::PaddingBox };
+    bool contained {};
+    auto has_background_image() const -> bool {
+        for (const auto &image : background_images)
+            if (image.gradient || image.has_url())
+                return true;
+        return false;
+    }
     BackgroundSize background_size;
     ObjectPosition background_position { { {} }, { {} } };
     BackgroundRepeat background_repeat { BackgroundRepeat::Repeat };
@@ -196,6 +211,18 @@ struct MediaQuery {
     }
 };
 
+struct FontDescriptor {
+    String family;
+    unsigned weight { 400 };
+    bool italic {};
+    auto distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned>;
+};
+struct FontFace {
+    FontDescriptor descriptor;
+    Vec<String> sources;
+    MediaQuery media;
+};
+
 class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
@@ -212,6 +239,7 @@ class StyleSheet {
         -> Result<StyleSheet, Error>;
     // Leading, unconditional @import URLs in source order.
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
+    auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
 };

@@ -4,6 +4,36 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
+auto namespace_uri(Namespace ns) -> ref<str> {
+    switch (ns) {
+    case Namespace::Html: return "http://www.w3.org/1999/xhtml"_str;
+    case Namespace::Svg: return "http://www.w3.org/2000/svg"_str;
+    case Namespace::MathML: return "http://www.w3.org/1998/Math/MathML"_str;
+    case Namespace::XLink: return "http://www.w3.org/1999/xlink"_str;
+    case Namespace::Xml: return "http://www.w3.org/XML/1998/namespace"_str;
+    case Namespace::Xmlns: return "http://www.w3.org/2000/xmlns/"_str;
+    case Namespace::None: return ""_str;
+    }
+}
+
+auto namespace_from_uri(ref<str> uri) -> Option<Namespace> {
+    for (auto ns : { Namespace::None, Namespace::Html, Namespace::Svg, Namespace::MathML, Namespace::XLink, Namespace::Xml, Namespace::Xmlns })
+        if (namespace_uri(ns) == uri)
+            return Some(ns);
+    return None();
+}
+
+auto Attribute::namespace_uri() const -> ref<str> {
+    return custom_uri ? (*custom_uri)->as_str() : veccss::namespace_uri(ns);
+}
+
+auto Attribute::local_name() const -> ref<str> {
+    if (ns != Namespace::None || custom_uri)
+        if (auto parts = name.as_str().split_once(":"_str))
+            return parts->get<1>();
+    return name.as_str();
+}
+
 auto Node::public_id() const -> ref<str> {
     return document_type_ids ? (*document_type_ids)->public_id.as_str() : ""_str;
 }
@@ -19,7 +49,9 @@ auto Node::attribute(ref<str> name) const -> Option<ref<str>> {
     return None();
 }
 
-Document::Document(NameCase names) : names_(names) { nodes_.push(Node {}); }
+Document::Document(NameCase names) : names_(names) {
+    nodes_.push(Node { .html_document = names == NameCase::AsciiInsensitive });
+}
 
 auto Document::names_equal(ref<str> a, ref<str> b) const -> bool {
     if (names_ == NameCase::Sensitive)
@@ -36,9 +68,31 @@ auto Document::names_equal(ref<str> a, ref<str> b) const -> bool {
     return true;
 }
 
+auto Document::names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool {
+    return node(id).is_html() && is_html_document(id) ? names_equal(a, b) : a == b;
+}
+
+auto Document::matches_name(NodeId id, ref<str> name) const -> bool {
+    return node(id).kind == NodeKind::Element && names_equal(id, node(id).name.as_str(), name);
+}
+
 auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
     for (const auto &attribute : node(id).attributes)
-        if (names_equal(attribute.name.as_str(), name))
+        if (names_equal(id, attribute.name.as_str(), name))
+            return Some(attribute.value.as_str());
+    return None();
+}
+
+auto Document::unqualified_attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
+    for (const auto &attribute : node(id).attributes)
+        if (attribute.namespace_uri()->is_empty() && names_equal(id, attribute.name.as_str(), name))
+            return Some(attribute.value.as_str());
+    return None();
+}
+
+auto Document::attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) const -> Option<ref<str>> {
+    for (const auto &attribute : node(id).attributes)
+        if (attribute.namespace_uri() == uri && attribute.local_name() == local_name)
             return Some(attribute.value.as_str());
     return None();
 }
@@ -151,8 +205,13 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
     return id;
 }
 
-auto Document::create_document() -> NodeId {
-    const auto id = append(no_node, {});
+void Document::set_compatibility_mode(NodeId document, CompatibilityMode mode) {
+    if (contains(document) && node(document).kind == NodeKind::Document)
+        nodes_[usize(document)].compatibility = mode;
+}
+
+auto Document::create_document(bool html) -> NodeId {
+    const auto id = append(no_node, { .html_document = html });
     nodes_[usize(id)].document = id;
     return id;
 }
@@ -164,8 +223,21 @@ auto Document::create_document_type(NodeId document, ref<str> name, ref<str> pub
     return append(no_node, rstd::move(node));
 }
 
-auto Document::create_element(ref<str> name, ContentRole role, NodeId document) -> NodeId {
-    return append(no_node, { .kind = NodeKind::Element, .document = document, .name = String::make(name), .role = role });
+auto Document::create_cdata_section(ref<str> text, NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::CDataSection, .document = document, .text = String::make(text) });
+}
+
+auto Document::create_comment(ref<str> text, NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::Comment, .document = document, .text = String::make(text) });
+}
+
+auto Document::create_processing_instruction(ref<str> target, ref<str> data, NodeId document) -> NodeId {
+    return append(no_node, { .kind = NodeKind::ProcessingInstruction, .document = document,
+                             .name = String::make(target), .text = String::make(data) });
+}
+
+auto Document::create_element(ref<str> name, ContentRole role, NodeId document, Namespace ns) -> NodeId {
+    return append(no_node, { .kind = NodeKind::Element, .ns = ns, .document = document, .name = String::make(name), .role = role });
 }
 
 auto Document::create_text(ref<str> text, NodeId document) -> NodeId {
@@ -177,7 +249,7 @@ auto Document::create_fragment(NodeId document) -> NodeId {
 }
 
 auto Document::ensure_template_contents(NodeId id, bool transfer_children) -> NodeId {
-    if (!contains(id) || node(id).name.as_str() != "template"_str || node(id).kind != NodeKind::Element ||
+    if (!contains(id) || !node(id).is_html() || node(id).name.as_str() != "template"_str ||
         node(id).shadow_root != no_node)
         return no_node;
     if (node(id).template_contents == no_node) {
@@ -191,7 +263,7 @@ auto Document::ensure_template_contents(NodeId id, bool transfer_children) -> No
 }
 
 auto Document::attach_shadow(NodeId host, ShadowMode mode) -> Option<NodeId> {
-    if (!contains(host) || node(host).kind != NodeKind::Element || node(host).shadow_root != no_node ||
+    if (!contains(host) || !node(host).is_html() || node(host).shadow_root != no_node ||
         node(host).template_contents != no_node)
         return None();
     const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host, .mode = mode });
@@ -275,11 +347,20 @@ auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool 
     if (kind == NodeKind::Document || (kind == NodeKind::DocumentType && target != NodeKind::Document))
         return Err(InsertionError::Hierarchy);
     const bool fragment = kind == NodeKind::DocumentFragment;
-    if (target == NodeKind::Document && !(fragment && node(child).children.is_empty())) {
-        if (kind == NodeKind::Text || (fragment && (node(child).children.len() != usize(1) ||
-                node(node(child).children[usize()]).kind != NodeKind::Element)))
+    bool element = kind == NodeKind::Element;
+    if (target == NodeKind::Document) {
+        if (node(child).is_text())
             return Err(InsertionError::Hierarchy);
-        const bool doctype = kind == NodeKind::DocumentType;
+        if (fragment) {
+            for (auto id : node(child).children) {
+                if (node(id).is_text() || (element && node(id).kind == NodeKind::Element))
+                    return Err(InsertionError::Hierarchy);
+                element |= node(id).kind == NodeKind::Element;
+            }
+        }
+    }
+    const bool doctype = kind == NodeKind::DocumentType;
+    if (target == NodeKind::Document && (element || doctype)) {
         bool before = true;
         for (auto sibling : node(parent).children) {
             if (sibling == reference) {
@@ -311,7 +392,7 @@ auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, bool 
 
 auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
     if (!contains(parent) || !contains(child) || node(child).kind == NodeKind::Document ||
-        node(parent).kind == NodeKind::Text || node(parent).kind == NodeKind::DocumentType ||
+        node(parent).is_character_data() || node(parent).kind == NodeKind::DocumentType ||
         node(child).kind == NodeKind::DocumentFragment ||
         (node(child).kind == NodeKind::DocumentType && node(parent).kind != NodeKind::Document))
         return false;
@@ -345,7 +426,7 @@ auto Document::remove_child(NodeId parent, NodeId child) -> bool {
 
 auto Document::move_children(NodeId from, NodeId to) -> bool {
     if (!contains(from) || !contains(to) ||
-        node(from).kind == NodeKind::Text || node(to).kind == NodeKind::Text ||
+        node(from).is_character_data() || node(to).is_character_data() ||
         node(from).kind == NodeKind::DocumentType || node(to).kind == NodeKind::DocumentType)
         return false;
     if (host_including_contains(from, to))
@@ -370,8 +451,8 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
     return true;
 }
 
-auto Document::append_element(NodeId parent, ref<str> name, ContentRole role) -> NodeId {
-    return append(parent, { .kind = NodeKind::Element, .name = String::make(name), .role = role });
+auto Document::append_element(NodeId parent, ref<str> name, ContentRole role, Namespace ns) -> NodeId {
+    return append(parent, { .kind = NodeKind::Element, .ns = ns, .name = String::make(name), .role = role });
 }
 
 auto Document::append_text(NodeId parent, ref<str> text) -> NodeId {
@@ -381,7 +462,7 @@ auto Document::append_text(NodeId parent, ref<str> text) -> NodeId {
 }
 
 auto Document::append_text_data(NodeId text, ref<str> value) -> bool {
-    if (usize(text) >= nodes_.len() || node(text).kind != NodeKind::Text)
+    if (usize(text) >= nodes_.len() || !node(text).is_character_data())
         return false;
     nodes_[usize(text)].text.push_str(value);
     update_textarea(node(text).parent);
@@ -390,7 +471,7 @@ auto Document::append_text_data(NodeId text, ref<str> value) -> bool {
 
 void Document::set_text_content(NodeId id, ref<str> text) {
     auto &target = nodes_[usize(id)];
-    if (target.kind == NodeKind::Text) {
+    if (target.is_character_data()) {
         target.text = String::make(text);
         update_textarea(target.parent);
     } else if (target.kind == NodeKind::Element || target.kind == NodeKind::DocumentFragment) {
@@ -406,28 +487,69 @@ void Document::set_text_content(NodeId id, ref<str> text) {
     }
 }
 
-void Document::set_attribute(NodeId node, ref<str> name, ref<str> value) {
-    auto &attributes = nodes_[usize(node)].attributes;
-    for (auto &attribute : attributes)
-        if (names_equal(attribute.name.as_str(), name)) {
-            attribute.value = String::make(value);
-            control_attribute_changed(node, name);
-            return;
-        }
+void Document::set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace ns) {
+    if (ns != Namespace::None)
+        return set_attribute_ns(id, namespace_uri(ns), name, value);
+    auto &attributes = nodes_[usize(id)].attributes;
+    for (auto &attribute : attributes) {
+        if (!names_equal(id, attribute.name.as_str(), name))
+            continue;
+        attribute.value = String::make(value);
+        if (attribute.namespace_uri()->is_empty())
+            control_attribute_changed(id, name);
+        return;
+    }
     attributes.push({ String::make(name), String::make(value) });
-    control_attribute_changed(node, name);
+    control_attribute_changed(id, name);
+}
+
+void Document::set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value) {
+    auto &attributes = nodes_[usize(id)].attributes;
+    const auto ns = namespace_from_uri(uri);
+    Attribute incoming { String::make(name), String::make(value), ns ? *ns : Namespace::None };
+    if (!ns)
+        incoming.custom_uri = Some(Box<String>::make(String::make(uri)));
+    for (auto &attribute : attributes) {
+        if (attribute.namespace_uri() != uri || attribute.local_name() != incoming.local_name())
+            continue;
+        attribute = rstd::move(incoming);
+        if (attribute.namespace_uri()->is_empty())
+            control_attribute_changed(id, attribute.name.as_str());
+        return;
+    }
+    attributes.push(rstd::move(incoming));
+    if (uri->is_empty())
+        control_attribute_changed(id, attributes[attributes.len() - usize(1)].name.as_str());
+}
+
+void Document::erase_attribute(NodeId id, usize index) {
+    auto removed = nodes_[usize(id)].attributes.remove(index);
+    if (!removed.namespace_uri()->is_empty())
+        return;
+    const auto role = node(id).top_layer;
+    const auto name = removed.name.as_str();
+    if ((role == TopLayerKind::Modal && names_equal(id, name, "open"_str)) ||
+        (role == TopLayerKind::Popover && names_equal(id, name, "popover"_str)))
+        set_top_layer(id, TopLayerKind::None);
+    control_attribute_changed(id, name);
 }
 
 auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {
-    auto &attributes = nodes_[usize(id)].attributes;
+    const auto &attributes = node(id).attributes;
     for (usize i {}; i < attributes.len(); ++i) {
-        if (names_equal(attributes[i].name.as_str(), name)) {
-            const auto role = node(id).top_layer;
-            if ((role == TopLayerKind::Modal && names_equal(name, "open"_str)) ||
-                (role == TopLayerKind::Popover && names_equal(name, "popover"_str)))
-                set_top_layer(id, TopLayerKind::None);
-            attributes.remove(i);
-            control_attribute_changed(id, name);
+        if (names_equal(id, attributes[i].name.as_str(), name)) {
+            erase_attribute(id, i);
+            return true;
+        }
+    }
+    return false;
+}
+
+auto Document::remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool {
+    const auto &attributes = node(id).attributes;
+    for (usize i {}; i < attributes.len(); ++i) {
+        if (attributes[i].namespace_uri() == uri && attributes[i].local_name() == local_name) {
+            erase_attribute(id, i);
             return true;
         }
     }
@@ -456,13 +578,13 @@ auto normalized_lines(ref<str> value, bool multiline) -> String {
 
 auto option_text(const Document &tree, NodeId id) -> ref<str> {
     for (auto child : tree.node(id).children)
-        if (tree.node(child).kind == NodeKind::Text)
+        if (tree.node(child).is_text())
             return tree.node(child).text.as_str();
     return ""_str;
 }
 
 auto is_option(const Node &node) -> bool {
-    return node.kind == NodeKind::Element && node.name.as_str() == "option"_str;
+    return node.is_html() && node.name.as_str() == "option"_str;
 }
 } // namespace
 
@@ -486,7 +608,7 @@ auto Document::control_kind(NodeId id) const -> ControlKind {
             return ControlKind::Button;
         return ControlKind::Text;
     }
-    return target.kind == NodeKind::Element && target.name.as_str() == "button"_str ? ControlKind::Button : ControlKind::None;
+    return target.is_html() && target.name.as_str() == "button"_str ? ControlKind::Button : ControlKind::None;
 }
 
 auto Document::control_disabled(NodeId id) const -> bool {
@@ -496,7 +618,7 @@ auto Document::control_disabled(NodeId id) const -> bool {
         return true;
     if (is_option(node(id))) {
         for (auto parent = node(id).parent; parent != no_node; parent = node(parent).parent) {
-            if (node(parent).name.as_str() == "optgroup"_str)
+            if (node(parent).is_html() && node(parent).name.as_str() == "optgroup"_str)
                 return attribute(parent, "disabled"_str).is_some();
             if (node(parent).role == ContentRole::Select)
                 break;
@@ -505,11 +627,11 @@ auto Document::control_disabled(NodeId id) const -> bool {
     }
     for (auto child = id; node(child).parent != no_node; child = node(child).parent) {
         const auto parent = node(child).parent;
-        if (node(parent).name.as_str() != "fieldset"_str || !attribute(parent, "disabled"_str))
+        if (!node(parent).is_html() || node(parent).name.as_str() != "fieldset"_str || !attribute(parent, "disabled"_str))
             continue;
         auto legend = no_node;
         for (auto item : node(parent).children) {
-            if (node(item).name.as_str() == "legend"_str) {
+            if (node(item).is_html() && node(item).name.as_str() == "legend"_str) {
                 legend = item;
                 break;
             }
@@ -530,7 +652,7 @@ void Document::update_textarea(NodeId id) {
         return;
     String text;
     for (auto child : node(id).children)
-        if (node(child).kind == NodeKind::Text)
+        if (node(child).is_text())
             text.push_str(node(child).text.as_str());
     nodes_[usize(id)].text = normalized_lines(text.as_str(), true);
 }
@@ -544,19 +666,19 @@ auto Document::form_owner(NodeId id) const -> NodeId {
         auto cursor = subtree(tree_root(id));
         while (auto candidate = cursor.next()) {
             if (auto name = attribute(*candidate, "id"_str); name && *name == *form)
-                return node(*candidate).name.as_str() == "form"_str ? *candidate : no_node;
+                return node(*candidate).is_html() && node(*candidate).name.as_str() == "form"_str ? *candidate : no_node;
         }
         return no_node;
     }
     for (auto p = node(id).parent; p != no_node; p = node(p).parent)
-        if (node(p).name.as_str() == "form"_str)
+        if (node(p).is_html() && node(p).name.as_str() == "form"_str)
             return p;
     return no_node;
 }
 
 auto Document::form_controls(NodeId form) const -> Vec<NodeId> {
     Vec<NodeId> result;
-    if (!contains(form) || node(form).name.as_str() != "form"_str)
+    if (!contains(form) || !node(form).is_html() || node(form).name.as_str() != "form"_str)
         return result;
     auto cursor = subtree(tree_root(form));
     while (auto item = cursor.next())
@@ -638,7 +760,7 @@ auto Document::option_select(NodeId option) const -> NodeId {
     for (auto parent = node(option).parent; parent != no_node; parent = node(parent).parent) {
         if (node(parent).role == ContentRole::Select)
             return parent;
-        if (is_option(node(parent)) || node(parent).name.as_str() == "datalist"_str)
+        if (is_option(node(parent)) || (node(parent).is_html() && node(parent).name.as_str() == "datalist"_str))
             break;
     }
     return no_node;

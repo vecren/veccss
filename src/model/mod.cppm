@@ -44,6 +44,9 @@ enum class NodeKind { Document,
                       DocumentType,
                       Element,
                       Text,
+                      CDataSection,
+                      Comment,
+                      ProcessingInstruction,
                       DocumentFragment,
                       Vacant };
 enum class InsertionError { Hierarchy, NotFound };
@@ -58,14 +61,26 @@ enum class ContentRole { Normal,
                          TextArea,
                          Select };
 enum class ControlKind { None, Text, Checkbox, Radio, Select, Button, Hidden };
+enum class CompatibilityMode { NoQuirks, LimitedQuirks, Quirks };
+enum class Namespace { None, Html, Svg, MathML, XLink, Xml, Xmlns };
+auto namespace_uri(Namespace ns) -> ref<str>;
+auto namespace_from_uri(ref<str> uri) -> Option<Namespace>;
+
 struct Attribute {
     String name, value;
+    Namespace ns { Namespace::None };
+    Option<Box<String>> custom_uri;
+    auto namespace_uri() const [[clang::lifetimebound]] -> ref<str>;
+    auto local_name() const [[clang::lifetimebound]] -> ref<str>;
 };
 struct DocumentTypeIds {
     String public_id, system_id;
 };
 struct Node {
     NodeKind kind { NodeKind::Document };
+    Namespace ns { Namespace::None };
+    bool html_document {};
+    CompatibilityMode compatibility { CompatibilityMode::NoQuirks };
     NodeId parent { no_node };
     NodeId document {};
     String name, text, hint, link, resource;
@@ -89,6 +104,11 @@ struct Node {
     Option<NodeId> control_selection;
     rstd::uint64_t generation {};
 
+    auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
+    auto is_text() const -> bool { return kind == NodeKind::Text || kind == NodeKind::CDataSection; }
+    auto is_character_data() const -> bool {
+        return is_text() || kind == NodeKind::Comment || kind == NodeKind::ProcessingInstruction;
+    }
     auto public_id() const [[clang::lifetimebound]] -> ref<str>;
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
@@ -108,6 +128,7 @@ class Document {
     rstd::uint64_t radio_revision_ {};
     void update_textarea(NodeId id);
     void control_attribute_changed(NodeId id, ref<str> name);
+    void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
     void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
@@ -128,7 +149,11 @@ class Document {
     auto release_detached(slice<NodeId> roots) -> usize;
     auto node(NodeId id) const [[clang::lifetimebound]] -> const Node & { return nodes_[usize(id)]; }
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
+    auto names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool;
+    auto matches_name(NodeId id, ref<str> name) const -> bool;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto unqualified_attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Preorder including the start node. Structural changes invalidate the cursor.
     auto subtree(NodeId start, bool include_templates = false) const [[clang::lifetimebound]] -> TreeCursor;
     auto shadow_including_subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
@@ -140,10 +165,17 @@ class Document {
     auto set_top_layer(NodeId id, TopLayerKind kind) -> bool;
 
     // All documents in this arena share node identities, including after adoption.
-    auto create_document() -> NodeId;
+    auto create_document(bool html = true) -> NodeId;
+    auto compatibility_mode(NodeId id) const -> CompatibilityMode { return node(node(id).document).compatibility; }
+    void set_compatibility_mode(NodeId document, CompatibilityMode mode);
+    auto is_html_document(NodeId id) const -> bool { return node(node(id).document).html_document; }
     auto create_document_type(NodeId document, ref<str> name, ref<str> public_id = ""_str,
                               ref<str> system_id = ""_str) -> NodeId;
-    auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0) -> NodeId;
+    auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0,
+                        Namespace ns = Namespace::Html) -> NodeId;
+    auto create_cdata_section(ref<str> text, NodeId document = 0) -> NodeId;
+    auto create_comment(ref<str> text, NodeId document = 0) -> NodeId;
+    auto create_processing_instruction(ref<str> target, ref<str> data, NodeId document = 0) -> NodeId;
     auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_fragment(NodeId document = 0) -> NodeId;
     auto ensure_template_contents(NodeId id, bool transfer_children = false) -> NodeId;
@@ -155,12 +187,14 @@ class Document {
     auto append_child(NodeId parent, NodeId child) -> bool;
     auto remove_child(NodeId parent, NodeId child) -> bool;
     auto move_children(NodeId from, NodeId to) -> bool;
-    auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal) -> NodeId;
+    auto append_element(NodeId parent, ref<str> name, ContentRole role = ContentRole::Normal, Namespace ns = Namespace::Html) -> NodeId;
     auto append_text(NodeId parent, ref<str> text) -> NodeId;
     auto append_text_data(NodeId text, ref<str> value) -> bool;
     void set_text_content(NodeId node, ref<str> text);
-    void set_attribute(NodeId node, ref<str> name, ref<str> value);
+    void set_attribute(NodeId node, ref<str> name, ref<str> value, Namespace ns = Namespace::None);
     auto remove_attribute(NodeId node, ref<str> name) -> bool;
+    void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
+    auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
     auto form_owner(NodeId id) const -> NodeId;
     auto form_controls(NodeId form) const -> Vec<NodeId>;

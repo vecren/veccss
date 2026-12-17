@@ -137,6 +137,9 @@ auto character_reference(const TextInput &input, Cursor<u8> &cursor, bool attrib
 enum class DecodeMode { Text,
                         Rcdata,
                         Attribute,
+                        Cdata,
+                        Foreign,
+                        ForeignCdata,
                         Raw };
 
 auto decode(ref<str> text, DecodeMode mode = DecodeMode::Text) -> String {
@@ -147,7 +150,7 @@ auto decode(ref<str> text, DecodeMode mode = DecodeMode::Text) -> String {
     while (auto byte = cursor.take()) {
         const auto first = cursor.position() - usize(1);
         const auto c = byte->get().to_primitive();
-        if (c == '&' && mode != DecodeMode::Raw) {
+        if (c == '&' && mode != DecodeMode::Raw && mode != DecodeMode::Cdata && mode != DecodeMode::ForeignCdata) {
             const auto after_ampersand = cursor.checkpoint();
             if (auto value = character_reference(input, cursor, mode == DecodeMode::Attribute)) {
                 result.push_str(input.text({ copied, first }).unwrap());
@@ -158,9 +161,9 @@ auto decode(ref<str> text, DecodeMode mode = DecodeMode::Text) -> String {
             } else {
                 cursor.rewind(after_ampersand);
             }
-        } else if (c == 0 || c == '\r') {
+        } else if (c == '\r' || (c == 0 && mode != DecodeMode::Foreign && mode != DecodeMode::ForeignCdata)) {
             result.push_str(input.text({ copied, first }).unwrap());
-            if (c != 0 || mode != DecodeMode::Text)
+            if (c != 0 || (mode != DecodeMode::Text && mode != DecodeMode::Cdata))
                 result.push(c == 0 ? char32_t(0xfffd) : char32_t('\n'));
             if (c == '\r')
                 (void)consume_literal(cursor, "\n"_str);
@@ -247,37 +250,90 @@ auto Tokenizer::read_doctype() -> Token {
     const auto has_public = starts("public"_str, {}, true);
     if (has_public || starts("system"_str, {}, true)) {
         (void)cursor_.advance(usize(6));
-        if (!has_public || identifier(token.public_id))
-            (void)identifier(token.system_id);
+        if (has_public && !identifier(token.public_id)) {
+            token.force_quirks = true;
+        } else {
+            skip_space(cursor_);
+            if (!has_public || peek(cursor_) != '>')
+                token.force_quirks = !identifier(token.system_id);
+        }
+    } else if (peek(cursor_) != '>') {
+        token.force_quirks = true;
     }
     (void)consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    if (cursor_.is_eof())
+        token.force_quirks = true;
     (void)cursor_.take();
     return token;
 }
 
-void Tokenizer::skip_declaration() {
-    if (consume_literal(cursor_, "<!--"_str)) {
-        while (!cursor_.is_eof() && !consume_literal(cursor_, "-->"_str))
-            (void)cursor_.take();
-        return;
+auto Tokenizer::read_bogus_comment() -> Token {
+    const auto data = consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    (void)cursor_.take();
+    return { TokenKind::Comment, decode(input_.text(data).unwrap(), DecodeMode::Raw) };
+}
+
+auto Tokenizer::read_comment() -> Token {
+    if (consume_literal(cursor_, ">"_str) || consume_literal(cursor_, "->"_str))
+        return { TokenKind::Comment };
+    const auto start = cursor_.checkpoint();
+    while (!cursor_.is_eof() && !starts("-->"_str) && !starts("--!>"_str))
+        (void)cursor_.take();
+    auto data = input_.text(cursor_.span_from(start)).unwrap();
+    if (cursor_.is_eof()) {
+        for (auto pending : { "--!"_str, "--"_str, "-"_str })
+            if (auto text = data->strip_suffix(pending)) {
+                data = *text;
+                break;
+            }
+    } else {
+        (void)cursor_.advance(usize(starts("-->"_str) ? 3 : 4));
     }
-    (void)cursor_.advance(usize(2));
-    unsigned quote {}, subset {};
-    while (auto byte = cursor_.take()) {
-        const auto c = byte->get().to_primitive();
-        if (quote) {
-            if (c == quote)
-                quote = 0;
-        } else if (c == '\'' || c == '"') {
-            quote = c;
-        } else if (c == '[') {
-            ++subset;
-        } else if (c == ']' && subset) {
-            --subset;
-        } else if (c == '>' && !subset) {
-            return;
-        }
-    }
+    return { TokenKind::Comment, decode(data, DecodeMode::Raw) };
+}
+
+auto Tokenizer::read_processing_instruction() -> Token {
+    const auto start = cursor_.checkpoint();
+    (void)cursor_.take();
+    auto bogus = [&] {
+        cursor_.rewind(start);
+        return read_bogus_comment();
+    };
+    if (cursor_.is_eof())
+        return { TokenKind::Eof };
+    if (peek(cursor_) != '_' && !letter(peek(cursor_)))
+        return bogus();
+    const auto target = consume_while(cursor_, [](u8 byte) {
+        const auto c = byte.to_primitive();
+        return c == '-' || c == '_' || letter(c) || digit(c);
+    });
+    if (cursor_.is_eof())
+        return { TokenKind::Eof };
+    const auto delimiter = peek(cursor_);
+    if (!white(delimiter) && delimiter != '>' && delimiter != '?')
+        return bogus();
+    const auto raw_name = input_.text(target).unwrap();
+    const auto normalized = name(raw_name);
+    if (normalized.as_str() == "xml"_str || normalized.as_str() == "xml-stylesheet"_str)
+        return bogus();
+    skip_space(cursor_);
+    const auto span = consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    if (cursor_.is_eof())
+        return { TokenKind::Eof };
+    (void)cursor_.take();
+    const auto data = input_.text(span).unwrap();
+    Token token { TokenKind::ProcessingInstruction, decode(data->strip_suffix("?"_str).unwrap_or(data), DecodeMode::Raw) };
+    token.target = String::make(raw_name);
+    return token;
+}
+
+auto Tokenizer::read_cdata(bool replace_null) -> Token {
+    const auto start = cursor_.checkpoint();
+    while (!cursor_.is_eof() && !starts("]]>"_str))
+        (void)cursor_.take();
+    const auto data = input_.text(cursor_.span_from(start)).unwrap();
+    (void)consume_literal(cursor_, "]]>"_str);
+    return { TokenKind::Text, decode(data, replace_null ? DecodeMode::ForeignCdata : DecodeMode::Cdata) };
 }
 
 auto Tokenizer::read_tag() -> Result<Option<Token>, Error> {
@@ -297,8 +353,13 @@ auto Tokenizer::read_tag() -> Result<Option<Token>, Error> {
             return Ok(Some(rstd::move(token)));
         if (cursor_.is_eof())
             break;
-        if (consume_literal(cursor_, "/"_str))
+        if (consume_literal(cursor_, "/"_str)) {
+            if (consume_literal(cursor_, ">"_str)) {
+                token.self_closing = true;
+                return Ok(Some(rstd::move(token)));
+            }
             continue;
+        }
         const auto start = cursor_.checkpoint();
         (void)cursor_.take();
         (void)consume_while(cursor_, [](u8 c) { return name_byte(c) && c != u8('='); });
@@ -323,11 +384,11 @@ auto Tokenizer::read_tag() -> Result<Option<Token>, Error> {
     return Ok(Some(Token { TokenKind::Eof }));
 }
 
-auto Tokenizer::read_text() -> Token {
+auto Tokenizer::read_text(bool foreign) -> Token {
     const auto start = cursor_.checkpoint();
     auto decoding = DecodeMode::Raw;
     if (mode_ == TextMode::Data) {
-        decoding = DecodeMode::Text;
+        decoding = foreign ? DecodeMode::Foreign : DecodeMode::Text;
         (void)cursor_.take();
         (void)consume_until(cursor_, [](u8 byte) { return byte == u8('<'); });
     } else if (end_tag_.as_str() == "script"_str) {
@@ -359,7 +420,7 @@ auto Tokenizer::read_text() -> Token {
     return { TokenKind::Text, decode(content, decoding) };
 }
 
-auto Tokenizer::next() -> Result<Token, Error> {
+auto Tokenizer::next(ForeignMode mode) -> Result<Token, Error> {
     while (!cursor_.is_eof()) {
         if (mode_ != TextMode::Data) {
             if (!at_text_end())
@@ -377,9 +438,23 @@ auto Tokenizer::next() -> Result<Token, Error> {
             const auto following = peek(cursor_, usize(1));
             if (following == '!' && starts("<!doctype"_str, {}, true))
                 return Ok(read_doctype());
-            if (following == '!' || following == '?') {
-                skip_declaration();
-                continue;
+            if (following == '!') {
+                (void)cursor_.advance(usize(2));
+                if (consume_literal(cursor_, "--"_str))
+                    return Ok(read_comment());
+                if (mode != ForeignMode::Html && consume_literal(cursor_, "[CDATA["_str))
+                    return Ok(read_cdata(mode == ForeignMode::Foreign));
+                return Ok(read_bogus_comment());
+            }
+            if (following == '?') {
+                (void)cursor_.take();
+                return Ok(read_processing_instruction());
+            }
+            if (following == '/' && cursor_.remaining() > usize(2) && !letter(peek(cursor_, usize(2)))) {
+                (void)cursor_.advance(usize(2));
+                if (consume_literal(cursor_, ">"_str))
+                    continue;
+                return Ok(read_bogus_comment());
             }
             auto tag = read_tag();
             if (tag.is_err())
@@ -387,7 +462,7 @@ auto Tokenizer::next() -> Result<Token, Error> {
             if (tag->is_some())
                 return Ok(rstd::move(tag).unwrap().unwrap());
         }
-        return Ok(read_text());
+        return Ok(read_text(mode == ForeignMode::Foreign));
     }
     return Ok(Token { TokenKind::Eof });
 }

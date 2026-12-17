@@ -49,6 +49,7 @@ enum class Match { Tag,
                    Substring,
                    FirstChild,
                    LastChild,
+                   Empty,
                    Modal,
                    PopoverOpen,
                    Checked,
@@ -184,6 +185,8 @@ auto parse_selector(Tokenizer &cursor, bool nested = false) -> Option<Selector> 
                     compound.conditions.push({ Match::FirstChild });
                 else if (same_keyword(word, "last-child"_str))
                     compound.conditions.push({ Match::LastChild });
+                else if (same_keyword(word, "empty"_str))
+                    compound.conditions.push({ Match::Empty });
                 else if (same_keyword(word, "modal"_str))
                     compound.conditions.push({ Match::Modal });
                 else if (same_keyword(word, "popover-open"_str))
@@ -279,29 +282,29 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
     const auto wanted = condition.value.as_str();
     switch (condition.match) {
     case Match::Tag:
-        return doc.names_equal(node.name.as_str(), name);
+        return doc.matches_name(id, name);
     case Match::Class:
-        if (auto set = doc.attribute(id, "class"_str))
+        if (auto set = doc.unqualified_attribute(id, "class"_str))
             return includes_word(*set, name);
         return false;
     case Match::Id:
-        if (auto value = doc.attribute(id, "id"_str))
+        if (auto value = doc.unqualified_attribute(id, "id"_str))
             return *value == name;
         return false;
     case Match::Attribute:
-        return doc.attribute(id, name).is_some();
+        return doc.unqualified_attribute(id, name).is_some();
     case Match::Exact:
-        if (auto value = doc.attribute(id, name))
+        if (auto value = doc.unqualified_attribute(id, name))
             return *value == wanted;
         return false;
     case Match::Includes:
-        if (auto value = doc.attribute(id, name))
+        if (auto value = doc.unqualified_attribute(id, name))
             return includes_word(*value, wanted);
         return false;
     case Match::Prefix:
     case Match::Suffix:
     case Match::Substring: {
-        const auto value = doc.attribute(id, name);
+        const auto value = doc.unqualified_attribute(id, name);
         if (!value || wanted->is_empty())
             return false;
         if (condition.match == Match::Prefix)
@@ -311,7 +314,7 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         return (*value)->contains(wanted);
     }
     case Match::Dash:
-        if (auto value = doc.attribute(id, name)) {
+        if (auto value = doc.unqualified_attribute(id, name)) {
             if (*value == wanted)
                 return true;
             return (*value)->len() > wanted->len() && byte_at(*value, wanted->len()) == '-' &&
@@ -322,6 +325,13 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         return node.parent == no_node || edge_child(doc, node.parent, false) == id;
     case Match::LastChild:
         return node.parent == no_node || edge_child(doc, node.parent, true) == id;
+    case Match::Empty:
+        for (auto child : node.children) {
+            const auto &item = doc.node(child);
+            if (item.kind == NodeKind::Element || (item.is_text() && !item.text.is_empty()))
+                return false;
+        }
+        return true;
     case Match::Modal:
         return node.top_layer == TopLayerKind::Modal;
     case Match::PopoverOpen:
@@ -334,12 +344,14 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         return false;
     case Match::Disabled:
     case Match::Enabled:
+        if (!node.is_html())
+            return false;
         if (doc.control_kind(id) == ControlKind::None && node.name.as_str() != "option"_str &&
             node.name.as_str() != "optgroup"_str && node.name.as_str() != "fieldset"_str)
             return false;
         return doc.control_disabled(id) == (condition.match == Match::Disabled);
     case Match::Root:
-        return node.parent == doc.root() && edge_child(doc, node.parent, false) == id;
+        return node.parent != no_node && doc.node(node.parent).kind == NodeKind::Document;
     case Match::Link:
         return !node.link.is_empty();
     }
@@ -434,6 +446,8 @@ enum class Property {
     ObjectFit,
     ObjectPosition,
     ImageRendering,
+    Contain,
+    BackgroundOrigin,
     BackgroundImage,
     BackgroundRepeat,
     BackgroundPosition,
@@ -533,6 +547,8 @@ constexpr Keyword<Property> properties[] {
     { "object-fit"_str, P::ObjectFit },
     { "object-position"_str, P::ObjectPosition },
     { "image-rendering"_str, P::ImageRendering },
+    { "contain"_str, P::Contain },
+    { "background-origin"_str, P::BackgroundOrigin },
     { "background-image"_str, P::BackgroundImage },
     { "background-repeat"_str, P::BackgroundRepeat },
     { "background-position"_str, P::BackgroundPosition },
@@ -660,6 +676,11 @@ constexpr Keyword<ImageRendering> image_renderings[] {
     { "crisp-edges"_str, ImageRendering::CrispEdges },
     { "pixelated"_str, ImageRendering::Pixelated },
 };
+constexpr Keyword<BackgroundOrigin> background_origins[] {
+    { "border-box"_str, BackgroundOrigin::BorderBox },
+    { "padding-box"_str, BackgroundOrigin::PaddingBox },
+    { "content-box"_str, BackgroundOrigin::ContentBox },
+};
 constexpr Keyword<BackgroundRepeat> background_repeats[] {
     { "repeat"_str, BackgroundRepeat::Repeat },
     { "repeat-x"_str, BackgroundRepeat::RepeatX },
@@ -710,6 +731,7 @@ constexpr Keyword<BorderStyle> border_styles[] {
     { "hidden"_str, BorderStyle::None },
     { "solid"_str, BorderStyle::Solid },
     { "dashed"_str, BorderStyle::Dashed },
+    { "dotted"_str, BorderStyle::Dotted },
 };
 constexpr Keyword<Scalar> font_sizes[] {
     { "xx-small"_str, 9 },
@@ -953,10 +975,6 @@ auto url(Tokenizer &cursor) -> Option<String> {
         return None();
     return source;
 }
-struct BackgroundImage {
-    String source;
-    Option<rstd::sync::Arc<LinearGradient>> gradient;
-};
 auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
     LinearGradient gradient;
     auto component = trim(cursor.read_components(",)"_str));
@@ -1017,6 +1035,14 @@ auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
         previous = i;
     }
     return Some(rstd::move(gradient));
+}
+
+auto copy_images(slice<BackgroundImage> source) -> Vec<BackgroundImage> {
+    Vec<BackgroundImage> result;
+    result.reserve(source.len());
+    for (const auto &image : source)
+        result.push(image.clone());
+    return result;
 }
 
 auto background_image(ref<str> value) -> Option<BackgroundImage> {
@@ -1171,8 +1197,26 @@ auto valid(Property property, ref<str> value) -> bool {
         return object_position(value).is_some();
     case P::ImageRendering:
         return lookup(value, image_renderings).is_some();
+    case P::Contain: {
+        if (same_keyword(value, "none"_str) || same_keyword(value, "strict"_str) || same_keyword(value, "content"_str))
+            return true;
+        constexpr Keyword<unsigned> types[] {
+            { "size"_str, 1 }, { "inline-size"_str, 1 }, { "layout"_str, 2 }, { "style"_str, 4 }, { "paint"_str, 8 },
+        };
+        Tokenizer cursor { value };
+        unsigned mask {};
+        while (cursor.skip_space(), !cursor.end()) {
+            const auto bit = lookup(cursor.read_components(""_str, true), types);
+            if (!bit || (mask & *bit))
+                return false;
+            mask |= *bit;
+        }
+        return mask != 0;
+    }
+    case P::BackgroundOrigin:
+        return lookup(value, background_origins).is_some();
     case P::BackgroundImage:
-        return background_image(value).is_some();
+        return false;
     case P::BackgroundRepeat:
         return lookup(value, background_repeats).is_some();
     case P::BackgroundPosition:
@@ -1260,7 +1304,7 @@ struct Declaration {
     AspectRatio ratio;
     bool quoted {};
     String name;
-    Option<rstd::sync::Arc<LinearGradient>> gradient;
+    Vec<BackgroundImage> images;
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);
@@ -1383,9 +1427,16 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (size_sum(value, result.terms))
             output.push(rstd::move(result));
     } else if (property == P::BackgroundImage) {
-        if (auto image = background_image(value))
-            output.push({ .property = property, .value = rstd::move(image->source), .important = important,
-                          .resolved = Resolution::Specified, .gradient = rstd::move(image->gradient) });
+        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+        Tokenizer cursor { value };
+        do {
+            auto image = background_image(trim(cursor.read_components(","_str)));
+            if (!image)
+                return;
+            result.images.push(image.unwrap());
+        } while (cursor.take(','));
+        if (cursor.end())
+            output.push(rstd::move(result));
     } else if (property == P::Content && !value->is_empty() && (byte_at(value, {}) == '"' || byte_at(value, {}) == '\'')) {
         Tokenizer cursor { value };
         auto string = cursor.quoted();
@@ -1555,12 +1606,13 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
     if (resolution(value) != Resolution::Specified) {
         declare(output, P::Background, value, important);
         declare(output, P::BackgroundImage, value, important);
+        declare(output, P::BackgroundOrigin, value, important);
         declare(output, P::BackgroundPosition, value, important);
         declare(output, P::BackgroundSize, value, important);
         declare(output, P::BackgroundRepeat, value, important);
         return;
     }
-    Option<ref<str>> color, repeat;
+    Option<ref<str>> color, repeat, origin;
     Option<BackgroundImage> image;
     String position, size;
     Tokenizer cursor { value };
@@ -1577,6 +1629,8 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
             return;
         if (!repeat && lookup(word, background_repeats))
             repeat = Some(ref<str>(word));
+        else if (!origin && lookup(word, background_origins))
+            origin = Some(ref<str>(word));
         else if (auto url = background_image(word)) {
             if (image)
                 return;
@@ -1592,12 +1646,13 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
     }
     if ((!position.is_empty() && !object_position(position.as_str(), true)) ||
         (after_slash && !background_size(size.as_str())) ||
-        (!repeat && !image && !color && position.is_empty()))
+        (!repeat && !image && !origin && !color && position.is_empty()))
         return;
     declare(output, P::Background, color ? *color : "transparent"_str, important);
-    auto background = rstd::move(image).unwrap_or(BackgroundImage {});
-    output.push({ .property = P::BackgroundImage, .value = rstd::move(background.source), .important = important,
-                  .resolved = Resolution::Specified, .gradient = rstd::move(background.gradient) });
+    Declaration images { .property = P::BackgroundImage, .important = important, .resolved = Resolution::Specified };
+    images.images.push(rstd::move(image).unwrap_or(BackgroundImage {}));
+    output.push(rstd::move(images));
+    declare(output, P::BackgroundOrigin, origin ? *origin : "padding-box"_str, important);
     declare(output, P::BackgroundRepeat, repeat ? *repeat : "repeat"_str, important);
     declare(output, P::BackgroundPosition, position.is_empty() ? "0% 0%"_str : position.as_str(), important);
     declare(output, P::BackgroundSize, size.is_empty() ? "auto"_str : size.as_str(), important);
@@ -1827,7 +1882,70 @@ auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
     return true;
 }
 
-void read_rules(Vec<Rule> &rules, ref<str> source, MediaQuery query, unsigned depth, Vec<String> *imports = nullptr) {
+auto font_sources(ref<str> value) -> Vec<String> {
+    Tokenizer list { value };
+    Vec<String> sources;
+    do {
+        Tokenizer entry { trim(list.read_components(","_str)) };
+        auto source = url(entry);
+        if (!source || source->is_empty())
+            continue;
+        entry.skip_space();
+        if (!entry.end()) {
+            auto fn = entry.identifier();
+            if (!fn || !same_keyword(fn->as_str(), "format"_str) || !entry.take('('))
+                continue;
+            entry.skip_space();
+            auto format = entry.peek() == '"' || entry.peek() == '\'' ? entry.quoted() : entry.identifier();
+            entry.skip_space();
+            if (!format || !entry.take(')') || !entry.end())
+                continue;
+        }
+        sources.push(source.unwrap());
+    } while (list.take(','));
+    return sources;
+}
+
+auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
+    FontFace face { .media = media };
+    Tokenizer cursor { content };
+    while (cursor.skip_space(), !cursor.end()) {
+        auto name = cursor.identifier();
+        cursor.skip_space();
+        if (!name || !cursor.take(':')) {
+            cursor.read_components(";"_str);
+            cursor.take(';');
+            continue;
+        }
+        const auto value = trim(cursor.read_components(";"_str));
+        cursor.take(';');
+        if (same_keyword(name->as_str(), "font-family"_str)) {
+            if (auto parsed = family(value))
+                face.descriptor.family = parsed.unwrap();
+        } else if (same_keyword(name->as_str(), "src"_str)) {
+            auto sources = font_sources(value);
+            if (!sources.is_empty())
+                face.sources = rstd::move(sources);
+        } else if (same_keyword(name->as_str(), "font-weight"_str)) {
+            if (same_keyword(value, "bold"_str))
+                face.descriptor.weight = 700;
+            else if (same_keyword(value, "normal"_str))
+                face.descriptor.weight = 400;
+            else if (auto weight = sequential_weight(value))
+                face.descriptor.weight = *weight;
+        } else if (same_keyword(name->as_str(), "font-style"_str)) {
+            if (same_keyword(value, "normal"_str))
+                face.descriptor.italic = false;
+            else if (same_keyword(value, "italic"_str) || same_keyword(value, "oblique"_str))
+                face.descriptor.italic = true;
+        }
+    }
+    if (face.descriptor.family.is_empty() || face.sources.is_empty())
+        return None();
+    return Some(rstd::move(face));
+}
+
+void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQuery query, unsigned depth, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
     while (cursor.skip_space(), !cursor.end()) {
         const auto prelude = cursor.read_components("{;}"_str);
@@ -1847,7 +1965,12 @@ void read_rules(Vec<Rule> &rules, ref<str> source, MediaQuery query, unsigned de
             auto name = condition.identifier();
             if (depth < 16 && name && same_keyword(name->as_str(), "media"_str)) {
                 if (auto nested = media_conditions(condition, query))
-                    read_rules(rules, content, *nested, depth + 1);
+                    read_rules(rules, faces, content, *nested, depth + 1);
+            } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
+                condition.skip_space();
+                if (condition.end())
+                    if (auto face = read_font_face(content, query))
+                        faces.push(face.unwrap());
             }
             continue;
         }
@@ -1864,10 +1987,10 @@ void read_rules(Vec<Rule> &rules, ref<str> source, MediaQuery query, unsigned de
     }
 }
 
-auto parse_rules(ref<str> source, Vec<String> &imports) -> Vec<Rule> {
+auto parse_rules(ref<str> source, Vec<String> &imports, Vec<FontFace> &faces) -> Vec<Rule> {
     const auto normalized = css::without_comments(source);
     Vec<Rule> rules;
-    read_rules(rules, normalized ? normalized->as_str() : source, {}, 0, &imports);
+    read_rules(rules, faces, normalized ? normalized->as_str() : source, {}, 0, &imports);
     return rules;
 }
 
@@ -2115,9 +2238,14 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::ImageRendering:
         style.image_rendering = other.image_rendering;
         break;
+    case P::Contain:
+        style.contained = other.contained;
+        break;
+    case P::BackgroundOrigin:
+        style.background_origin = other.background_origin;
+        break;
     case P::BackgroundImage:
-        style.background_image = other.background_image.clone();
-        style.background_gradient = other.background_gradient.clone();
+        style.background_images = copy_images(other.background_images.as_slice());
         break;
     case P::BackgroundPosition:
         style.background_position = other.background_position;
@@ -2389,10 +2517,14 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::ImageRendering:
         style.image_rendering = lookup(value, image_renderings).unwrap();
         break;
+    case P::Contain:
+        style.contained = !same_keyword(value, "none"_str);
+        break;
+    case P::BackgroundOrigin:
+        style.background_origin = lookup(value, background_origins).unwrap();
+        break;
     case P::BackgroundImage:
-        style.background_gradient = declaration.gradient.clone();
-        if (!style.background_gradient)
-            style.background_image = String::make(value);
+        style.background_images = copy_images(declaration.images.as_slice());
         break;
     case P::BackgroundRepeat:
         style.background_repeat = lookup(value, background_repeats).unwrap();
@@ -2547,10 +2679,26 @@ auto parse_color(ref<str> value, Color current) -> Option<Color> {
     return resolved_color(value, current, current);
 }
 
+auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned> {
+    if (family.len() != name->len())
+        return None();
+    for (usize i {}; i < family.len(); ++i)
+        if (lower(byte_at(family.as_str(), i)) != lower(byte_at(name, i)))
+            return None();
+    const auto diff = weight >= requested ? weight - requested : requested - weight;
+    unsigned order {};
+    if (requested >= 400 && requested <= 500)
+        order = weight > 500 ? 2 : unsigned(weight < requested);
+    else
+        order = unsigned(requested < 400 ? weight > requested : weight < requested);
+    return Some((italic == slanted ? 0u : 3000u) + order * 1000 + diff);
+}
+
 struct StyleSheet::State {
     StyleOrigin origin;
     Vec<Rule> rules;
     Vec<String> imports;
+    Vec<FontFace> faces;
 };
 
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
@@ -2558,6 +2706,7 @@ StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
 auto StyleSheet::imports() const -> slice<String> { return state_->imports.as_slice(); }
+auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->faces.as_slice(); }
 auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
     StyleSheet result(state_.clone());
     result.scope_ = root;
@@ -2566,19 +2715,26 @@ auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
 
 auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url) -> Result<StyleSheet, Error> {
     Vec<String> imports;
-    auto rules = parse_rules(css, imports);
+    Vec<FontFace> faces;
+    auto rules = parse_rules(css, imports, faces);
     if (resolve_url) {
         auto resolve = *resolve_url;
         for (auto &source : imports)
             source = (*resolve)(source.as_str()).unwrap_or(String {});
         imports.retain([](const String &source) { return !source.is_empty(); });
+        for (auto &face : faces) {
+            for (auto &source : face.sources)
+                source = (*resolve)(source.as_str()).unwrap_or(String {});
+            face.sources.retain([](const String &source) { return !source.is_empty(); });
+        }
+        faces.retain([](const FontFace &face) { return !face.sources.is_empty(); });
         for (auto &rule : rules)
             for (auto &declaration : rule.declarations)
-                if (declaration.property == P::BackgroundImage && declaration.name.is_empty() && !declaration.gradient &&
-                    declaration.resolved == Resolution::Specified && !declaration.value.is_empty())
-                    declaration.value = (*resolve)(declaration.value.as_str()).unwrap_or(String {});
+                for (auto &image : declaration.images)
+                    if (image.has_url())
+                        image.source = (*resolve)(image.source.as_str()).unwrap_or(String {});
     }
-    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { origin, rstd::move(rules), rstd::move(imports) })));
+    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { origin, rstd::move(rules), rstd::move(imports), rstd::move(faces) })));
 }
 
 namespace {
@@ -2644,21 +2800,9 @@ auto property_name(Property property) -> ref<str> {
     return ""_str;
 }
 
-void serialize_value(String &result, const Declaration &declaration) {
-    const bool url = declaration.property == P::BackgroundImage && declaration.name.is_empty() && !declaration.gradient &&
-                     declaration.resolved == Resolution::Specified;
-    if (url && declaration.value.is_empty()) {
-        result.push_str("none"_str);
-        return;
-    }
-    if (!url && !declaration.quoted) {
-        result.push_str(declaration.value.as_str());
-        return;
-    }
-    if (url)
-        result.push_str("url("_str);
+void serialize_quoted(String &result, ref<str> value) {
     result.push_ascii('"');
-    auto chars = declaration.value.as_str()->chars();
+    auto chars = value->chars();
     while (auto item = chars.next()) {
         const auto ch = item->to_primitive();
         if (ch == '\n' || ch == '\r' || ch == '\f') {
@@ -2670,8 +2814,24 @@ void serialize_value(String &result, const Declaration &declaration) {
         result.push(char32_t(ch));
     }
     result.push_ascii('"');
-    if (url)
-        result.push_ascii(')');
+}
+
+void serialize_value(String &result, const Declaration &declaration) {
+    if (declaration.quoted)
+        return serialize_quoted(result, declaration.value.as_str());
+    if (declaration.images.is_empty())
+        return result.push_str(declaration.value.as_str());
+    for (usize i {}; i < declaration.images.len(); ++i) {
+        if (i != usize())
+            result.push_str(", "_str);
+        const auto &image = declaration.images[i];
+        if (image.has_url()) {
+            result.push_str("url("_str);
+            serialize_quoted(result, image.source.as_str());
+            result.push_ascii(')');
+        } else
+            result.push_str(image.gradient ? image.source.as_str() : "none"_str);
+    }
 }
 } // namespace
 
@@ -2866,7 +3026,7 @@ struct StyleCache::State {
     IndexMap tags, classes, ids;
     Bucket universal;
     unsigned adjacent {};
-    bool first_child {}, last_child {};
+    bool first_child {}, last_child {}, empty_selector {};
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
     Vec<Flags> flags;
@@ -2881,7 +3041,7 @@ struct StyleCache::State {
         if (inline_styles.len() <= usize(id))
             inline_styles.resize_with(usize(id) + usize(1), [] { return None<StyleDeclaration>(); });
         auto &cached = inline_styles[usize(id)];
-        const auto source = document.attribute(id, "style"_str).unwrap_or(""_str);
+        const auto source = document.unqualified_attribute(id, "style"_str).unwrap_or(""_str);
         if (!cached || cached->state_->source.as_str() != source)
             cached = Some(StyleDeclaration(source));
         return *cached;
@@ -2914,6 +3074,7 @@ struct StyleCache::State {
                 for (const auto &condition : conditions) {
                     first_child |= condition.match == Match::FirstChild;
                     last_child |= condition.match == Match::LastChild;
+                    empty_selector |= condition.match == Match::Empty;
                 }
             };
             track_edges(part.conditions);
@@ -2954,7 +3115,7 @@ struct StyleCache::State {
         sources.clear();
         scopes.clear();
         adjacent = 0;
-        first_child = last_child = false;
+        first_child = last_child = empty_selector = false;
         usize order {};
         for (const auto &sheet : sheets) {
             sources.push(sheet.state_.clone());
@@ -2999,9 +3160,9 @@ struct StyleCache::State {
                 break;
             }
         lookup(tags, normalized.is_empty() ? name.as_str() : normalized.as_str());
-        if (auto identifier = document.attribute(id, "id"_str))
+        if (auto identifier = document.unqualified_attribute(id, "id"_str))
             lookup(ids, *identifier);
-        if (auto names = document.attribute(id, "class"_str))
+        if (auto names = document.unqualified_attribute(id, "class"_str))
             any_word(*names, [&](ref<str> word) {
                 lookup(classes, word);
                 return false;
@@ -3114,7 +3275,7 @@ struct StyleCache::State {
                 hints = inline_declarations(node.hint.as_str());
                 offer(cascade, hints, 1);
             }
-            if (document.attribute(id, "style"_str))
+            if (document.unqualified_attribute(id, "style"_str))
                 offer(cascade, inline_style(document, id).state_->entries, 2, {}, true);
             else if (usize(id) < inline_styles.len())
                 inline_styles[usize(id)] = None();
@@ -3193,9 +3354,9 @@ struct StyleCache::State {
             style.border_width.left = {};
         if (node.kind == NodeKind::Document)
             style.display = Display::Block;
-        else if (node.kind == NodeKind::DocumentType)
+        else if (node.kind == NodeKind::DocumentType || (node.is_character_data() && !node.is_text()))
             style.display = Display::None;
-        else if (node.kind == NodeKind::Text)
+        else if (node.is_text())
             style.vertical_align = parent.vertical_align;
         else if (style.display == Display::Inline && (out_of_flow(style.position) ||
                      style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
@@ -3235,7 +3396,7 @@ struct StyleCache::State {
                                info.generation != node.generation;
             if (compare && added) {
                 invalidate(id);
-                info.new_text = node.kind == NodeKind::Text;
+                info.new_text = node.is_text();
             }
             if (node.kind == NodeKind::Element) {
                 const bool edge_changed = (first_child && (info.previous == no_node) != (previous == no_node)) ||
@@ -3274,7 +3435,7 @@ struct StyleCache::State {
         for (auto parent : groups_changed) {
             if (!document.contains(parent))
                 continue;
-            if (parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str)
+            if (empty_selector || parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str)
                 invalidate(parent);
             for (auto p = parent; p != no_node; p = document.node(p).parent)
                 if (document.node(p).role == ContentRole::Select)
@@ -3285,9 +3446,14 @@ struct StyleCache::State {
         Vec<NodeId> groups;
         for (usize i {}; i < pending.len(); ++i) {
             const auto id = pending[i];
-            if (!document.contains(id) || document.node(id).kind != NodeKind::Element)
+            if (!document.contains(id))
                 continue;
             const auto parent = document.node(id).parent;
+            if (document.node(id).kind != NodeKind::Element) {
+                if (empty_selector && document.node(id).is_text() && parent != no_node)
+                    invalidate(parent);
+                continue;
+            }
             if (parent == no_node)
                 continue;
             // Changes to the document element can affect rem units anywhere.
