@@ -288,9 +288,10 @@ class DocumentLayout {
     slice<ComputedStyle> styles_;
     ref<dyn<TextBackend>> text_;
     LayoutOptions options_;
+    TableCache *tables_ {};
+    const StyleCache *style_cache_ {};
     const ComputedStyle *canvas_background_ {};
     Layout result_;
-    ParagraphCache paragraphs_;
     Vec<PositionedChild> positioned_;
     rstd::collections::HashMap<usize, usize> link_indices_;
     rstd::collections::HashMap<ref<str>, Option<Size>> image_sizes_;
@@ -410,11 +411,15 @@ class DocumentLayout {
         const auto first = result_.draws_.len();
         if (&style != canvas_background_)
             reserve_background(style);
-        if (style.border_color.alpha && (border.vertical() > 0 || border.horizontal() > 0))
-            for (auto side : style.border_style) {
-                const auto kind = side == BorderStyle::Dashed ? Layout::Kind::Dashed : Layout::Kind::Fill;
+        if (style.border_color.alpha) {
+            const Scalar widths[] { border.top, border.right, border.bottom, border.left };
+            for (unsigned i {}; i < 4; ++i) {
+                if (widths[i] <= 0)
+                    continue;
+                const auto kind = style.border_style[i] == BorderStyle::Dashed ? Layout::Kind::Dashed : Layout::Kind::Fill;
                 result_.draws_.push({ kind, {}, style.border_color });
             }
+        }
         return first;
     }
 
@@ -427,12 +432,16 @@ class DocumentLayout {
             const auto radius = min(side / 2, used(style.border_radius, side, style.font_size));
             index = update_background(index, background, style, radius);
         }
-        if (style.border_color.alpha && (border.vertical() > 0 || border.horizontal() > 0)) {
+        if (!style.border_color.alpha)
+            return;
+        if (border.top > 0)
             result_.draws_[index++].bounds = { x, y, width, border.top };
+        if (border.right > 0)
             result_.draws_[index++].bounds = { x + width - border.right, y + border.top, border.right, height - border.vertical() };
+        if (border.bottom > 0)
             result_.draws_[index++].bounds = { x, y + height - border.bottom, width, border.bottom };
+        if (border.left > 0)
             result_.draws_[index].bounds = { x, y + border.top, border.left, height - border.vertical() };
-        }
     }
 
     auto link_index(NodeId id) -> usize {
@@ -494,23 +503,24 @@ class DocumentLayout {
         auto font = request.style;
         font.font_family = ""_str;
         if (cacheable) {
-            auto old = options_.paragraphs->entries_.remove(usize(owner));
-            if (old && old->text.as_str() == request.text && old->family.as_str() == request.style.font_family &&
-                old->style == font && old->width == width && old->line_height == request.line_height &&
-                old->indent == request.text_indent && old->alignment == request.alignment &&
-                old->white_space == request.white_space && old->direction == request.direction) {
-                ParagraphLayout line { .size = old->size, .data = old->data.clone() };
-                paragraphs_.entries_.insert(usize(owner), rstd::move(old).unwrap());
-                return Ok(rstd::move(line));
+            if (auto found = options_.paragraphs->entries_.get_mut(usize(owner))) {
+                auto &old = **found;
+                if (old.text.as_str() == request.text && old.family.as_str() == request.style.font_family &&
+                    old.style == font && old.width == width && old.line_height == request.line_height &&
+                    old.indent == request.text_indent && old.alignment == request.alignment &&
+                    old.white_space == request.white_space && old.direction == request.direction) {
+                    old.used = true;
+                    return Ok(ParagraphLayout { .size = old.size, .data = old.data.clone() });
+                }
             }
         }
         ++result_.text_layouts_;
         auto line = text_->layout(request);
         if (line && cacheable && line->images.is_empty() && line->links.is_empty() && line->inlines.is_empty() &&
             !line->caret && !line->hit && !line->clip && line->selection.is_empty())
-            paragraphs_.entries_.insert(usize(owner), ParagraphCache::Entry {
+            options_.paragraphs->entries_.insert(usize(owner), ParagraphCache::Entry {
                 source.text.clone(), style.font_family.clone(), font, width, request.line_height,
-                request.text_indent, request.alignment, request.white_space, request.direction, line->size, line->data.clone() });
+                request.text_indent, request.alignment, request.white_space, request.direction, line->size, line->data.clone(), true });
         return line;
     }
 
@@ -556,12 +566,12 @@ class DocumentLayout {
         }
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x, origin.y, max(size.width, width), size.height },
-                              .paragraph = Some(rstd::move(paragraph)) });
+                              .paragraph = Some(rstd::sync::Arc<ParagraphLayout>::make(rstd::move(paragraph))) });
         // Use the placements from the same layout retained by the text operation.
         const auto index = result_.draws_.len() - usize(1);
-        const auto count = result_.draws_[index].paragraph->images.len();
+        const auto count = (*result_.draws_[index].paragraph)->images.len();
         for (usize i {}; i < count; ++i) {
-            const auto image = result_.draws_[index].paragraph->images[i];
+            const auto image = (*result_.draws_[index].paragraph)->images[i];
             if (usize(image.index) >= source.images.len() || !valid_extent(image.bounds.width) ||
                 !valid_extent(image.bounds.height) || !__builtin_isfinite(image.bounds.x) || !__builtin_isfinite(image.bounds.y))
                 return Err(Error::Backend);
@@ -618,7 +628,7 @@ class DocumentLayout {
         line.clip = Some(Rect { scroll, -top, request.width, extent });
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x - scroll, origin.y + top, max(request.width + scroll, line.size.width), line.size.height },
-                              .paragraph = Some(rstd::move(line)), .editor = editor });
+                              .paragraph = Some(rstd::sync::Arc<ParagraphLayout>::make(rstd::move(line))), .editor = editor });
         if (active && request.width > 0 && extent > 0) {
             const auto y = max(0., top + caret.y);
             const auto bottom = min(extent, top + caret.y + caret.height);
@@ -800,6 +810,7 @@ class DocumentLayout {
     auto place_positioned(usize first, Rect containing) -> Result<empty, Error>;
     auto preferred_width(NodeId id, Scalar width, Index depth) -> Result<Scalar, Error>;
 
+    auto measure_cell(NodeId id, Scalar width, Link link, Index depth) -> Result<Scalar, Error>;
     auto table(NodeId id, Point origin, Scalar width, Link link, Index depth) -> Result<Scalar, Error>;
 
     auto flow(NodeId id, Point origin, Scalar width, Link link, Index depth, Option<Scalar> height = {}) -> Result<Scalar, Error> {
@@ -892,6 +903,9 @@ class DocumentLayout {
     DocumentLayout(const Document &document, slice<ComputedStyle> styles, ref<dyn<TextBackend>> text, LayoutOptions options)
         : document_(document), styles_(styles), text_(text), options_(options) {}
 
+    DocumentLayout(const Document &document, const StyleCache &styles, ref<dyn<TextBackend>> text, LayoutOptions options, TableCache &tables)
+        : document_(document), styles_(styles.styles()), text_(text), options_(options), tables_(&tables), style_cache_(&styles) {}
+
     auto run(Scalar width) -> Result<Layout, Error> {
         if (!valid_extent(width) || !valid_extent(options_.viewport_height) || styles_.len() != document_.nodes().len())
             return Err(Error::InvalidInput);
@@ -931,7 +945,9 @@ class DocumentLayout {
         result_.index_bounds(before_controls);
         result_.size_ = { width, height.unwrap() };
         if (options_.paragraphs)
-            *options_.paragraphs = rstd::move(paragraphs_);
+            options_.paragraphs->entries_.retain([](usize, ParagraphCache::Entry &entry) {
+                return rstd::exchange(entry.used, false);
+            });
         return Ok(rstd::move(result_));
     }
 };
@@ -1372,6 +1388,59 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     return Ok(row ? total : lines[usize()].occupied);
 }
 
+auto DocumentLayout::measure_cell(NodeId id, Scalar width, Link link, Index depth) -> Result<Scalar, Error> {
+    const auto handle = document_.handle(id);
+    const auto revision = style_cache_ ? style_cache_->subtree_revision(id) : 0;
+    const bool cacheable = revision && link.id == no_node;
+    if (cacheable) {
+        if (auto &found = tables_->cells_[usize(id)]) {
+            auto &cell = **found;
+            if (cell.handle == handle && cell.revision == revision && cell.width == width &&
+                cell.depth == depth && cell.inline_boxes == options_.inline_boxes) {
+                cell.used = true;
+                ++result_.reused_cells_;
+                for (const auto &box : cell.boxes) {
+                    result_.boxes_.push(Layout::Box(box));
+                    if (options_.paragraphs) {
+                        if (auto old = options_.paragraphs->entries_.get_mut(usize(box.id)))
+                            (*old)->used = true;
+                    }
+                }
+                for (const auto &draw : cell.draws)
+                    result_.draws_.push(draw.clone());
+                return Ok(Scalar(cell.height));
+            }
+        }
+    }
+
+    ++result_.measured_cells_;
+    const auto start = mark();
+    auto measured = block(id, {}, width, link, depth, 1, { Some(Scalar(width)) });
+    if (!measured || !cacheable)
+        return measured;
+
+    // Links, controls, image sizes and absolute positioning can depend on state outside the cell.
+    auto walk = document_.subtree(id);
+    while (auto child = walk.next()) {
+        const auto &node = document_.node(*child);
+        const auto &format = style(*child);
+        if ((node.role != ContentRole::Normal && node.role != ContentRole::LineBreak) ||
+            !node.link.is_empty() || format.position == BoxPosition::Absolute ||
+            !format.background_image.is_empty() || format.display == Display::Table || &format == canvas_background_)
+            return measured;
+    }
+    // Store local coordinates before the row stretches the outer box or its decoration.
+    TableCache::Cell cell { handle, revision, width, *measured, depth, options_.inline_boxes, true };
+    cell.boxes.reserve(result_.boxes_.len() - start.boxes);
+    cell.draws.reserve(result_.draws_.len() - start.draws);
+    for (auto i = start.boxes; i < result_.boxes_.len(); ++i)
+        cell.boxes.push(Layout::Box(result_.boxes_[i]));
+    for (auto i = start.draws; i < result_.draws_.len(); ++i)
+        cell.draws.push(result_.draws_[i].clone());
+    tables_->cells_[usize(id)] = Some(Box<TableCache::Cell>::make(rstd::move(cell)));
+    return measured;
+}
+
 auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Index depth)
     -> Result<Scalar, Error> {
     Vec<NodeId> rows, captions;
@@ -1476,6 +1545,8 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
     }
     Vec<Scalar> heights;
     heights.resize(rows.len(), Scalar {});
+    if (tables_ && tables_->cells_.len() < styles_.len())
+        tables_->cells_.resize_with(styles_.len(), [] { return None<Box<TableCache::Cell>>(); });
     const auto first_row = mark();
     for (auto row : rows) {
         result_.boxes_.push({ row, {} });
@@ -1484,7 +1555,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
     for (auto &cell : cells) {
         cell.begin = mark();
         const auto left = edges[usize(cell.column)], right = edges[usize(cell.column + cell.columns)];
-        auto measured = block(cell.id, { origin.x + left, 0 }, right - left, link, depth + 1, 1, { Some(right - left) });
+        auto measured = measure_cell(cell.id, right - left, link, depth + 1);
         if (measured.is_err())
             return Err(measured.unwrap_err());
         cell.height = measured.unwrap();
@@ -1518,8 +1589,11 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
         const auto &format = style(cell.id);
         auto &bounds = result_.boxes_[cell.begin.boxes].bounds;
         bounds.height += growth;
-        update_decoration(cell.begin.draws, bounds, resolve_edges(format.border_width, width, format.font_size), format);
-        translate(cell.begin, cell.end, { 0, offset });
+        if (growth > 0) {
+            const auto cell_width = edges[usize(cell.column + cell.columns)] - edges[usize(cell.column)];
+            update_decoration(cell.begin.draws, bounds, resolve_edges(format.border_width, cell_width, format.font_size), format);
+        }
+        translate(cell.begin, cell.end, { origin.x + edges[usize(cell.column)], offset });
     }
     return Ok(Scalar(bottom - origin.y));
 }
@@ -1527,6 +1601,19 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Link link, Ind
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text, LayoutOptions options)
     -> Result<Layout, Error> {
     return DocumentLayout(document, styles, text, options).run(width);
+}
+
+auto TableCache::layout(const Document &document, const StyleCache &styles, Scalar width, ref<dyn<TextBackend>> text,
+                        LayoutOptions options) -> Result<Layout, Error> {
+    if (canvas_ != options.canvas_background) {
+        clear();
+        canvas_ = options.canvas_background;
+    }
+    auto result = DocumentLayout(document, styles, text, options, *this).run(width);
+    for (auto &slot : cells_)
+        if (slot && !rstd::exchange((*slot)->used, false))
+            slot = None();
+    return result;
 }
 
 auto Layout::link_at(Point point) const -> Option<ref<str>> {
@@ -1582,9 +1669,9 @@ auto Layout::text_offset(NodeId id, Point point) const -> Option<Index> {
     for (const auto &draw : draws_) {
         if (draw.editor != id || !draw.paragraph)
             continue;
-        if (!draw.paragraph->hit)
+        if (!(*draw.paragraph)->hit)
             return Some(Index {});
-        return draw.paragraph->hit(*draw.paragraph, { point.x - draw.bounds.x, point.y - draw.bounds.y });
+        return (*draw.paragraph)->hit(**draw.paragraph, { point.x - draw.bounds.x, point.y - draw.bounds.y });
     }
     return None();
 }
@@ -1613,7 +1700,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport) const {
             break;
         }
         case Kind::Text:
-            sink->text(*draw.paragraph, { draw.bounds.x, draw.bounds.y });
+            sink->text(**draw.paragraph, { draw.bounds.x, draw.bounds.y });
             break;
         case Kind::Image: {
             const auto box = draw.bounds;

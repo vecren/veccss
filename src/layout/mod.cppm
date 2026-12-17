@@ -123,28 +123,34 @@ class Layout {
         Kind kind;
         Rect bounds;
         Color color;
-        Option<ParagraphLayout> paragraph;
+        Option<rstd::sync::Arc<ParagraphLayout>> paragraph;
         String source;
         Rect tile;
         BackgroundRepeat repeat { BackgroundRepeat::NoRepeat };
         ImageRendering rendering { ImageRendering::Auto };
         Scalar radius {};
         NodeId editor { no_node };
+        auto clone() const -> Draw {
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor };
+        }
     };
     Size size_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
     Vec<Option<Rect>> bounds_;
-    usize text_layouts_{};
+    usize text_layouts_{}, measured_cells_{}, reused_cells_{};
     void index_bounds(usize first);
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
     Option<usize> caret_draw_;
     friend class DocumentLayout;
+    friend class TableCache;
 
   public:
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
+    auto measured_cells() const -> usize { return measured_cells_; }
+    auto reused_cells() const -> usize { return reused_cells_; }
     auto links() const [[clang::lifetimebound]] -> slice<LinkBox> { return links_.as_slice(); }
     auto link_occurrences() const [[clang::lifetimebound]] -> slice<LinkOccurrence> {
         return link_occurrences_.as_slice();
@@ -169,6 +175,7 @@ class ParagraphCache {
         Direction direction;
         Size size;
         Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
+        bool used;
     };
     rstd::collections::HashMap<usize, Entry> entries_;
     friend class DocumentLayout;
@@ -190,6 +197,28 @@ struct LayoutOptions {
     Scalar scroll_y {};
     Option<ref<str>> editing_text;
     ParagraphCache *paragraphs {};
+};
+
+// Retains local table cell fragments. Clear when fonts or the text backend change.
+class TableCache {
+    struct Cell {
+        NodeHandle handle;
+        rstd::uint64_t revision;
+        Scalar width, height;
+        Index depth;
+        bool inline_boxes, used;
+        Vec<Layout::Box> boxes;
+        Vec<Layout::Draw> draws;
+    };
+    NodeId canvas_ { no_node };
+    Vec<Option<Box<Cell>>> cells_;
+    friend class DocumentLayout;
+
+  public:
+    void clear() { cells_.clear(); }
+    // Call StyleCache::update first, including invalidate() for changed text nodes.
+    auto layout(const Document &document, const StyleCache &styles, Scalar width, ref<dyn<TextBackend>> text,
+                LayoutOptions options = {}) -> Result<Layout, Error>;
 };
 
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text,

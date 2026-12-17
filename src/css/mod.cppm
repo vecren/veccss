@@ -151,8 +151,8 @@ class StyleCache {
     ~StyleCache();
     StyleCache(StyleCache &&) noexcept;
     auto operator=(StyleCache &&) noexcept -> StyleCache &;
-    // Invalidate the modified element and its subtree.
-    // Changing the contents of an existing text node needs only layout.
+    // Invalidate the modified element and its subtree. For existing text nodes
+    // this only advances layout revisions, without recomputing styles.
     void invalidate(NodeId id);
     // Notify both old and new parents of child list mutations.
     void children_changed(NodeId parent);
@@ -161,6 +161,8 @@ class StyleCache {
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {}) -> Result<usize, Error>;
     // Indexed by NodeId. Only nodes attached to the document have a computed style.
     auto styles() const [[clang::lifetimebound]] -> slice<ComputedStyle>;
+    // After update(), tracks style, text and child list changes in an attached subtree.
+    auto subtree_revision(NodeId id) const -> rstd::uint64_t;
 };
 
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;

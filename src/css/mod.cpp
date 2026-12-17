@@ -44,6 +44,9 @@ enum class Match { Tag,
                    Exact,
                    Includes,
                    Dash,
+                   Prefix,
+                   Suffix,
+                   Substring,
                    FirstChild,
                    LastChild,
                    Checked,
@@ -93,6 +96,12 @@ auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
         match = Match::Includes;
     else if (cursor.take('|'))
         match = Match::Dash;
+    else if (cursor.take('^'))
+        match = Match::Prefix;
+    else if (cursor.take('$'))
+        match = Match::Suffix;
+    else if (cursor.take('*'))
+        match = Match::Substring;
     if (!cursor.take('='))
         return None();
     cursor.skip_space();
@@ -255,6 +264,18 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         if (auto value = doc.attribute(id, name))
             return includes_word(*value, wanted);
         return false;
+    case Match::Prefix:
+    case Match::Suffix:
+    case Match::Substring: {
+        const auto value = doc.attribute(id, name);
+        if (!value || wanted->is_empty())
+            return false;
+        if (condition.match == Match::Prefix)
+            return (*value)->starts_with(wanted);
+        if (condition.match == Match::Suffix)
+            return (*value)->ends_with(wanted);
+        return (*value)->contains(wanted);
+    }
     case Match::Dash:
         if (auto value = doc.attribute(id, name)) {
             if (*value == wanted)
@@ -2049,11 +2070,12 @@ struct StyleCache::State {
     using IndexMap = rstd::collections::HashMap<String, Bucket>;
     struct Flags {
         LineHeight line;
-        rstd::uint64_t generation {}, parent_version {}, children_version {};
+        rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {};
         NodeId parent { no_node }, previous { no_node };
         bool last {}, dirty {}, siblings {}, children_changed {}, new_text {};
     };
     const Document *owner {};
+    rstd::uint64_t revision {};
     Option<Scalar> width;
     Vec<Sheet> sources;
     IndexMap tags, classes, ids;
@@ -2359,7 +2381,22 @@ struct StyleCache::State {
         }
     }
 
+    void mark_changed(const Document &document, NodeId id) {
+        while (document.contains(id)) {
+            auto &stamp = flags[usize(id)].subtree_revision;
+            if (stamp == revision)
+                break;
+            stamp = revision;
+            id = document.node(id).parent;
+        }
+    }
+
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width, bool detached) -> usize {
+        // A retained layout can outlive the StyleCache that produced it.
+        if (!detached) {
+            static rstd::sync::atomic::Atomic<u64> next { u64(1) };
+            revision = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed).to_primitive();
+        }
         const auto nodes = document.nodes();
         styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
         flags.resize_with(nodes.len(), [] { return Flags {}; });
@@ -2374,8 +2411,10 @@ struct StyleCache::State {
             auto cursor = document.subtree(start);
             while (auto id = cursor.next()) {
                 resolve(document, *id);
-                if (!detached)
+                if (!detached) {
+                    flags[usize(*id)].subtree_revision = revision;
                     track_children(document, *id, false);
+                }
                 ++computed;
             }
         };
@@ -2384,7 +2423,10 @@ struct StyleCache::State {
             root_em = defaults.font_size;
             resolve_subtree(document.root());
         } else {
+            for (auto parent : groups_changed)
+                mark_changed(document, parent);
             for (auto id : pending) {
+                mark_changed(document, id);
                 if (!document.contains(id) || (document.node(id).kind != NodeKind::Element && !flags[usize(id)].new_text))
                     continue;
                 if (uncovered(document, id))
@@ -2417,6 +2459,9 @@ void StyleCache::clear() { state_ = Box<State>::make(); }
 void StyleCache::invalidate(NodeId id) { state_->invalidate(id); }
 void StyleCache::children_changed(NodeId parent) { state_->children_changed(parent); }
 auto StyleCache::styles() const -> slice<ComputedStyle> { return state_->styles.as_slice(); }
+auto StyleCache::subtree_revision(NodeId id) const -> rstd::uint64_t {
+    return usize(id) < state_->flags.len() ? state_->flags[usize(id)].subtree_revision : 0;
+}
 auto StyleCache::update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<usize, Error> {
     return Ok(state_->update(document, sheets, viewport_width, false));
 }
