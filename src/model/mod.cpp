@@ -36,7 +36,7 @@ auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
 }
 
 auto Document::subtree(NodeId start) const -> TreeCursor {
-    return TreeCursor(*this, usize(start) < nodes_.len() ? start : no_node);
+    return TreeCursor(*this, contains(start) ? start : no_node);
 }
 
 auto TreeCursor::next() -> Option<NodeId> {
@@ -59,10 +59,37 @@ auto TreeCursor::next() -> Option<NodeId> {
     return Some(NodeId(id));
 }
 
+auto Document::release_detached(slice<NodeId> roots) -> usize {
+    auto before = free_.len();
+    for (auto id : roots) {
+        if (id == root() || !contains(id) || node(id).parent != no_node)
+            continue;
+        const auto start = free_.len();
+        auto cursor = subtree(id);
+        while (auto item = cursor.next())
+            free_.push(NodeId(*item));
+        for (auto i = start; i < free_.len(); ++i) {
+            auto &slot = nodes_[usize(free_[i])];
+            slot = Node { .kind = NodeKind::Vacant, .generation = slot.generation + 1 };
+        }
+    }
+    if (before != free_.len())
+        for (auto &item : nodes_)
+            if (item.control_selection && *item.control_selection != no_node && !contains(*item.control_selection))
+                item.control_selection = None();
+    return free_.len() - before;
+}
+
 auto Document::append(NodeId parent, Node value) -> NodeId {
-    const auto id = static_cast<NodeId>(nodes_.len().to_primitive());
+    auto id = static_cast<NodeId>(nodes_.len().to_primitive());
     value.parent = parent;
-    nodes_.push(rstd::move(value));
+    if (auto slot = free_.pop()) {
+        id = *slot;
+        value.generation = nodes_[usize(id)].generation;
+        nodes_[usize(id)] = rstd::move(value);
+    } else {
+        nodes_.push(rstd::move(value));
+    }
     if (parent != no_node)
         nodes_[usize(parent)].children.push(NodeId(id));
     return id;
@@ -81,7 +108,7 @@ auto Document::create_fragment() -> NodeId {
 }
 
 auto Document::insert_before(NodeId parent, NodeId child, NodeId reference) -> bool {
-    if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || child == root() ||
+    if (!contains(parent) || !contains(child) || child == root() ||
         node(parent).kind == NodeKind::Text || node(child).kind == NodeKind::DocumentFragment)
         return false;
     if (reference != no_node && (usize(reference) >= nodes_.len() || node(reference).parent != parent))
@@ -126,7 +153,7 @@ auto Document::remove_child(NodeId parent, NodeId child) -> bool {
 }
 
 auto Document::move_children(NodeId from, NodeId to) -> bool {
-    if (usize(from) >= nodes_.len() || usize(to) >= nodes_.len() ||
+    if (!contains(from) || !contains(to) ||
         node(from).kind == NodeKind::Text || node(to).kind == NodeKind::Text)
         return false;
     for (auto ancestor = to; ancestor != no_node; ancestor = node(ancestor).parent)

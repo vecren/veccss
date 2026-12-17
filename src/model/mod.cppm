@@ -8,6 +8,12 @@ using Index = unsigned;
 using NodeId = unsigned;
 inline constexpr NodeId no_node = ~NodeId {};
 
+struct NodeHandle {
+    NodeId id { no_node };
+    rstd::uint64_t generation {};
+    auto operator==(const NodeHandle &) const -> bool = default;
+};
+
 enum class Error { InvalidInput,
                    Limit,
                    Backend };
@@ -36,7 +42,8 @@ struct TextRange {
 enum class NodeKind { Document,
                       Element,
                       Text,
-                      DocumentFragment };
+                      DocumentFragment,
+                      Vacant };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
 enum class ContentRole { Normal,
@@ -61,6 +68,7 @@ struct Node {
     Option<String> control_value;
     Option<bool> control_checked;
     Option<NodeId> control_selection;
+    rstd::uint64_t generation {};
 
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
 };
@@ -69,6 +77,7 @@ class TreeCursor;
 
 class Document {
     Vec<Node> nodes_;
+    Vec<NodeId> free_;
     NameCase names_;
     auto append(NodeId parent, Node value) -> NodeId;
 
@@ -78,6 +87,11 @@ class Document {
     auto operator=(Document &&) -> Document & = default;
     auto root() const -> NodeId { return 0; }
     auto nodes() const [[clang::lifetimebound]] -> slice<Node> { return nodes_.as_slice(); }
+    auto node_count() const -> usize { return nodes_.len() - free_.len(); }
+    auto contains(NodeId id) const -> bool { return usize(id) < nodes_.len() && node(id).kind != NodeKind::Vacant; }
+    auto handle(NodeId id) const -> NodeHandle { return contains(id) ? NodeHandle { id, node(id).generation } : NodeHandle {}; }
+    // Released subtrees must no longer be observable. Their IDs can be reused by subsequent insertions.
+    auto release_detached(slice<NodeId> roots) -> usize;
     auto node(NodeId id) const [[clang::lifetimebound]] -> const Node & { return nodes_[usize(id)]; }
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;

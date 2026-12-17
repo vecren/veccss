@@ -93,6 +93,7 @@ struct ComputedStyle {
     bool border_box {};
     BoxPosition position { BoxPosition::Static };
     FloatSide floating { FloatSide::None };
+    bool clears_floats_after {};
     Edges inset { { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto } };
     int z_index {};
     FlexStyle flex;
@@ -125,9 +126,9 @@ struct ComputedStyle {
 
 class StyleSheet {
     struct State;
-    Box<State> state_;
-    explicit StyleSheet(Box<State> state);
-    friend auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar>) -> Result<Vec<ComputedStyle>, Error>;
+    rstd::sync::Arc<State> state_;
+    explicit StyleSheet(rstd::sync::Arc<State> state);
+    friend class StyleCache;
 
   public:
     ~StyleSheet();
@@ -136,6 +137,30 @@ class StyleSheet {
     using ResolveUrl = dyn<rstd::Fn<Option<String>(ref<str>)>>;
     static auto parse(ref<str> css, StyleOrigin origin = StyleOrigin::Author, Option<ref<ResolveUrl>> resolve_url = {})
         -> Result<StyleSheet, Error>;
+    // Leading, unconditional @import URLs in source order.
+    auto imports() const [[clang::lifetimebound]] -> slice<String>;
+};
+
+class StyleCache {
+    struct State;
+    Box<State> state_;
+    friend auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar>) -> Result<Vec<ComputedStyle>, Error>;
+
+  public:
+    StyleCache();
+    ~StyleCache();
+    StyleCache(StyleCache &&) noexcept;
+    auto operator=(StyleCache &&) noexcept -> StyleCache &;
+    // Invalidate the modified element and its subtree.
+    // Changing the contents of an existing text node needs only layout.
+    void invalidate(NodeId id);
+    // Notify both old and new parents of child list mutations.
+    void children_changed(NodeId parent);
+    void clear();
+    // Returns the number of nodes whose styles were recomputed.
+    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {}) -> Result<usize, Error>;
+    // Indexed by NodeId. Only nodes attached to the document have a computed style.
+    auto styles() const [[clang::lifetimebound]] -> slice<ComputedStyle>;
 };
 
 auto query_selector(const Document &document, NodeId scope, ref<str> selector) -> Option<NodeId>;

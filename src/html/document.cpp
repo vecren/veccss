@@ -1051,28 +1051,35 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
 }
 } // namespace
 
-auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit) -> Result<NodeId, Error> {
-    if (usize(id) >= tree.nodes().len() || id == tree.root())
+auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
+    if (!tree.contains(id) || id == tree.root())
         return Err(Error::InvalidInput);
     auto walk = tree.subtree(id);
-    auto count = tree.nodes().len();
+    usize count {};
     while (walk.next()) {
         if (++count > limit)
             return Err(Error::Limit);
         if (!deep)
             break;
     }
+    if (tree.node_count() > limit - count && reclaim)
+        (**reclaim)();
+    if (tree.node_count() > limit - count || !tree.contains(id))
+        return Err(Error::Limit);
     return Ok(copy_subtree(tree, tree, id, deep));
 }
 
-auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit) -> Result<empty, Error> {
+auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim) -> Result<empty, Error> {
     if (usize(id) >= tree.nodes().len() || tree.node(id).kind != NodeKind::Element)
         return Err(Error::InvalidInput);
     auto parsed = parse_fragment(markup, tree.node(id).name.as_str());
     if (!parsed)
         return Err(parsed.unwrap_err());
     const auto &fragment = parsed->tree;
-    if (tree.nodes().len() + fragment.nodes().len() - usize(1) > limit)
+    const auto added = fragment.node_count() - usize(1);
+    if (tree.node_count() + added > limit && reclaim)
+        (**reclaim)();
+    if (tree.node_count() + added > limit || !tree.contains(id))
         return Err(Error::Limit);
     tree.set_text_content(id, ""_str);
     for (auto child : fragment.node(fragment.root()).children)

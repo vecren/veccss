@@ -11,6 +11,8 @@ struct LinkedStyle {
 };
 
 struct HtmlDocument {
+    // Optional last chance to release unreachable detached trees before a bulk insertion.
+    using Reclaim = dyn<rstd::Fn<void()>>;
     Document tree { NameCase::AsciiInsensitive };
     Vec<StyleSheet> sheets;
     String title;
@@ -20,8 +22,8 @@ struct HtmlDocument {
     auto create_element(ref<str> name) -> NodeId;
     void set_attribute(NodeId id, ref<str> name, ref<str> value);
     auto remove_attribute(NodeId id, ref<str> name) -> bool;
-    auto clone_node(NodeId id, bool deep, usize limit) -> Result<NodeId, Error>;
-    auto set_inner_html(NodeId id, ref<str> markup, usize limit) -> Result<empty, Error>;
+    auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
+    auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {}) -> Result<empty, Error>;
     auto inner_html(NodeId id) const -> String;
 };
 

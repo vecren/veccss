@@ -64,6 +64,7 @@ struct Compound {
 };
 struct Specificity {
     unsigned ids {}, classes {}, tags {};
+    auto operator==(const Specificity &) const -> bool = default;
     auto operator>(const Specificity &other) const -> bool {
         if (ids != other.ids)
             return ids > other.ids;
@@ -72,9 +73,11 @@ struct Specificity {
         return tags > other.tags;
     }
 };
+enum class PseudoElement { None, Before, After };
 struct Selector {
     Vec<Compound> compounds;
     Specificity weight;
+    PseudoElement pseudo { PseudoElement::None };
 };
 
 auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
@@ -125,10 +128,19 @@ auto parse_selector(Tokenizer &cursor) -> Option<Selector> {
                 compound.conditions.push(rstd::move(condition).unwrap());
                 ++selector.weight.classes;
             } else if (cursor.take(':')) {
+                const bool pseudo = cursor.take(':');
                 auto name = cursor.identifier();
                 if (!name)
                     return None();
                 const auto word = name->as_str();
+                if (same_keyword(word, "after"_str) || same_keyword(word, "before"_str)) {
+                    selector.pseudo = same_keyword(word, "after"_str) ? PseudoElement::After : PseudoElement::Before;
+                    ++selector.weight.tags;
+                    present = true;
+                    break;
+                }
+                if (pseudo)
+                    return None();
                 if (same_keyword(word, "first-child"_str))
                     compound.conditions.push({ Match::FirstChild });
                 else if (same_keyword(word, "last-child"_str))
@@ -168,6 +180,8 @@ auto parse_selector(Tokenizer &cursor) -> Option<Selector> {
         const auto separated = cursor.skip_space();
         if (cursor.end() || cursor.peek() == ',')
             return Some(rstd::move(selector));
+        if (selector.pseudo != PseudoElement::None)
+            return None();
         if (cursor.take('>'))
             relation = Relation::Child;
         else if (cursor.take('+'))
@@ -180,36 +194,39 @@ auto parse_selector(Tokenizer &cursor) -> Option<Selector> {
     }
 }
 
-auto includes_word(ref<str> input, ref<str> target) -> bool {
+auto any_word(ref<str> input, auto accept) -> bool {
     Tokenizer cursor { input };
-    if (target->is_empty())
-        return false;
-    while (!cursor.end()) {
-        cursor.skip_space();
+    while (cursor.skip_space(), !cursor.end()) {
         const auto start = cursor.position();
         while (!cursor.end() && !space(cursor.peek()))
             cursor.advance();
-        if (cursor.view(start, cursor.position()) == target)
+        if (accept(cursor.view(start, cursor.position())))
             return true;
     }
     return false;
 }
-auto element_sibling(const Document &doc, NodeId id, bool following) -> NodeId {
+auto includes_word(ref<str> input, ref<str> target) -> bool {
+    return any_word(input, [&](ref<str> word) { return word == target; });
+}
+auto edge_child(const Document &doc, NodeId parent, bool last) -> NodeId {
+    const auto &children = doc.node(parent).children;
+    for (usize i {}; i < children.len(); ++i) {
+        const auto child = children[last ? children.len() - i - usize(1) : i];
+        if (doc.node(child).kind == NodeKind::Element)
+            return child;
+    }
+    return no_node;
+}
+auto previous_element(const Document &doc, NodeId id) -> NodeId {
     const auto parent = doc.node(id).parent;
     if (parent == no_node)
         return no_node;
     NodeId previous = no_node;
-    bool seen {};
     for (const auto child : doc.node(parent).children) {
-        if (child == id) {
-            if (!following)
-                return previous;
-            seen = true;
-        } else if (doc.node(child).kind == NodeKind::Element) {
-            if (seen)
-                return child;
+        if (child == id)
+            return previous;
+        if (doc.node(child).kind == NodeKind::Element)
             previous = child;
-        }
     }
     return no_node;
 }
@@ -247,9 +264,9 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
         }
         return false;
     case Match::FirstChild:
-        return element_sibling(doc, id, false) == no_node;
+        return node.parent == no_node || edge_child(doc, node.parent, false) == id;
     case Match::LastChild:
-        return element_sibling(doc, id, true) == no_node;
+        return node.parent == no_node || edge_child(doc, node.parent, true) == id;
     case Match::Checked:
         if (doc.control_kind(id) == ControlKind::Checkbox)
             return doc.control_checked(id);
@@ -264,7 +281,7 @@ auto accept(const Condition &condition, const Document &doc, NodeId id) -> bool 
             return false;
         return doc.control_disabled(id) == (condition.match == Match::Disabled);
     case Match::Root:
-        return node.parent == doc.root() && element_sibling(doc, id, false) == no_node;
+        return node.parent == doc.root() && edge_child(doc, node.parent, false) == id;
     case Match::Link:
         return !node.link.is_empty();
     }
@@ -283,7 +300,7 @@ auto matches_at(const Selector &selector, usize index, const Document &doc, Node
         return true;
     const auto preceding = index - usize(1);
     if (compound.relation == Relation::Adjacent)
-        return matches_at(selector, preceding, doc, element_sibling(doc, id, false), steps);
+        return matches_at(selector, preceding, doc, previous_element(doc, id), steps);
     auto parent = doc.node(id).parent;
     if (compound.relation == Relation::Child)
         return matches_at(selector, preceding, doc, parent, steps);
@@ -295,13 +312,18 @@ auto matches_at(const Selector &selector, usize index, const Document &doc, Node
     return false;
 }
 
-auto matches(const Selector &selector, const Document &doc, NodeId id) -> bool {
+auto matches_subject(const Selector &selector, const Document &doc, NodeId id) -> bool {
     unsigned steps { 65536 };
     return matches_at(selector, selector.compounds.len() - usize(1), doc, id, steps);
+}
+auto matches(const Selector &selector, const Document &doc, NodeId id) -> bool {
+    return selector.pseudo == PseudoElement::None && matches_subject(selector, doc, id);
 }
 
 enum class Property {
     Display,
+    Content,
+    Clear,
     BoxSizing,
     Position,
     Float,
@@ -383,6 +405,8 @@ auto lookup(ref<str> text, const Keyword<T> (&table)[N]) -> Option<T> {
 
 constexpr Keyword<Property> properties[] {
     { "display"_str, P::Display },
+    { "content"_str, P::Content },
+    { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
     { "position"_str, P::Position },
     { "float"_str, P::Float },
@@ -770,16 +794,22 @@ auto background_size(ref<str> value) -> Option<BackgroundSize> {
     }
     return Some(size);
 }
-auto background_image(ref<str> value) -> Option<String> {
-    if (same_keyword(value, "none"_str))
-        return Some(String {});
-    Tokenizer cursor { value };
+auto url(Tokenizer &cursor) -> Option<String> {
     auto name = cursor.identifier();
     if (!name || !same_keyword(name->as_str(), "url"_str) || !cursor.take('('))
         return None();
     auto source = cursor.url_body();
     cursor.skip_space();
-    if (!source || !cursor.take(')') || !cursor.end())
+    if (!source || !cursor.take(')'))
+        return None();
+    return source;
+}
+auto background_image(ref<str> value) -> Option<String> {
+    if (same_keyword(value, "none"_str))
+        return Some(String {});
+    Tokenizer cursor { value };
+    auto source = url(cursor);
+    if (!cursor.end())
         return None();
     return source;
 }
@@ -847,6 +877,11 @@ auto valid(Property property, ref<str> value) -> bool {
     switch (property) {
     case P::Display:
         return lookup(value, displays).is_some();
+    case P::Content:
+        return same_keyword(value, "none"_str) || same_keyword(value, "normal"_str);
+    case P::Clear:
+        return same_keyword(value, "both"_str) || lookup(value, float_sides).is_some() ||
+               same_keyword(value, "inline-start"_str) || same_keyword(value, "inline-end"_str);
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
     case P::Position:
@@ -976,6 +1011,11 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
     if (property == P::BackgroundImage && resolution(value) == Resolution::Specified) {
         if (auto image = background_image(value))
             output.push({ property, rstd::move(image).unwrap(), important, Resolution::Specified });
+    } else if (property == P::Content && !value->is_empty() && (byte_at(value, {}) == '"' || byte_at(value, {}) == '\'')) {
+        Tokenizer cursor { value };
+        auto string = cursor.quoted();
+        if (string && cursor.end())
+            output.push({ property, rstd::move(string).unwrap(), important, Resolution::Specified });
     } else if (valid(property, value))
         output.push({ property, String::make(value), important });
 }
@@ -1352,15 +1392,35 @@ struct Rule {
     WidthQuery query;
 };
 
-void read_rules(Vec<Rule> &rules, ref<str> source, WidthQuery query, unsigned depth) {
+auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
+    Tokenizer cursor { prelude };
+    if (!cursor.take('@'))
+        return false;
+    const auto name = cursor.identifier();
+    if (!name)
+        return false;
+    if (!same_keyword(name->as_str(), "import"_str))
+        return same_keyword(name->as_str(), "charset"_str) || same_keyword(name->as_str(), "layer"_str);
+    cursor.skip_space();
+    auto source = cursor.peek() == '"' || cursor.peek() == '\'' ? cursor.quoted() : url(cursor);
+    cursor.skip_space();
+    if (source && !source->is_empty() && cursor.end())
+        imports.push(rstd::move(source).unwrap());
+    return true;
+}
+
+void read_rules(Vec<Rule> &rules, ref<str> source, WidthQuery query, unsigned depth, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
     while (cursor.skip_space(), !cursor.end()) {
         const auto prelude = cursor.read_components("{;}"_str);
         if (!cursor.take('{')) {
+            if (imports && (cursor.peek() == '}' || !read_import(*imports, prelude)))
+                imports = nullptr;
             cursor.advance();
             continue;
         }
 
+        imports = nullptr;
         if (!prelude->is_empty() && byte_at(prelude, {}) == '@') {
             const auto content = cursor.read_components("}"_str);
             cursor.take('}');
@@ -1382,10 +1442,10 @@ void read_rules(Vec<Rule> &rules, ref<str> source, WidthQuery query, unsigned de
     }
 }
 
-auto parse_rules(ref<str> source) -> Vec<Rule> {
+auto parse_rules(ref<str> source, Vec<String> &imports) -> Vec<Rule> {
     const auto normalized = css::without_comments(source);
     Vec<Rule> rules;
-    read_rules(rules, normalized ? normalized->as_str() : source, {}, 0);
+    read_rules(rules, normalized ? normalized->as_str() : source, {}, 0, &imports);
     return rules;
 }
 
@@ -1394,17 +1454,60 @@ struct Winner {
     Specificity weight;
     unsigned rank {};
     bool in_line {};
+    usize order {};
+
+    auto specified() const -> bool { return declaration && declaration->resolved == Resolution::Specified; }
+    auto value() const -> ref<str> { return specified() ? declaration->value.as_str() : ""_str; }
 };
 
-void offer(Winner *winners, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
-           bool in_line = false) {
+struct Cascade {
+    Winner element[property_count];
+    Winner content, display, clear, white_space, position, floating;
+
+    auto after(Property property) -> Winner * {
+        switch (property) {
+        case P::Content: return &content;
+        case P::Display: return &display;
+        case P::Clear: return &clear;
+        case P::WhiteSpace: return &white_space;
+        case P::Position: return &position;
+        case P::Float: return &floating;
+        default: return nullptr;
+        }
+    }
+
+    auto clears_after(const ComputedStyle &host) const -> bool {
+        if (!content.specified() || !same_keyword(clear.value(), "both"_str) || !trim(content.value())->is_empty())
+            return false;
+        auto box = lookup(display.value(), displays).unwrap_or(Display::Inline);
+        if (display.declaration && display.declaration->resolved == Resolution::Inherit)
+            box = host.display;
+        if ((box != Display::Block && box != Display::Table) || same_keyword(position.value(), "absolute"_str) ||
+            lookup(floating.value(), float_sides).unwrap_or(FloatSide::None) != FloatSide::None)
+            return false;
+        const auto spaces = lookup(white_space.value(), whitespace_modes).unwrap_or(
+            white_space.declaration && white_space.declaration->resolved == Resolution::Initial ?
+                WhiteSpace::Normal : host.white_space);
+        return content.value()->is_empty() || spaces == WhiteSpace::Normal || spaces == WhiteSpace::NoWrap;
+    }
+};
+
+void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
+           bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
     for (const auto &declaration : declarations) {
-        auto &winner = winners[static_cast<unsigned>(declaration.property)];
-        const unsigned rank = origin == 2 && declaration.important ? 3 : origin;
-        if (winner.declaration && (winner.rank > rank ||
-                                   (winner.rank == rank && (winner.in_line != in_line ? winner.in_line : winner.weight > weight))))
+        auto *target = pseudo == PseudoElement::After ? cascade.after(declaration.property)
+                                                     : &cascade.element[static_cast<unsigned>(declaration.property)];
+        if (!target)
             continue;
-        winner = { &declaration, weight, rank, in_line };
+        auto &winner = *target;
+        const unsigned rank = origin == 2 && declaration.important ? 3 : origin;
+        if (winner.declaration) {
+            if (winner.rank != rank ? winner.rank > rank :
+                winner.in_line != in_line ? winner.in_line :
+                winner.weight != weight ? winner.weight > weight : winner.order > order)
+                continue;
+        }
+        winner = { &declaration, weight, rank, in_line, order };
     }
 }
 
@@ -1626,6 +1729,8 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::ListStyle:
         style.list_style = other.list_style;
         break;
+    case P::Content:
+    case P::Clear:
     case P::Count:
         break;
     }
@@ -1854,6 +1959,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::ListStyle:
         style.list_style = lookup(value, marker_styles).unwrap();
         break;
+    case P::Content:
+    case P::Clear:
     case P::Count:
         break;
     }
@@ -1863,23 +1970,29 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
 struct StyleSheet::State {
     StyleOrigin origin;
     Vec<Rule> rules;
+    Vec<String> imports;
 };
 
-StyleSheet::StyleSheet(Box<State> state) : state_(rstd::move(state)) {}
+StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
 StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
+auto StyleSheet::imports() const -> slice<String> { return state_->imports.as_slice(); }
 
 auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url) -> Result<StyleSheet, Error> {
-    auto rules = parse_rules(css);
+    Vec<String> imports;
+    auto rules = parse_rules(css, imports);
     if (resolve_url) {
         auto resolve = *resolve_url;
+        for (auto &source : imports)
+            source = (*resolve)(source.as_str()).unwrap_or(String {});
+        imports.retain([](const String &source) { return !source.is_empty(); });
         for (auto &rule : rules)
             for (auto &declaration : rule.declarations)
                 if (declaration.property == P::BackgroundImage && declaration.resolved == Resolution::Specified && !declaration.value.is_empty())
                     declaration.value = (*resolve)(declaration.value.as_str()).unwrap_or(String {});
     }
-    return Ok(StyleSheet(Box<State>::make(State { origin, rstd::move(rules) })));
+    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { origin, rstd::move(rules), rstd::move(imports) })));
 }
 
 namespace {
@@ -1924,51 +2037,163 @@ auto matches_selector(const Document &document, NodeId id, ref<str> selector) ->
     return false;
 }
 
-auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<Vec<ComputedStyle>, Error> {
+struct StyleCache::State {
+    using Sheet = rstd::sync::Arc<StyleSheet::State>;
+    struct Candidate {
+        const Rule *rule;
+        const Selector *selector;
+        unsigned origin;
+        usize order;
+    };
+    using Bucket = Vec<Candidate>;
+    using IndexMap = rstd::collections::HashMap<String, Bucket>;
+    struct Flags {
+        LineHeight line;
+        rstd::uint64_t generation {}, parent_version {}, children_version {};
+        NodeId parent { no_node }, previous { no_node };
+        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {};
+    };
+    const Document *owner {};
+    Option<Scalar> width;
+    Vec<Sheet> sources;
+    IndexMap tags, classes, ids;
+    Bucket universal;
+    unsigned adjacent {};
+    bool first_child {}, last_child {};
     Vec<ComputedStyle> styles;
-    Vec<LineHeight> flags;
-    const auto nodes = document.nodes();
+    Vec<Flags> flags;
+    Vec<NodeId> pending, groups_changed;
     ComputedStyle defaults;
-    defaults.border_width = { { 3 }, { 3 }, { 3 }, { 3 } };
-    const LineHeight default_flags;
-    Scalar root_em = defaults.font_size;
+    Scalar root_em { defaults.font_size };
     bool has_root {};
-    styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
-    flags.resize_with(nodes.len(), [] { return LineHeight {}; });
-    auto resolve = [&](NodeId id) {
+
+    State() { defaults.border_width = { { 3 }, { 3 }, { 3 }, { 3 } }; }
+
+    auto current(slice<StyleSheet> sheets, Option<Scalar> viewport_width) const -> bool {
+        if (width != viewport_width || sources.len() != sheets.len())
+            return false;
+        for (usize i {}; i < sheets.len(); ++i)
+            if (!Sheet::ptr_eq(sources[i], sheets[i].state_))
+                return false;
+        return true;
+    }
+
+    void index(Candidate candidate) {
+        if (candidate.selector->pseudo == PseudoElement::Before)
+            return;
+        const auto &parts = candidate.selector->compounds;
+        unsigned chain {};
+        for (const auto &part : parts) {
+            chain = part.relation == Relation::Adjacent ? chain + 1 : 0;
+            adjacent = rstd::cmp::max(adjacent, chain);
+            for (const auto &condition : part.conditions) {
+                first_child |= condition.match == Match::FirstChild;
+                last_child |= condition.match == Match::LastChild;
+            }
+        }
+        const Condition *key {};
+        for (const auto &condition : parts[parts.len() - usize(1)].conditions) {
+            if (condition.match == Match::Id || condition.match == Match::Class || condition.match == Match::Tag)
+                key = &condition;
+            if (condition.match == Match::Id)
+                break;
+        }
+        if (!key) {
+            universal.push(rstd::move(candidate));
+            return;
+        }
+        auto &map = key->match == Match::Tag ? tags : key->match == Match::Id ? ids : classes;
+        auto name = key->name.clone();
+        if (key->match == Match::Tag)
+            name.as_mut_str()->make_ascii_lowercase();
+        if (auto bucket = map.get_mut(name))
+            (*bucket)->push(rstd::move(candidate));
+        else {
+            Bucket entries;
+            entries.push(rstd::move(candidate));
+            map.insert(rstd::move(name), rstd::move(entries));
+        }
+    }
+
+    void prepare(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) {
+        owner = &document;
+        width = viewport_width;
+        tags.clear();
+        classes.clear();
+        ids.clear();
+        universal.clear();
+        sources.clear();
+        adjacent = 0;
+        first_child = last_child = false;
+        usize order {};
+        for (const auto &sheet : sheets) {
+            sources.push(sheet.state_.clone());
+            const auto origin = sheet.state_->origin == StyleOrigin::Author ? 2u : 0u;
+            for (const auto &rule : sheet.state_->rules) {
+                if (!rule.query.matches(width))
+                    continue;
+                for (const auto &selector : rule.selectors)
+                    index({ &rule, &selector, origin, order });
+                ++order;
+            }
+        }
+    }
+
+    void match_rules(const Document &document, NodeId id, Cascade &cascade) const {
+        auto consider = [&](const Bucket &bucket) {
+            for (const auto &entry : bucket)
+                if (matches_subject(*entry.selector, document, id))
+                    offer(cascade, entry.rule->declarations, entry.origin, entry.selector->weight, false,
+                          entry.order, entry.selector->pseudo);
+        };
+        auto lookup = [&](const IndexMap &map, ref<str> name) {
+            if (auto bucket = map.get(name))
+                consider(**bucket);
+        };
+        consider(universal);
+        const auto &name = document.node(id).name;
+        String normalized;
+        for (auto byte : name.as_str()->as_bytes())
+            if (byte >= u8('A') && byte <= u8('Z')) {
+                normalized = name.clone();
+                normalized.as_mut_str()->make_ascii_lowercase();
+                break;
+            }
+        lookup(tags, normalized.is_empty() ? name.as_str() : normalized.as_str());
+        if (auto identifier = document.attribute(id, "id"_str))
+            lookup(ids, *identifier);
+        if (auto names = document.attribute(id, "class"_str))
+            any_word(*names, [&](ref<str> word) {
+                lookup(classes, word);
+                return false;
+            });
+    }
+
+    void resolve(const Document &document, NodeId id) {
+        const LineHeight default_flags;
         const auto &node = document.node(id);
         const auto &parent = node.parent == no_node ? defaults : styles[usize(node.parent)];
-        const auto &parent_flags = node.parent == no_node ? default_flags : flags[usize(node.parent)];
+        const auto &parent_flags = node.parent == no_node ? default_flags : flags[usize(node.parent)].line;
         Vec<Declaration> hints, in_line;
-        Winner winners[property_count];
+        Cascade cascade;
         if (node.kind == NodeKind::Element) {
-            for (const auto &sheet : sheets) {
-                const auto origin = sheet.state_->origin == StyleOrigin::Author ? 2u : 0u;
-                for (const auto &rule : sheet.state_->rules) {
-                    if (!rule.query.matches(viewport_width))
-                        continue;
-                    Option<Specificity> weight;
-                    for (const auto &selector : rule.selectors)
-                        if ((!weight || selector.weight > *weight) && matches(selector, document, id))
-                            weight = Some(Specificity(selector.weight));
-                    if (weight)
-                        offer(winners, rule.declarations, origin, *weight);
-                }
-            }
+            match_rules(document, id, cascade);
             if (!node.hint.is_empty()) {
                 hints = inline_declarations(node.hint.as_str());
-                offer(winners, hints, 1);
+                offer(cascade, hints, 1);
             }
             if (auto css = document.attribute(id, "style"_str)) {
                 in_line = inline_declarations(*css);
-                offer(winners, in_line, 2, {}, true);
+                offer(cascade, in_line, 2, {}, true);
             }
         }
 
         auto &style = styles[usize(id)];
-        auto &metadata = flags[usize(id)];
+        auto &metadata = flags[usize(id)].line;
+        style = ComputedStyle {};
+        metadata = LineHeight {};
         auto apply = [&](Property property) {
-            const auto *declaration = winners[static_cast<unsigned>(property)].declaration;
+            const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
             const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
             if (resolved == Resolution::Specified)
                 set_property(property, style, metadata, declaration->value.as_str(), parent, root_em);
@@ -2008,15 +2233,197 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<S
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;
-    };
-    // A moved node keeps its slot even if its new parent was created later.
-    for (usize i {}; i < nodes.len(); ++i) {
-        if (nodes[i].parent != no_node)
-            continue;
-        auto cursor = document.subtree(static_cast<NodeId>(i.to_primitive()));
-        while (auto id = cursor.next())
-            resolve(*id);
+        style.clears_floats_after = cascade.clears_after(style);
     }
-    return Ok(rstd::move(styles));
+
+    void invalidate(NodeId id) {
+        if (usize(id) < flags.len() && !flags[usize(id)].dirty) {
+            flags[usize(id)].dirty = true;
+            pending.push(NodeId(id));
+        }
+    }
+
+    void children_changed(NodeId parent) {
+        if (usize(parent) < flags.len() && !flags[usize(parent)].children_changed) {
+            flags[usize(parent)].children_changed = true;
+            groups_changed.push(NodeId(parent));
+        }
+    }
+
+    void track_children(const Document &document, NodeId parent, bool compare) {
+        const auto &children = document.node(parent).children;
+        auto &version = flags[usize(parent)].children_version;
+        // A child missing from this pass keeps its old version and cannot reuse its style on reattachment.
+        const auto old_version = version++;
+        const auto last = last_child ? edge_child(document, parent, true) : no_node;
+        auto previous = no_node;
+        unsigned remaining {};
+        for (auto id : children) {
+            const auto &node = document.node(id);
+            auto &info = flags[usize(id)];
+            const bool added = info.parent != parent || info.parent_version != old_version ||
+                               info.generation != node.generation;
+            if (compare && added) {
+                invalidate(id);
+                info.new_text = node.kind == NodeKind::Text;
+            }
+            if (node.kind == NodeKind::Element) {
+                const bool edge_changed = (first_child && (info.previous == no_node) != (previous == no_node)) ||
+                                          info.last != (last == id);
+                if (compare) {
+                    if (added || edge_changed) {
+                        invalidate(id);
+                        remaining = adjacent;
+                    } else {
+                        if (info.previous != previous)
+                            remaining = adjacent;
+                        if (remaining) {
+                            invalidate(id);
+                            --remaining;
+                        }
+                    }
+                }
+                info.previous = previous;
+                info.last = last == id;
+                previous = id;
+            }
+            info.parent = parent;
+            info.parent_version = version;
+            info.generation = node.generation;
+        }
+    }
+
+    auto uncovered(const Document &document, NodeId id) const -> bool {
+        auto parent = document.node(id).parent;
+        while (parent != no_node && parent != document.root() && !flags[usize(parent)].dirty)
+            parent = document.node(parent).parent;
+        return parent == document.root();
+    }
+
+    void expand(const Document &document) {
+        for (auto parent : groups_changed) {
+            if (!document.contains(parent))
+                continue;
+            if (parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str)
+                invalidate(parent);
+            for (auto p = parent; p != no_node; p = document.node(p).parent)
+                if (document.node(p).role == ContentRole::Select)
+                    invalidate(p);
+        }
+        if (flags[usize(document.root())].dirty)
+            return;
+        Vec<NodeId> groups;
+        for (usize i {}; i < pending.len(); ++i) {
+            const auto id = pending[i];
+            if (!document.contains(id) || document.node(id).kind != NodeKind::Element)
+                continue;
+            const auto parent = document.node(id).parent;
+            if (parent == no_node)
+                continue;
+            // Changes to the document element can affect rem units anywhere.
+            if (parent == document.root()) {
+                invalidate(parent);
+                break;
+            }
+            if (adjacent && !flags[usize(parent)].siblings) {
+                groups.push(NodeId(parent));
+                flags[usize(parent)].siblings = true;
+            }
+            // Changing an option can change a different option's :checked state.
+            for (auto p = parent; p != no_node; p = document.node(p).parent) {
+                if (document.node(p).role == ContentRole::Select)
+                    invalidate(p);
+                if (flags[usize(p)].dirty)
+                    break;
+            }
+        }
+        for (auto parent : groups) {
+            flags[usize(parent)].siblings = false;
+            if (flags[usize(parent)].dirty)
+                continue;
+            unsigned remaining {};
+            for (auto child : document.node(parent).children) {
+                if (document.node(child).kind != NodeKind::Element)
+                    continue;
+                if (flags[usize(child)].dirty)
+                    remaining = adjacent;
+                else if (remaining) {
+                    --remaining;
+                    invalidate(child);
+                }
+            }
+        }
+        for (auto parent : groups_changed) {
+            if (document.contains(parent) && !flags[usize(parent)].dirty && uncovered(document, parent))
+                track_children(document, parent, true);
+        }
+    }
+
+    auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width, bool detached) -> usize {
+        const auto nodes = document.nodes();
+        styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
+        flags.resize_with(nodes.len(), [] { return Flags {}; });
+        if (owner != &document || !current(sheets, viewport_width)) {
+            prepare(document, sheets, viewport_width);
+            invalidate(document.root());
+        }
+        if (!flags[usize(document.root())].dirty)
+            expand(document);
+        usize computed {};
+        auto resolve_subtree = [&](NodeId start) {
+            auto cursor = document.subtree(start);
+            while (auto id = cursor.next()) {
+                resolve(document, *id);
+                if (!detached)
+                    track_children(document, *id, false);
+                ++computed;
+            }
+        };
+        if (flags[usize(document.root())].dirty) {
+            has_root = false;
+            root_em = defaults.font_size;
+            resolve_subtree(document.root());
+        } else {
+            for (auto id : pending) {
+                if (!document.contains(id) || (document.node(id).kind != NodeKind::Element && !flags[usize(id)].new_text))
+                    continue;
+                if (uncovered(document, id))
+                    resolve_subtree(id);
+            }
+        }
+        for (auto id : pending)
+            if (usize(id) < flags.len())
+                flags[usize(id)].dirty = flags[usize(id)].new_text = false;
+        pending.clear();
+        for (auto parent : groups_changed)
+            if (usize(parent) < flags.len())
+                flags[usize(parent)].children_changed = false;
+        groups_changed.clear();
+        if (detached)
+            for (usize i { 1 }; i < nodes.len(); ++i) {
+                const auto id = static_cast<NodeId>(i.to_primitive());
+                if (nodes[i].parent == no_node && document.contains(id))
+                    resolve_subtree(id);
+            }
+        return computed;
+    }
+};
+
+StyleCache::StyleCache() : state_(Box<State>::make()) {}
+StyleCache::~StyleCache() = default;
+StyleCache::StyleCache(StyleCache &&) noexcept = default;
+auto StyleCache::operator=(StyleCache &&) noexcept -> StyleCache & = default;
+void StyleCache::clear() { state_ = Box<State>::make(); }
+void StyleCache::invalidate(NodeId id) { state_->invalidate(id); }
+void StyleCache::children_changed(NodeId parent) { state_->children_changed(parent); }
+auto StyleCache::styles() const -> slice<ComputedStyle> { return state_->styles.as_slice(); }
+auto StyleCache::update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<usize, Error> {
+    return Ok(state_->update(document, sheets, viewport_width, false));
+}
+
+auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) -> Result<Vec<ComputedStyle>, Error> {
+    StyleCache::State state;
+    state.update(document, sheets, viewport_width, true);
+    return Ok(rstd::move(state.styles));
 }
 } // namespace veccss

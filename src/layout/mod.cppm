@@ -134,6 +134,9 @@ class Layout {
     Size size_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
+    Vec<Option<Rect>> bounds_;
+    usize text_layouts_{};
+    void index_bounds(usize first);
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
     Option<usize> caret_draw_;
@@ -141,6 +144,7 @@ class Layout {
 
   public:
     auto size() const -> Size { return size_; }
+    auto text_layouts() const -> usize { return text_layouts_; }
     auto links() const [[clang::lifetimebound]] -> slice<LinkBox> { return links_.as_slice(); }
     auto link_occurrences() const [[clang::lifetimebound]] -> slice<LinkOccurrence> {
         return link_occurrences_.as_slice();
@@ -152,6 +156,25 @@ class Layout {
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto caret() const -> Option<Rect>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
+};
+
+// Retains plain paragraphs from the last layout. Clear when fonts or the text backend change.
+class ParagraphCache {
+    struct Entry {
+        String text, family;
+        TextStyle style;
+        Scalar width, line_height, indent;
+        TextAlign alignment;
+        WhiteSpace white_space;
+        Direction direction;
+        Size size;
+        Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
+    };
+    rstd::collections::HashMap<usize, Entry> entries_;
+    friend class DocumentLayout;
+
+  public:
+    void clear() { entries_.clear(); }
 };
 
 struct LayoutOptions {
@@ -166,6 +189,7 @@ struct LayoutOptions {
     NodeId highlighted_option { no_node };
     Scalar scroll_y {};
     Option<ref<str>> editing_text;
+    ParagraphCache *paragraphs {};
 };
 
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text,
