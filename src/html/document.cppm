@@ -92,6 +92,10 @@ struct ParserMutation {
     bool character_data {};
     Option<String> previous_text;
 };
+struct MergedAttributes {
+    NodeHandle target;
+    usize first;
+};
 
 // The document must be fresh and outlive the parser. A pause exposes a closed script.
 // An inserted script may write again. Returning false queues it for the next advance.
@@ -105,6 +109,8 @@ class DocumentParser {
     auto advance() -> Result<NodeId, Error>;
     void observe(NodeId target, ParserObservation direct, ParserObservation subtree);
     auto take_mutations() -> Vec<ParserMutation>;
+    // Consume before modifying the nodes published by advance or write.
+    auto take_merged_attributes() -> Vec<MergedAttributes>;
     // Without an executor, defer the inserted input until advance().
     auto write(ref<str> markup) -> bool;
     using InsertedScript = dyn<rstd::Fn<bool(NodeId)>>;

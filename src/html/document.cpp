@@ -631,6 +631,7 @@ class TreeBuilder {
     };
     rstd::collections::HashMap<NodeId, Observations> observed_;
     Vec<ParserMutation> mutations_;
+    Vec<MergedAttributes> merged_attributes_;
     usize old_text_bytes_{};
     rstd::collections::HashSet<usize> metadata_nodes_;
     rstd::collections::HashMap<usize, Node> format_tokens_;
@@ -1371,8 +1372,16 @@ class TreeBuilder {
 
     auto route(const Token &token, ref<str> tag) -> Route {
         auto merge = [&](NodeId id) {
+            const auto first = result_.tree.node(id).attributes.len();
             attributes(id, token);
             update_element(result_.tree, id);
+            if (pause_scripts_ && result_.tree.node(id).attributes.len() > first) {
+                const auto target = result_.tree.handle(id);
+                for (const auto &change : merged_attributes_)
+                    if (change.target == target)
+                        return Route::Ignore;
+                merged_attributes_.push({ target, first });
+            }
             return Route::Ignore;
         };
         if (tag == "html"_str)
@@ -1756,6 +1765,9 @@ class TreeBuilder {
         old_text_bytes_ = {};
         return rstd::exchange(mutations_, Vec<ParserMutation>{});
     }
+    auto take_merged_attributes() -> Vec<MergedAttributes> {
+        return rstd::exchange(merged_attributes_, Vec<MergedAttributes>{});
+    }
 
     auto paused() const -> bool { return script_ != no_node; }
 
@@ -1909,6 +1921,9 @@ void DocumentParser::observe(NodeId target, ParserObservation direct, ParserObse
     state_->builder.observe(target, direct, subtree);
 }
 auto DocumentParser::take_mutations() -> Vec<ParserMutation> { return state_->builder.take_mutations(); }
+auto DocumentParser::take_merged_attributes() -> Vec<MergedAttributes> {
+    return state_->builder.take_merged_attributes();
+}
 
 auto DocumentParser::advance() -> Result<NodeId, Error> {
     auto &state = *state_;
