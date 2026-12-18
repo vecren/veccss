@@ -54,6 +54,7 @@ ul, dir, menu { list-style-type:disc; }
 ol { list-style-type:decimal; }
 ol ol, ul ul, ul ol, ol ul { margin-top:0; margin-bottom:0; }
 li { display:list-item; }
+iframe { border:2px inset; }
 table { display:table; box-sizing:border-box; border-spacing:2px; border-collapse:separate; text-indent:initial; }
 caption { display:table-caption; text-align:center; }
 colgroup { display:table-column-group; }
@@ -168,7 +169,7 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
 }
 
 // Only absolute dimensions participate in an image's aspect-ratio hint.
-auto hint_image_dimension(String &css, ref<str> property, ref<str> value) -> Option<ref<str>> {
+auto hint_dimension(String &css, ref<str> property, ref<str> value) -> Option<ref<str>> {
     value = trim(value);
     usize position {};
     while (digit(byte(value, position)))
@@ -343,14 +344,17 @@ void update_element(Document &tree, NodeId id) {
     hint(css, "background-color"_str, attr("bgcolor"_str));
     if (tag == "body"_str)
         hint(css, "color"_str, attr("text"_str));
-    if (tag == "img"_str) {
-        const auto width = hint_image_dimension(css, "width"_str, attr("width"_str));
-        const auto height = hint_image_dimension(css, "height"_str, attr("height"_str));
-        if (width && height) {
+    if (tag == "img"_str || tag == "iframe"_str) {
+        const auto width = hint_dimension(css, "width"_str, attr("width"_str));
+        const auto height = hint_dimension(css, "height"_str, attr("height"_str));
+        if (tag == "iframe"_str) {
+            if (auto border = tree.node(id).attribute("frameborder"_str); border && !leading_integer(*border).unwrap_or(0))
+                hint(css, "border-width"_str, "0px"_str);
+        } else if (width && height) {
             auto ratio = rstd::format("auto {} / {}", *width, *height);
             hint(css, "aspect-ratio"_str, ratio.as_str());
         }
-    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str, "iframe"_str })) {
+    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
         hint_length(css, "width"_str, attr("width"_str));
         hint_length(css, "height"_str, attr("height"_str));
     }
