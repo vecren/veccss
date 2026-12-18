@@ -632,6 +632,8 @@ class DocumentLayout {
     }
 
     auto intrinsic_size(const Node &node) -> Option<Size> {
+        if (node.image_broken && node.attribute("alt"_str))
+            return Some(Size{});
         return node.local_image ? node.local_image : intrinsic_size(node.resource.as_str());
     }
 

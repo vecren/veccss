@@ -1954,10 +1954,16 @@ auto Document::table_hint(NodeId id) const -> Option<ref<str>> {
 
 void Document::set_link(NodeId node, ref<str> target) { nodes_[usize(node)].link = String::make(target); }
 void Document::set_resource(NodeId node, ref<str> source) {
+    if (nodes_[usize(node)].resource.as_str() != source)
+        nodes_[usize(node)].image_broken = false;
     nodes_[usize(node)].resource = String::make(source);
     nodes_[usize(node)].local_image = None();
 }
+auto Document::set_image_broken(NodeId node, bool broken) -> bool {
+    return rstd::exchange(nodes_[usize(node)].image_broken, broken) != broken;
+}
 void Document::set_local_image(NodeId node, Size intrinsic) {
+    nodes_[usize(node)].image_broken = false;
     nodes_[usize(node)].resource = String {};
     nodes_[usize(node)].local_image = Some(intrinsic);
 }

@@ -135,6 +135,7 @@ struct Node {
     Option<bool> control_checked;
     bool dirty_checked {};
     bool form_associated {};
+    bool image_broken {};
     bool pending_script {};
     bool force_async {};
     Option<NodeId> control_selection;
@@ -155,8 +156,11 @@ struct Node {
     auto public_id() const [[clang::lifetimebound]] -> ref<str>;
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
-    auto has_image() const -> bool { return role == ContentRole::Image && (local_image || !resource.is_empty()); }
-    auto is_replaced() const -> bool { return role == ContentRole::Image || role == ContentRole::Frame; }
+    auto has_image() const -> bool {
+        return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
+               (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
+    }
+    auto is_replaced() const -> bool { return has_image() || role == ContentRole::Frame; }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
     auto storage_parent() const -> NodeId { return template_owner != no_node ? template_owner : parent_or_host(); }
 };
@@ -360,6 +364,7 @@ class Document {
     auto table_hint(NodeId id) const -> Option<ref<str>>;
     void set_link(NodeId node, ref<str> target);
     void set_resource(NodeId node, ref<str> source);
+    auto set_image_broken(NodeId node, bool broken) -> bool;
     void set_local_image(NodeId node, Size intrinsic);
     void set_list_start(NodeId node, int start);
     void set_list_value(NodeId node, int value);
