@@ -236,7 +236,8 @@ struct ImageSize {
 
 auto text_style(const ComputedStyle &style) -> TextStyle {
     const auto color = style.visibility == Visibility::Visible ? style.color : Color {};
-    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align };
+    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic,
+             style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice() };
 }
 
 auto byte_index(const String &text) -> Index { return static_cast<Index>(text.len().to_primitive()); }
@@ -852,10 +853,12 @@ class DocumentLayout {
                                source.spaces.is_empty();
         auto font = request.style;
         font.font_family = ""_str;
+        font.font_fallbacks = {};
         if (cacheable) {
             if (auto found = options_.paragraphs->entries_.get_mut(usize(owner))) {
                 auto &old = **found;
                 if (old.text.as_str() == request.text && old.family.as_str() == request.style.font_family &&
+                    old.fallbacks.as_slice() == request.style.font_fallbacks &&
                     old.style == font && old.width == width && old.line_height == request.line_height &&
                     old.indent == request.text_indent && old.alignment == request.alignment &&
                     old.white_space == request.white_space && old.direction == request.direction) {
@@ -869,7 +872,7 @@ class DocumentLayout {
         if (line && cacheable && line->images.is_empty() && line->links.is_empty() && line->inlines.is_empty() &&
             !line->caret && !line->hit && !line->clip && line->selection.is_empty())
             options_.paragraphs->entries_.insert(usize(owner), ParagraphCache::Entry {
-                source.text.clone(), style.font_family.clone(), font, width, request.line_height,
+                source.text.clone(), style.font_family.clone(), style.font_fallbacks.clone(), font, width, request.line_height,
                 request.text_indent, request.alignment, request.white_space, request.direction, line->size, line->data.clone(),
                 true, line->last_baseline });
         return line;

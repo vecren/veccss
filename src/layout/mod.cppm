@@ -12,6 +12,7 @@ struct TextStyle {
     unsigned font_weight { 400 };
     bool italic {}, underline {}, strike {};
     VerticalAlign vertical_align { VerticalAlign::Baseline };
+    slice<String> font_fallbacks;
     auto operator==(const TextStyle &) const -> bool = default;
 };
 struct TextSpan {
@@ -220,6 +221,7 @@ class Layout {
 class ParagraphCache {
     struct Entry {
         String text, family;
+        Vec<String> fallbacks;
         TextStyle style;
         Scalar width, line_height, indent;
         TextAlign alignment;

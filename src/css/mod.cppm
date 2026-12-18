@@ -201,6 +201,7 @@ struct ComputedStyle {
     BackgroundRepeat background_repeat { BackgroundRepeat::Repeat };
     Length text_indent;
     String font_family;
+    Vec<String> font_fallbacks;
     Scalar font_size { 16 }, line_height {};
     bool normal_line_height { true };
     unsigned font_weight { 400 };
@@ -220,6 +221,7 @@ struct Font {
     Scalar size;
     unsigned weight;
     bool italic;
+    Vec<String> fallbacks;
 };
 auto parse_font(ref<str> value) -> Option<Font>;
 auto parse_font_sources(ref<str> value) -> Option<Vec<String>>;

@@ -1514,17 +1514,24 @@ auto family_name(ref<str> value) -> Option<String> {
     return None();
 }
 
-auto family(ref<str> value) -> Option<String> {
+struct FontFamilies {
+    String first;
+    Vec<String> fallbacks;
+};
+
+auto family(ref<str> value) -> Option<FontFamilies> {
     Tokenizer list { value };
-    Option<String> first;
+    FontFamilies names;
     do {
         auto parsed = family_name(trim(list.read_components(","_str)));
         if (!parsed)
             return None();
-        if (!first)
-            first = rstd::move(parsed);
+        if (names.first.is_empty())
+            names.first = rstd::move(parsed).unwrap();
+        else
+            names.fallbacks.push(rstd::move(parsed).unwrap());
     } while (list.take(','));
-    return first;
+    return Some(rstd::move(names));
 }
 
 struct Decorations {
@@ -2436,7 +2443,7 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
         const auto value = trim(cursor.read_components(";"_str));
         cursor.take(';');
         if (same_keyword(name->as_str(), "font-family"_str)) {
-            if (auto parsed = family(value))
+            if (auto parsed = family_name(value))
                 face.descriptor.family = parsed.unwrap();
         } else if (same_keyword(name->as_str(), "src"_str)) {
             auto sources = font_sources(value);
@@ -2874,6 +2881,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::Family:
         style.font_family = other.font_family.clone();
+        style.font_fallbacks = other.font_fallbacks.clone();
         break;
     case P::Size:
         style.font_size = other.font_size;
@@ -3171,9 +3179,12 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderLeftStyle:
         style.border_style[border_index(property)] = lookup(value, border_styles).unwrap();
         break;
-    case P::Family:
-        style.font_family = family(value).unwrap();
+    case P::Family: {
+        auto names = family(value).unwrap();
+        style.font_family = rstd::move(names.first);
+        style.font_fallbacks = rstd::move(names.fallbacks);
         break;
+    }
     case P::Size:
         if (auto fixed = lookup(value, font_sizes))
             style.font_size = *fixed;
@@ -3263,7 +3274,8 @@ auto parse_font(ref<str> value) -> Option<Font> {
             return None();
         set_property(declaration.property, style, metrics, declaration, parent, parent.font_size);
     }
-    return Some(Font { rstd::move(style.font_family), style.font_size, style.font_weight, style.italic });
+    return Some(Font { rstd::move(style.font_family), style.font_size, style.font_weight, style.italic,
+                       rstd::move(style.font_fallbacks) });
 }
 
 auto MediaQuery::parse(ref<str> source) -> Option<MediaQuery> {
@@ -4573,8 +4585,21 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return keyword(flex_directions, flex.direction);
     if (name == "font-size"_str)
         return rstd::format("{}px", font_size);
-    if (name == "font-family"_str)
-        return font_family.clone();
+    if (name == "font-family"_str) {
+        String result;
+        auto append = [&](ref<str> family) {
+            if (family.contains(","_str) || family.contains("\""_str) || family.contains("\\"_str))
+                serialize_quoted(result, family);
+            else
+                result.push_str(family);
+        };
+        append(font_family.as_str());
+        for (const auto &fallback : font_fallbacks) {
+            result.push_str(", "_str);
+            append(fallback.as_str());
+        }
+        return result;
+    }
     if (name == "font-style"_str) {
         if (!italic)
             return String::make("normal"_str);
