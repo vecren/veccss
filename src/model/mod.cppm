@@ -162,6 +162,29 @@ struct Node {
 };
 
 class TreeCursor;
+class Document;
+
+class NodeIterator {
+    friend class Document;
+    struct Pointer {
+        NodeId node;
+        bool before;
+    };
+    struct Position {
+        NodeHandle root;
+        mutable Pointer reference;
+        mutable Option<Pointer> candidate;
+    };
+    rstd::rc::Rc<Position> position_;
+    explicit NodeIterator(NodeHandle root);
+
+  public:
+    auto reference() const -> NodeId { return position_->reference.node; }
+    auto before() const -> bool { return position_->reference.before; }
+    void begin();
+    auto advance(const Document &tree, bool forward) -> NodeId;
+    void finish(bool accepted);
+};
 
 class Document {
     Vec<Node> nodes_;
@@ -187,6 +210,9 @@ class Document {
     bool has_selected_content_ {};
     bool has_iframes_ {};
     usize pending_scripts_ {};
+    Vec<rstd::rc::Weak<NodeIterator::Position>> iterators_;
+    usize prune_iterators_ { 32 };
+    void before_removal(NodeId parent, NodeId child = no_node);
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
@@ -228,6 +254,8 @@ class Document {
     // Preorder including the start node. Structural changes invalidate the cursor.
     auto subtree(NodeId start, bool include_templates = false) const [[clang::lifetimebound]] -> TreeCursor;
     auto shadow_including_subtree(NodeId start) const [[clang::lifetimebound]] -> TreeCursor;
+    auto sibling(NodeId id, bool previous, bool elements = false) const -> NodeId;
+    auto node_iterator(NodeId root) -> NodeIterator;
     auto tree_root(NodeId start, bool composed = false) const -> NodeId;
     auto host_including_contains(NodeId ancestor, NodeId descendant) const -> bool;
     auto has_slots() const -> bool { return !slots_.is_empty(); }
