@@ -258,6 +258,7 @@ class Document {
     auto node_iterator(NodeId root) -> NodeIterator;
     auto tree_root(NodeId start, bool composed = false) const -> NodeId;
     auto host_including_contains(NodeId ancestor, NodeId descendant) const -> bool;
+    auto retarget(NodeId target, NodeId against) const -> NodeId;
     auto has_slots() const -> bool { return !slots_.is_empty(); }
     auto assigned_slot(NodeId id, bool open_only = false) const -> NodeId;
     auto assigned_nodes(NodeId slot, bool flatten = false) const -> Vec<NodeId>;

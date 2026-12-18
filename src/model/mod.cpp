@@ -396,6 +396,16 @@ auto Document::tree_root(NodeId start, bool composed) const -> NodeId {
     }
 }
 
+auto Document::retarget(NodeId target, NodeId against) const -> NodeId {
+    while (contains(target)) {
+        const auto root = tree_root(target);
+        if (node(root).host == no_node || host_including_contains(root, against))
+            return target;
+        target = node(root).host;
+    }
+    return no_node;
+}
+
 auto Document::host_including_contains(NodeId ancestor, NodeId descendant) const -> bool {
     if (!contains(descendant))
         return false;

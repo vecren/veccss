@@ -3069,13 +3069,30 @@ auto Layout::geometry(NodeId id) const -> Option<BoxGeometry> {
     return None();
 }
 
-auto Layout::hit_test(Point point) const -> Option<NodeId> {
-    for (auto i = boxes_.len(); i > modal_boxes_;) {
-        const auto &box = boxes_[--i];
+auto Layout::next_hit(Point point, usize &end) const -> Option<NodeId> {
+    while (end > modal_boxes_) {
+        const auto &box = boxes_[--end];
         if (box.pointer_events && box.bounds.contains(point) && (!box.clip || box.clip->contains(point)))
             return Some(NodeId(box.id));
     }
+    return None();
+}
+
+auto Layout::hit_test(Point point) const -> Option<NodeId> {
+    auto end = boxes_.len();
+    if (auto hit = next_hit(point, end))
+        return hit;
     return modal_ == no_node ? None<NodeId>() : Some(NodeId(modal_));
+}
+
+auto Layout::hit_test_all(Point point) const -> Vec<NodeId> {
+    Vec<NodeId> hits;
+    auto end = boxes_.len();
+    while (auto hit = next_hit(point, end))
+        hits.push(NodeId(*hit));
+    if (hits.is_empty() && modal_ != no_node)
+        hits.push(NodeId(modal_));
+    return hits;
 }
 
 auto Layout::caret() const -> Option<Rect> {

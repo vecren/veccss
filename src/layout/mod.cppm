@@ -187,6 +187,7 @@ class Layout {
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
     Option<usize> caret_draw_;
+    auto next_hit(Point point, usize &end) const -> Option<NodeId>;
     friend class DocumentLayout;
     friend class TableCache;
 
@@ -209,6 +210,7 @@ class Layout {
     auto padding_origin(NodeId id) const -> Option<Point>;
     auto geometry(NodeId id) const -> Option<BoxGeometry>;
     auto hit_test(Point point) const -> Option<NodeId>;
+    auto hit_test_all(Point point) const -> Vec<NodeId>;
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto caret() const -> Option<Rect>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
