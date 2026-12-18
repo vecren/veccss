@@ -415,7 +415,8 @@ auto Document::host_including_contains(NodeId ancestor, NodeId descendant) const
     return false;
 }
 
-void Document::invalidate_slots(NodeId parent) {
+void Document::invalidate_children(NodeId parent) {
+    hover_path_.clear();
     if (slots_.is_empty())
         return;
     slots_dirty_ = true;
@@ -510,6 +511,7 @@ auto Document::assign_slot(NodeId id, slice<NodeId> nodes) -> bool {
         }
     }
     slots_dirty_ = true;
+    hover_path_.clear();
     return true;
 }
 
@@ -665,7 +667,7 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
         slots_.insert(NodeId(id), Slot{});
     if (parent != no_node) {
         nodes_[usize(parent)].children.push(NodeId(id));
-        invalidate_slots(parent);
+        invalidate_children(parent);
     }
     return id;
 }
@@ -755,6 +757,7 @@ auto Document::attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options
     const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host,
                                       .mode = mode, .shadow_options = options });
     nodes_[usize(host)].shadow_root = id;
+    hover_path_.clear();
     shadow_roots_.push(NodeId(id));
     return Some(NodeId(id));
 }
@@ -770,9 +773,35 @@ auto Document::set_top_layer(NodeId id, TopLayerKind kind) -> bool {
     if (current != TopLayerKind::None)
         top_layer_.retain([&](NodeId item) { return item != id; });
     current = kind;
+    hover_path_.clear();
     if (kind != TopLayerKind::None)
         top_layer_.push(NodeId(id));
     return true;
+}
+
+auto Document::interaction_parent(NodeId id) const -> NodeId {
+    return node(id).top_layer == TopLayerKind::None ? layout_parent(id) : no_node;
+}
+
+auto Document::set_hovered_element(NodeId id) -> bool {
+    if (hovered_ == id || (id != no_node && (!contains(id) || node(id).kind != NodeKind::Element ||
+                                             tree_root(id, true) != root())))
+        return false;
+    hovered_ = id;
+    hover_path_.clear();
+    return true;
+}
+
+auto Document::hovered_elements() const -> slice<NodeId> {
+    if (hover_path_.is_empty()) {
+        for (auto id = hovered_; id != no_node && node(id).kind == NodeKind::Element; id = interaction_parent(id)) {
+            hover_path_.push(NodeId(id));
+            // A label also matches its control without designating that control's ancestors.
+            if (const auto control = label_control(id); control != no_node)
+                hover_path_.push(NodeId(control));
+        }
+    }
+    return hover_path_.as_slice();
 }
 
 void Document::set_focused_element(NodeId id, bool visible) {
@@ -783,6 +812,8 @@ void Document::set_focused_element(NodeId id, bool visible) {
 }
 
 void Document::clear_interaction_state(NodeId subtree) {
+    if (hovered_ != no_node && host_including_contains(subtree, hovered_))
+        set_hovered_element(no_node);
     if (focused_ != no_node && host_including_contains(subtree, focused_))
         set_focused_element(no_node, false);
     if (top_layer_.is_empty())
@@ -831,7 +862,7 @@ void Document::reparent(NodeId parent, NodeId child, NodeId reference, bool movi
         children.insert(i, NodeId(child));
     }
     nodes_[usize(child)].parent = parent;
-    invalidate_slots(parent);
+    invalidate_children(parent);
     update_text_controls(parent);
     reconcile_inserted(child);
 }
@@ -962,7 +993,7 @@ auto Document::detach_child(NodeId parent, NodeId child, bool moving) -> bool {
         }
         children.remove(i);
         nodes_[usize(child)].parent = no_node;
-        invalidate_slots(parent);
+        invalidate_children(parent);
         update_text_controls(parent);
         return true;
     }
@@ -992,8 +1023,8 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
         destination.push(NodeId(child));
     }
     children.clear();
-    invalidate_slots(from);
-    invalidate_slots(to);
+    invalidate_children(from);
+    invalidate_children(to);
     update_text_controls(from);
     update_text_controls(to);
     reconcile_inserted(to);
@@ -1027,7 +1058,7 @@ void Document::detach_children(NodeId parent) {
         nodes_[usize(child)].parent = no_node;
     }
     if (!children.is_empty())
-        invalidate_slots(parent);
+        invalidate_children(parent);
     children.clear();
     update_text_controls(parent);
 }
@@ -1239,18 +1270,24 @@ void Document::update_text_controls(NodeId id) {
 
 void Document::set_form_associated(NodeId id, bool associated) {
     nodes_[usize(id)].form_associated = associated;
+    hover_path_.clear();
 }
 
 namespace {
-auto form_by_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
+auto first_with_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
     if (name->is_empty())
         return no_node;
     auto cursor = tree.subtree(root);
     while (auto candidate = cursor.next()) {
         if (tree.unqualified_attribute(*candidate, "id"_str).unwrap_or(""_str) == name)
-            return tree.node(*candidate).is_html() && tree.node(*candidate).name.as_str() == "form"_str ? *candidate : no_node;
+            return *candidate;
     }
     return no_node;
+}
+
+auto form_by_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
+    const auto id = first_with_id(tree, root, name);
+    return id != no_node && tree.node(id).is_html() && tree.node(id).name.as_str() == "form"_str ? id : no_node;
 }
 
 auto resolve_form(const Document &tree, NodeId id, const auto &lookup) -> NodeId {
@@ -1265,6 +1302,28 @@ auto resolve_form(const Document &tree, NodeId id, const auto &lookup) -> NodeId
     return no_node;
 }
 } // namespace
+
+auto Document::label_control(NodeId id) const -> NodeId {
+    if (!contains(id) || !node(id).is_html() || node(id).name.as_str() != "label"_str)
+        return no_node;
+    const auto labelable = [&](NodeId candidate) {
+        if (candidate == no_node || !node(candidate).is_html())
+            return false;
+        const auto kind = control_kind(candidate);
+        const auto name = node(candidate).name.as_str();
+        return (kind != ControlKind::None && kind != ControlKind::Hidden) || node(candidate).form_associated ||
+               name == "meter"_str || name == "output"_str || name == "progress"_str;
+    };
+    if (auto name = unqualified_attribute(id, "for"_str)) {
+        const auto target = first_with_id(*this, tree_root(id), *name);
+        return labelable(target) ? target : no_node;
+    }
+    auto cursor = subtree(id);
+    while (auto child = cursor.next())
+        if (labelable(*child))
+            return *child;
+    return no_node;
+}
 
 auto Document::form_owner(NodeId id) const -> NodeId {
     return resolve_form(*this, id, [&](ref<str> name) { return form_by_id(*this, tree_root(id), name); });
@@ -1478,6 +1537,7 @@ auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
 }
 
 void Document::attribute_changed(NodeId id, ref<str> name) {
+    hover_path_.clear();
     if (!slots_.is_empty() && (names_equal(id, name, "slot"_str) ||
                                (slots_.contains_key(id) && names_equal(id, name, "name"_str))))
         slots_dirty_ = true;

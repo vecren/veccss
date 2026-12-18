@@ -55,6 +55,7 @@ enum class Match { Tag,
                    Focus,
                    FocusVisible,
                    FocusWithin,
+                   Hover,
                    Checked,
                    Valid,
                    Invalid,
@@ -351,6 +352,8 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     compound.conditions.push({ Match::FocusVisible });
                 else if (same_keyword(word, "focus-within"_str))
                     compound.conditions.push({ Match::FocusWithin });
+                else if (same_keyword(word, "hover"_str))
+                    compound.conditions.push({ Match::Hover });
                 else if (same_keyword(word, "checked"_str))
                     compound.conditions.push({ Match::Checked });
                 else if (same_keyword(word, "disabled"_str))
@@ -452,7 +455,7 @@ auto matches_attribute(Match match, ref<str> value, ref<str> wanted) -> bool {
 // :focus crosses tree scopes at their hosts. :focus-within follows the flat tree up to the top layer.
 auto focus_parent(const Document &doc, NodeId id, bool within) -> NodeId {
     if (within)
-        return doc.node(id).top_layer == TopLayerKind::None ? doc.layout_parent(id) : no_node;
+        return doc.interaction_parent(id);
     return doc.node(doc.tree_root(id)).host;
 }
 
@@ -502,6 +505,11 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
     case Match::Invalid:
         if (auto valid = doc.validity(id))
             return *valid == (condition.match == Match::Valid);
+        return false;
+    case Match::Hover:
+        for (auto hovered : doc.hovered_elements())
+            if (hovered == id)
+                return true;
         return false;
     case Match::FocusVisible:
         if (!doc.focus_visible())
@@ -3718,8 +3726,8 @@ struct StyleCache::State {
     unsigned adjacent {};
     bool first_child {}, last_child {}, empty_selector {}, indexed_children {};
     bool validity_selector {};
-    bool focus_selector {}, within_selector {}, focus_visible {};
-    Vec<NodeHandle> focus_chain, within_chain;
+    bool focus_selector {}, within_selector {}, hover_selector {}, focus_visible {};
+    Vec<NodeHandle> focus_chain, within_chain, hover_chain;
     Vec<const Compound *> descendant_anchors, sibling_anchors, filtered_siblings;
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
@@ -3770,6 +3778,7 @@ struct StyleCache::State {
                 empty_selector |= condition.match == Match::Empty;
                 focus_selector |= condition.match == Match::Focus || condition.match == Match::FocusVisible;
                 within_selector |= condition.match == Match::FocusWithin;
+                hover_selector |= condition.match == Match::Hover;
                 validity_selector |= condition.match == Match::Valid || condition.match == Match::Invalid;
             }
             for (const auto &predicate : part.predicates) {
@@ -3836,9 +3845,10 @@ struct StyleCache::State {
         applicability.clear();
         adjacent = 0;
         first_child = last_child = empty_selector = indexed_children = false;
-        validity_selector = focus_selector = within_selector = false;
+        validity_selector = focus_selector = within_selector = hover_selector = false;
         focus_chain.clear();
         within_chain.clear();
+        hover_chain.clear();
         descendant_anchors.clear();
         sibling_anchors.clear();
         filtered_siblings.clear();
@@ -4317,10 +4327,12 @@ struct StyleCache::State {
         for (auto id = document.focused_element(); id != no_node && document.node(id).kind == NodeKind::Element;
              id = focus_parent(document, id, within))
             current.push(document.handle(id));
+        update_chain(document, previous, rstd::move(current), within || focus_visible == document.focus_visible());
+    }
 
-        // Shared ancestors keep their state even when a focused subtree moves.
+    void update_chain(const Document &document, Vec<NodeHandle> &previous, Vec<NodeHandle> current, bool shared) {
         auto old_end = previous.len(), new_end = current.len();
-        if (within || focus_visible == document.focus_visible()) {
+        if (shared) {
             while (old_end > usize() && new_end > usize() && previous[old_end - usize(1)] == current[new_end - usize(1)]) {
                 --old_end;
                 --new_end;
@@ -4371,6 +4383,12 @@ struct StyleCache::State {
             update_focus(document, focus_chain, false);
         if (within_selector)
             update_focus(document, within_chain, true);
+        if (hover_selector) {
+            Vec<NodeHandle> current;
+            for (auto id : document.hovered_elements())
+                current.push(document.handle(id));
+            update_chain(document, hover_chain, rstd::move(current), true);
+        }
         focus_visible = document.focus_visible();
         // Selecting one radio can silently clear :checked on a different branch.
         if (!flags[usize(document.root())].dirty && radio_revision != document.radio_revision()) {

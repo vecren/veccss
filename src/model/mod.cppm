@@ -200,9 +200,11 @@ class Document {
     mutable rstd::collections::HashMap<NodeId, NodeId> assignments_;
     mutable Vec<NodeId> signaled_slots_;
     mutable bool slots_dirty_ {};
-    void invalidate_slots(NodeId parent);
+    void invalidate_children(NodeId parent);
     void update_slots() const;
     NodeId focused_ { no_node };
+    NodeId hovered_ { no_node };
+    mutable Vec<NodeId> hover_path_;
     bool focus_visible_ {};
     void clear_interaction_state(NodeId subtree);
     NameCase names_;
@@ -266,6 +268,9 @@ class Document {
     auto take_slot_changes() -> Vec<NodeId>;
     auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
     auto layout_parent(NodeId id) const -> NodeId;
+    auto interaction_parent(NodeId id) const -> NodeId;
+    auto set_hovered_element(NodeId id) -> bool;
+    auto hovered_elements() const [[clang::lifetimebound]] -> slice<NodeId>;
     auto focused_element() const -> NodeId { return focused_; }
     auto focus_visible() const -> bool { return focus_visible_; }
     void set_focused_element(NodeId id, bool visible);
@@ -310,6 +315,7 @@ class Document {
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
+    auto label_control(NodeId id) const -> NodeId;
     auto form_owner(NodeId id) const -> NodeId;
     void set_form_associated(NodeId id, bool associated);
     auto form_controls(NodeId form) const -> Vec<NodeId>;
