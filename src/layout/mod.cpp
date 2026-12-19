@@ -241,6 +241,22 @@ auto inset(Rect box, BoxEdges edges) -> Rect {
     return { box.x + edges.left, box.y + edges.top, max(0.0, box.width - edges.horizontal()), max(0.0, box.height - edges.vertical()) };
 }
 
+auto flex_alignment(const FlexStyle &container, const ComputedStyle &item) -> FlexAlign {
+    const auto &m = item.margin;
+    const bool cross_auto = container.row() ? m.top.unit == LengthUnit::Auto || m.bottom.unit == LengthUnit::Auto
+                                            : m.left.unit == LengthUnit::Auto || m.right.unit == LengthUnit::Auto;
+    return cross_auto ? FlexAlign::Start : (item.flex.align_self ? *item.flex.align_self : container.align);
+}
+
+auto content_height_basis(const ComputedStyle &style, Option<Scalar> height, Scalar vertical,
+                          Scalar margin, bool stretch) -> Option<Scalar> {
+    if (style.height.unit == LengthUnit::Auto)
+        return stretch && height ? Some(max(0., *height - margin - vertical)) : None<Scalar>();
+    if (style.height.unit == LengthUnit::Percent && !height)
+        return None();
+    return Some(content_size(style.height, height.unwrap_or(0.), style.font_size, vertical, style.border_box));
+}
+
 struct ImageSize {
     Option<Size> natural;
     Scalar ratio;
@@ -434,6 +450,13 @@ struct Paragraph {
     void line_break(const ComputedStyle &style, Link link) {
         pending_space = false;
         add("\n"_str, text_style(style), link);
+    }
+
+    void position(PositionedChild child, Option<usize> container = {}) {
+        // A zero-length range captures the static position without advancing the line.
+        const auto offset = byte_index(text);
+        positioned.push({ rstd::move(child), inlines.len(), container });
+        inlines.push({ { offset, offset }, no_node });
     }
 
     void spacing(Scalar advance, const ComputedStyle &style, Link link) {
@@ -738,7 +761,8 @@ class DocumentLayout {
         return node.local_image ? node.local_image : intrinsic_size(node.resource.as_str());
     }
 
-    auto inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis) -> Size {
+    auto inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis,
+                              bool stretch = false) -> Size {
         const auto &node = document_.node(id);
         const auto border = border_edges(format, width);
         const auto padding = padding_edges(format, width);
@@ -746,9 +770,7 @@ class DocumentLayout {
         const auto horizontal = border.horizontal() + padding.horizontal();
         const auto vertical = border.vertical() + padding.vertical();
         const ImageSize image { node.has_image() ? intrinsic_size(id) : None<Size>(), format };
-        Option<Scalar> definite;
-        if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
-            definite = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, vertical, format.border_box));
+        const auto definite = content_height_basis(format, height_basis, vertical, margin.vertical(), stretch);
         const bool embedded = node.role == ContentRole::Frame || node.is_svg_viewport();
         const auto fallback = definite ? *definite : format.font_size;
         const auto vertical_limits = height_limits(format, height_basis, vertical);
@@ -756,7 +778,7 @@ class DocumentLayout {
                                  ? image.automatic_width(definite, vertical_limits, embedded ? 300.0 : fallback)
                                  : content_size(format.width, width, format.font_size, horizontal, format.border_box);
         const auto advance = width_limits(format, width, horizontal).clamp(desired);
-        const auto height = vertical_limits.clamp(definite.unwrap_or(image.automatic_height(advance, embedded ? 150.0 : fallback)));
+        const auto height = vertical_limits.clamp(definite ? *definite : image.automatic_height(advance, embedded ? 150.0 : fallback));
         return { max(0.0, advance + horizontal + margin.horizontal()), max(0.0, height + vertical + margin.vertical()) };
     }
 
@@ -969,9 +991,16 @@ class DocumentLayout {
             label.pending_space = true;
     }
 
-    auto measure_paragraph(const Paragraph &source, const ComputedStyle &style, Scalar width, bool intrinsic = false, NodeId owner = no_node)
+    auto measure_paragraph(const Paragraph &source, const ComputedStyle &style, Scalar width,
+                           Option<IntrinsicWidth> intrinsic = {}, NodeId owner = no_node)
         -> Result<ParagraphLayout, Error> {
-        const TextRequest request { source.text.as_str(), text_style(style), width, style.line_height, used(style.text_indent, width, style.font_size), style.text_align, intrinsic ? WhiteSpace::NoWrap : style.white_space, style.direction, source.spans.as_slice(), source.images.as_slice(), source.links.as_slice(), source.inlines.as_slice(), source.spaces.as_slice(), intrinsic };
+        const auto mode = intrinsic.unwrap_or(IntrinsicWidth::MaxContent);
+        const auto space = intrinsic && mode == IntrinsicWidth::MaxContent ? WhiteSpace::NoWrap : style.white_space;
+        TextRequest request { source.text.as_str(), text_style(style), width, style.line_height,
+                              used(style.text_indent, width, style.font_size), style.text_align, space, style.direction,
+                              source.spans.as_slice(), source.images.as_slice(), source.links.as_slice(),
+                              source.inlines.as_slice(), source.spaces.as_slice(), intrinsic.is_some() };
+        request.intrinsic_width = mode;
         const bool cacheable = options_.paragraphs && owner != no_node && !intrinsic &&
                                source.spans.len() == usize(1) && source.spans[usize()].style == request.style &&
                                source.images.is_empty() && source.links.is_empty() && source.inlines.is_empty() &&
@@ -1106,14 +1135,18 @@ class DocumentLayout {
         }
     };
 
-    auto position_inlines(const Paragraph &source, slice<InlineGeometry> geometry, Point origin) -> Result<empty, Error> {
+    auto position_inlines(const Paragraph &source, slice<InlineGeometry> geometry, Point origin, Scalar height) -> Result<empty, Error> {
         for (const auto &entry : source.positioned) {
             auto child = entry.child;
-            child.anchor = origin;
-            if (!geometry.is_empty()) {
+            auto anchor = origin;
+            if (source.line_start && source.inlines[entry.marker].range.begin == byte_index(source.text)) {
+                anchor.y += height;
+            } else if (!geometry.is_empty()) {
                 if (const auto &marker = geometry[entry.marker].first)
-                    child.anchor = { marker->x, marker->y };
+                    anchor = { marker->x, marker->y };
             }
+            child.anchor.x += anchor.x;
+            child.anchor.y += anchor.y;
             const auto index = positioned_.len();
             defer_positioned(rstd::move(child));
             if (!entry.container)
@@ -1144,13 +1177,13 @@ class DocumentLayout {
             for (const auto &item : source.inlines)
                 if (item.id != no_node)
                     result_.boxes_.push({ item.id, { origin.x, origin.y, 0, 0 } });
-            if (auto placed = position_inlines(source, {}, origin); !placed)
+            if (auto placed = position_inlines(source, {}, origin, 0); !placed)
                 return Err(placed.unwrap_err());
             return Ok(Scalar {});
         }
         if (source.atomic_only && source.needs_atomic_layout && source.links.is_empty() && source.inlines.is_empty())
             return atomic_lines(source, style, origin, width, last_baseline);
-        auto result = measure_paragraph(source, style, width, false, owner);
+        auto result = measure_paragraph(source, style, width, {}, owner);
         if (result.is_err())
             return Err(result.unwrap_err());
         auto paragraph = rstd::move(result).unwrap();
@@ -1219,7 +1252,7 @@ class DocumentLayout {
                 return Err(placed.unwrap_err());
         }
         foreground(first);
-        if (auto placed = position_inlines(source, geometry.as_slice(), origin); !placed)
+        if (auto placed = position_inlines(source, geometry.as_slice(), origin, size.height); !placed)
             return Err(placed.unwrap_err());
         return Ok(Scalar(size.height));
     }
@@ -1421,7 +1454,7 @@ class DocumentLayout {
     }
 
     auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth,
-                        Option<Scalar> height, bool intrinsic = false, Option<usize> container = {})
+                        Option<Scalar> height, Option<IntrinsicWidth> intrinsic = {}, Option<usize> container = {})
         -> Result<empty, Error> {
         if (depth > max_depth)
             return Err(Error::Limit);
@@ -1448,7 +1481,8 @@ class DocumentLayout {
         else if (format.atomic_inline() && node.role == ContentRole::Normal) {
             Placement placement { .containing_height = height, .external_margins = true };
             if (intrinsic || (!format.is_table() && format.width.unit == LengthUnit::Auto)) {
-                auto preferred = preferred_width(id, width, depth, height, intrinsic ? WidthMeasure::Contribution : WidthMeasure::Preferred);
+                auto preferred = preferred_width(id, width, depth, height, intrinsic ? WidthMeasure::Contribution : WidthMeasure::Preferred,
+                                                 intrinsic.unwrap_or(IntrinsicWidth::MaxContent));
                 if (!preferred)
                     return Err(preferred.unwrap_err());
                 if (intrinsic) {
@@ -1488,12 +1522,8 @@ class DocumentLayout {
             for (auto child : document_.layout_children(id)) {
                 const auto &child_style = style(child);
                 if (out_of_flow(child_style.position)) {
-                    if (!intrinsic && item_kind(document_.node(child), child_style) == ItemKind::Positioned) {
-                        // A zero-length range captures the static position without advancing the line.
-                        const auto offset = byte_index(paragraph.text);
-                        paragraph.positioned.push({ { child, {}, link, depth + 1 }, paragraph.inlines.len(), container });
-                        paragraph.inlines.push({ { offset, offset }, no_node });
-                    }
+                    if (!intrinsic && item_kind(document_.node(child), child_style) == ItemKind::Positioned)
+                        paragraph.position({ child, {}, link, depth + 1 }, container);
                     continue;
                 }
                 auto visited = inline_content(paragraph, child, width, link, depth + 1, height, intrinsic, container);
@@ -1522,15 +1552,17 @@ class DocumentLayout {
         grid::Axis columns, rows;
         Scalar width, row_gap;
     };
-    auto prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar> height, Index depth) -> Result<GridLayout, Error>;
+    auto prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar> height, Index depth,
+                      IntrinsicWidth mode = IntrinsicWidth::MaxContent) -> Result<GridLayout, Error>;
     auto grid(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth) -> Result<Scalar, Error>;
     enum class ContainingBlock { Positioned,
                                  Transformed,
                                  Viewport };
     auto place_positioned(usize first, Rect containing, ContainingBlock kind) -> Result<empty, Error>;
-    enum class WidthMeasure { Preferred, Contribution };
+    enum class WidthMeasure { Preferred, Contribution, Content };
     auto preferred_width(NodeId id, Scalar width, Index depth, Option<Scalar> height_basis = {},
-                         WidthMeasure measure = WidthMeasure::Preferred) -> Result<Scalar, Error>;
+                         WidthMeasure measure = WidthMeasure::Preferred, IntrinsicWidth mode = IntrinsicWidth::MaxContent)
+        -> Result<Scalar, Error>;
 
     struct TableGrid {
         struct Cell {
@@ -1691,7 +1723,10 @@ class DocumentLayout {
             const auto child = item.id;
             const auto &child_style = style(child);
             if (out_of_flow(child_style.position)) {
-                defer_positioned({ child, { origin.x + item.shift.x, y + item.shift.y }, item.link, item.depth });
+                if (text.line_start && !text.text.is_empty())
+                    text.position({ child, item.shift, item.link, item.depth });
+                else
+                    defer_positioned({ child, { origin.x + item.shift.x, y + item.shift.y }, item.link, item.depth });
                 continue;
             }
             if (child_style.display == Display::Inline || child_style.atomic_inline() || document_.node(child).is_text()) {
@@ -2055,7 +2090,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     return Ok(Scalar(height + margin.vertical()));
 }
 
-auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Option<Scalar> height_basis, WidthMeasure measure)
+auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Option<Scalar> height_basis,
+                                     WidthMeasure measure, IntrinsicWidth mode)
     -> Result<Scalar, Error> {
     if (depth > max_depth)
         return Err(Error::Limit);
@@ -2074,19 +2110,19 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     };
     // A percentage depending on the parent's intrinsic width cannot size the parent.
     const bool cyclic = measure == WidthMeasure::Contribution && format.width.unit == LengthUnit::Percent && !node.is_replaced();
-    if (!cyclic && format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
+    if (measure != WidthMeasure::Content && !cyclic && format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
         return measured_width(content_size(format.width, width, format.font_size, extra, format.border_box));
+    if (measure == WidthMeasure::Contribution && format.width.unit == LengthUnit::MaxContent)
+        mode = IntrinsicWidth::MaxContent;
     if (node.has_image() || node.role == ContentRole::Frame)
         return Ok(Scalar(inline_replaced_size(id, format, width, height_basis).width));
-    Option<Scalar> height;
-    if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
-        height = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, border.vertical() + padding.vertical(), format.border_box));
+    const auto height = content_height_basis(format, height_basis, border.vertical() + padding.vertical(), margin.vertical(), false);
     Scalar maximum {}, float_width {};
     Paragraph source;
     auto flush = [&]() -> Result<empty, Error> {
         if (source.text.is_empty())
             return Ok(empty {});
-        auto measured = measure_paragraph(source, format, width, true);
+        auto measured = measure_paragraph(source, format, width, Some(IntrinsicWidth(mode)));
         if (!measured)
             return Err(measured.unwrap_err());
         if (!valid_extent(measured->size.width))
@@ -2097,16 +2133,17 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
         return Ok(empty {});
     };
     if (node.is_text() || node.role != ContentRole::Normal) {
-        auto added = inline_content(source, id, width, {}, depth, height, true);
+        auto added = inline_content(source, id, width, {}, depth, height, Some(IntrinsicWidth(mode)));
         if (!added)
             return Err(added.unwrap_err());
     } else if (format.is_grid()) {
-        auto tracks = prepare_grid(id, {}, height, depth);
+        auto tracks = prepare_grid(id, {}, height, depth, mode);
         if (!tracks)
             return Err(tracks.unwrap_err());
         maximum = tracks->width;
     } else if (format.is_flex()) {
         const bool row = format.flex.row();
+        const bool single_line = row && !(format.flex.wrap && mode == IntrinsicWidth::MinContent);
         // Percentage gutters have no definite basis during intrinsic sizing.
         const auto gap = used(format.flex.column_gap, 0, format.font_size);
         bool first = true;
@@ -2122,13 +2159,16 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
                 const auto basis = content_size(flex.basis, width, child_style.font_size, inset, child_style.border_box);
                 contribution = width_limits(child_style, width, inset).clamp(basis) + inset +
                                resolve_edges(child_style.margin, width, child_style.font_size).horizontal();
+            } else if (row && height && !format.flex.wrap && document_.node(child).has_image() &&
+                       child_style.height.unit == LengthUnit::Auto && flex_alignment(format.flex, child_style) == FlexAlign::Stretch) {
+                contribution = inline_replaced_size(child, child_style, width, height, true).width;
             } else {
-                auto item = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution);
+                auto item = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
                 if (!item)
                     return Err(item.unwrap_err());
                 contribution = *item;
             }
-            maximum = row ? maximum + (first ? 0 : gap) + contribution : max(maximum, contribution);
+            maximum = single_line ? maximum + (first ? 0 : gap) + contribution : max(maximum, contribution);
             first = false;
         }
     } else {
@@ -2139,7 +2179,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
                 document_.node(child).top_layer != TopLayerKind::None)
                 continue;
             if (child_style.display == Display::Inline || child_style.atomic_inline()) {
-                auto added = inline_content(source, child, width, {}, depth + 1, height, true);
+                auto added = inline_content(source, child, width, {}, depth + 1, height, Some(IntrinsicWidth(mode)));
                 if (!added)
                     return Err(added.unwrap_err());
                 continue;
@@ -2147,7 +2187,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
             auto measured = flush();
             if (!measured)
                 return Err(measured.unwrap_err());
-            auto child_width = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution);
+            auto child_width = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
             if (!child_width)
                 return Err(child_width.unwrap_err());
             if (child_style.floating == FloatSide::None || child_style.clear != ClearSide::None)
@@ -2244,6 +2284,7 @@ namespace {
 struct FlexItem {
     NodeId id;
     Scalar extras {}, basis {}, target {}, cross {};
+    Scalar minimum_cap {}, transferred {};
     SizeLimits limits;
     FlexAlign align { FlexAlign::Stretch };
     Scalar grow {}, shrink {};
@@ -2360,6 +2401,8 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     auto &measurement = probe ? **probe : *this;
     Vec<FlexItem> items;
     Vec<NodeId> positioned;
+    Scalar occupied {};
+    bool minimum_can_grow {};
     for (auto child : document_.layout_children(id)) {
         const auto &node = document_.node(child);
         const auto &format = style(child);
@@ -2378,10 +2421,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto horizontal = border.horizontal() + padding.horizontal();
         const auto vertical = border.vertical() + padding.vertical();
         FlexItem item { child };
-        const auto &m = format.margin;
-        const bool cross_auto = row ? m.top.unit == LengthUnit::Auto || m.bottom.unit == LengthUnit::Auto
-                                    : m.left.unit == LengthUnit::Auto || m.right.unit == LengthUnit::Auto;
-        item.align = cross_auto ? FlexAlign::Start : (format.flex.align_self ? *format.flex.align_self : flex.align);
+        item.align = flex_alignment(flex, format);
         item.extras = row ? horizontal + margin.horizontal() : vertical + margin.vertical();
         item.grow = format.flex.grow;
         item.shrink = format.flex.shrink;
@@ -2397,20 +2437,16 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const bool fit_cross = !row && format.width.unit == LengthUnit::Auto && (item.align != FlexAlign::Stretch || flex.wrap);
         const ImageSize image { row && node.has_image() ? measurement.intrinsic_size(child) : None<Size>(), format };
         if (row && node.has_image() && image.ratio > 0) {
-            Option<Scalar> cross;
-            if (format.height.unit != LengthUnit::Auto && (height || format.height.unit != LengthUnit::Percent))
-                cross = Some(content_size(format.height, height.unwrap_or(0.), format.font_size, vertical, format.border_box));
-            else if (height && !flex.wrap && item.align == FlexAlign::Stretch)
-                cross = Some(max(0., *height - margin.vertical() - vertical));
+            const auto cross = content_height_basis(format, height, vertical, margin.vertical(),
+                                                    !flex.wrap && item.align == FlexAlign::Stretch);
             const auto vertical_limits = height_limits(format, height, vertical);
+            const auto automatic = image.automatic_width(cross, vertical_limits, format.font_size);
             if (!definite)
-                item.basis = image.automatic_width(cross, vertical_limits, format.font_size);
+                item.basis = automatic;
             if (format.min_width.unit == LengthUnit::Auto && format.overflow_x == Overflow::Visible && image.natural) {
-                auto minimum = image.automatic_width(None<Scalar>(), vertical_limits, format.font_size);
+                auto minimum = automatic;
                 if (format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
                     minimum = min(minimum, content_size(format.width, width, format.font_size, horizontal, format.border_box));
-                else if (cross)
-                    minimum = min(minimum, vertical_limits.clamp(*cross) * image.ratio);
                 item.limits.lower = min(item.limits.upper, minimum);
             }
         } else if ((row && !definite) || fit_cross) {
@@ -2443,6 +2479,20 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         if (!valid_extent(item.basis))
             return Err(Error::Limit);
         item.target = item.limits.clamp(item.basis);
+        if (row && !node.is_replaced() && format.min_width.unit == LengthUnit::Auto && format.overflow_x == Overflow::Visible) {
+            item.minimum_cap = item.limits.upper;
+            if (format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
+                item.minimum_cap = min(item.minimum_cap, content_size(format.width, width, format.font_size, horizontal, format.border_box));
+            if (format.aspect_ratio && format.height.unit != LengthUnit::Auto &&
+                (format.height.unit != LengthUnit::Percent || height)) {
+                auto cross = content_size(format.height, height.unwrap_or(0.), format.font_size, vertical, format.border_box);
+                cross = height_limits(format, height, vertical).clamp(cross);
+                const bool outer = format.border_box && !format.aspect_ratio_fallback;
+                item.transferred = max(0., (cross + (outer ? vertical : 0.)) * *format.aspect_ratio - (outer ? horizontal : 0.));
+            }
+            minimum_can_grow |= item.minimum_cap > item.target && (definite || item.transferred > item.target);
+        }
+        occupied += item.target + item.extras + (items.is_empty() ? 0. : main_gap);
         items.push(rstd::move(item));
     }
     auto place_absolute = [&](Scalar natural_height) {
@@ -2468,6 +2518,20 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         return place_absolute(limits.clamp(0));
     }
 
+    // An auto basis already fits its min-content width. A smaller explicit basis can change line breaks.
+    if (row && (occupied > main || minimum_can_grow)) {
+        for (auto &item : items) {
+            if (item.minimum_cap <= 0 || (!item.shrink && item.minimum_cap <= item.target))
+                continue;
+            auto min_content = measurement.preferred_width(item.id, width, depth + 1, height,
+                                                           WidthMeasure::Content, IntrinsicWidth::MinContent);
+            if (!min_content)
+                return Err(min_content.unwrap_err());
+            const auto minimum = max(item.transferred, *min_content - item.extras);
+            item.limits.lower = min(item.minimum_cap, minimum);
+            item.target = item.limits.clamp(item.basis);
+        }
+    }
     Vec<FlexLine> lines;
     FlexLine line {};
     for (usize i {}; i < items.len(); ++i) {
@@ -2583,7 +2647,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     return place_absolute(row ? cross_size : main);
 }
 
-auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar> height, Index depth)
+auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar> height, Index depth, IntrinsicWidth mode)
     -> Result<GridLayout, Error> {
     const auto &container = style(id);
     const auto &alignment = container.alignment();
@@ -2613,7 +2677,7 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
         if (cell.span > 1 || (!track.automatic && (width || track.fraction == 0)) ||
             (width && placement.columns == 1 && stretch))
             continue;
-        auto preferred = preferred_width(cell.id, width.unwrap_or(0.), depth + 1, {}, WidthMeasure::Contribution);
+        auto preferred = preferred_width(cell.id, width.unwrap_or(0.), depth + 1, {}, WidthMeasure::Contribution, mode);
         if (!preferred)
             return Err(preferred.unwrap_err());
         track.size = max(track.size, *preferred);

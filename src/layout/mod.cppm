@@ -52,6 +52,7 @@ inline constexpr auto line_alignment(TextAlign align, Direction direction, bool 
         return LineAlignment::Center;
     return align == TextAlign::Right ? LineAlignment::Right : LineAlignment::Left;
 }
+enum class IntrinsicWidth { MinContent, MaxContent };
 struct TextRequest {
     ref<str> text;
     TextStyle style;
@@ -68,6 +69,7 @@ struct TextRequest {
     bool editable {};
     Index cursor {};
     TextRange selection;
+    IntrinsicWidth intrinsic_width { IntrinsicWidth::MaxContent };
 };
 struct TextBox {
     Index index;
