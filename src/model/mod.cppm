@@ -33,6 +33,7 @@ struct Point {
 };
 struct Size {
     Scalar width {}, height {};
+    auto operator==(const Size &) const -> bool = default;
 };
 struct Rect {
     Scalar x {}, y {}, width {}, height {};

@@ -18,19 +18,23 @@ struct TextStyle {
 struct TextSpan {
     TextRange range;
     TextStyle style;
+    auto operator==(const TextSpan &) const -> bool = default;
 };
 struct LinkRange {
     TextRange range;
     ref<str> target;
     NodeId id { no_node };
+    auto operator==(const LinkRange &) const -> bool = default;
 };
 struct InlineRange {
     TextRange range;
     NodeId id { no_node };
+    auto operator==(const InlineRange &) const -> bool = default;
 };
 struct InlineSpace {
     TextRange range;
     Scalar advance;
+    auto operator==(const InlineSpace &) const -> bool = default;
 };
 struct InlineImage {
     TextRange range;
@@ -40,6 +44,7 @@ struct InlineImage {
     NodeId id { no_node };
     Option<Scalar> baseline;
     auto ascent() const -> Scalar { return baseline ? *baseline : size.height; }
+    auto operator==(const InlineImage &) const -> bool = default;
 };
 enum class LineAlignment { Left, Right, Center };
 inline constexpr auto line_alignment(TextAlign align, Direction direction, bool overflow) -> LineAlignment {
@@ -71,6 +76,7 @@ struct TextRequest {
     TextRange selection;
     IntrinsicWidth intrinsic_width { IntrinsicWidth::MaxContent };
     TextOverflow text_overflow { TextOverflow::Clip };
+    auto operator==(const TextRequest &) const -> bool = default;
 };
 struct TextBox {
     Index index;
@@ -272,7 +278,7 @@ class Layout {
         usize first;
     };
     Vec<Option<NodeBounds>> bounds_;
-    usize text_layouts_ {}, measured_cells_ {}, reused_cells_ {};
+    usize text_layouts_ {}, paragraph_cache_hits_ {}, measured_cells_ {}, reused_cells_ {};
     void index_bounds(usize first);
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
@@ -287,6 +293,7 @@ class Layout {
     auto has_fixed() const -> bool { return has_fixed_; }
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
+    auto paragraph_cache_hits() const -> usize { return paragraph_cache_hits_; }
     auto measured_cells() const -> usize { return measured_cells_; }
     auto reused_cells() const -> usize { return reused_cells_; }
     auto links() const [[clang::lifetimebound]] -> slice<LinkBox> { return links_.as_slice(); }
@@ -318,27 +325,35 @@ class Layout {
                Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}) const;
 };
 
-// Retains plain paragraphs from the last layout. Clear when fonts or the text backend change.
+// Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.
 class ParagraphCache {
     struct Entry {
-        String text, family;
-        Vec<String> fallbacks;
-        TextStyle style;
-        Scalar width, line_height, indent;
-        TextAlign alignment;
-        WhiteSpace white_space;
-        Direction direction;
-        TextOverflow text_overflow;
-        Size size;
-        Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
-        bool used;
-        Option<Scalar> last_baseline;
+        TextRequest request;
+        Vec<String> strings;
+        Vec<TextSpan> spans;
+        Vec<InlineImage> images;
+        Vec<LinkRange> links;
+        Vec<InlineRange> inlines;
+        Vec<InlineSpace> spaces;
+        rstd::sync::Arc<ParagraphLayout> result;
+        usize bytes;
+        bool used { true };
+        Entry(const TextRequest &, const rstd::sync::Arc<ParagraphLayout> &, usize, usize);
     };
-    rstd::collections::HashMap<usize, Entry> entries_;
+    using Variants = Vec<Box<Entry>>;
+    rstd::collections::HashMap<NodeId, Variants> entries_;
+    usize bytes_ {};
+    auto lookup(NodeId, const TextRequest &) -> Option<rstd::sync::Arc<ParagraphLayout>>;
+    void remember(NodeId, const TextRequest &, const rstd::sync::Arc<ParagraphLayout> &);
+    void keep(NodeId);
+    void finish();
     friend class DocumentLayout;
 
   public:
-    void clear() { entries_.clear(); }
+    void clear() {
+        entries_.clear();
+        bytes_ = {};
+    }
 };
 
 struct LayoutOptions {

@@ -545,6 +545,112 @@ auto clipped(Rect box, Rect port) -> Rect {
 }
 } // namespace
 
+ParagraphCache::Entry::Entry(const TextRequest &input, const rstd::sync::Arc<ParagraphLayout> &line, usize count, usize cost)
+    : request(input), strings(Vec<String>::with_capacity(count)), spans(Vec<TextSpan>::from(input.spans)),
+      images(Vec<InlineImage>::from(input.images)), links(Vec<LinkRange>::from(input.links)),
+      inlines(Vec<InlineRange>::from(input.inlines)), spaces(Vec<InlineSpace>::from(input.spaces)),
+      result(line.clone()), bytes(cost) {
+    // The string array must not grow after we bind the fallback slices.
+    auto own = [&](ref<str> value) {
+        strings.push(String::make(value));
+        return strings[strings.len() - usize(1)].as_str();
+    };
+    auto save_style = [&](TextStyle &style) {
+        style.font_family = own(style.font_family);
+        const auto first = strings.len();
+        for (const auto &name : style.font_fallbacks)
+            strings.push(name.clone());
+        style.font_fallbacks = strings.as_slice()[Range<usize> { first, strings.len() }];
+    };
+    request.text = own(input.text);
+    save_style(request.style);
+    for (auto &span : spans)
+        save_style(span.style);
+    for (auto &image : images)
+        image.source = own(image.source);
+    for (auto &link : links)
+        link.target = own(link.target);
+    request.spans = spans.as_slice();
+    request.images = images.as_slice();
+    request.links = links.as_slice();
+    request.inlines = inlines.as_slice();
+    request.spaces = spaces.as_slice();
+}
+
+auto ParagraphCache::lookup(NodeId owner, const TextRequest &request) -> Option<rstd::sync::Arc<ParagraphLayout>> {
+    if (auto entries = entries_.get_mut(owner)) {
+        for (auto &entry : **entries) {
+            if (entry->request == request) {
+                entry->used = true;
+                return Some(entry->result.clone());
+            }
+        }
+    }
+    return None();
+}
+
+void ParagraphCache::remember(NodeId owner, const TextRequest &request, const rstd::sync::Arc<ParagraphLayout> &line) {
+    // Bound both constraint variants per owner and retained inputs and geometry per document.
+    constexpr auto budget = usize(8 * 1024 * 1024);
+    auto entries = entries_.get_mut(owner);
+    if (entries && (*entries)->len() >= usize(8))
+        return;
+    auto bytes = usize(sizeof(Entry) + sizeof(ParagraphLayout)) +
+                 request.spans.len() * usize(sizeof(TextSpan)) + request.images.len() * usize(sizeof(InlineImage)) +
+                 request.links.len() * usize(sizeof(LinkRange)) + request.inlines.len() * usize(sizeof(InlineRange)) +
+                 request.spaces.len() * usize(sizeof(InlineSpace)) +
+                 (line->images.len() + line->links.len() + line->inlines.len()) * usize(sizeof(TextBox)) +
+                 line->selection.len() * usize(sizeof(Rect));
+    usize count {};
+    auto add = [&](ref<str> value) {
+        ++count;
+        bytes += usize(sizeof(String)) + value->len();
+    };
+    auto add_style = [&](const TextStyle &style) {
+        add(style.font_family);
+        for (const auto &name : style.font_fallbacks)
+            add(name.as_str());
+    };
+    add(request.text);
+    add_style(request.style);
+    for (const auto &span : request.spans)
+        add_style(span.style);
+    for (const auto &image : request.images)
+        add(image.source);
+    for (const auto &link : request.links)
+        add(link.target);
+    if (bytes > budget - bytes_)
+        return;
+    bytes_ += bytes;
+    auto entry = Box<Entry>::make(request, line, count, bytes);
+    if (entries)
+        (*entries)->push(rstd::move(entry));
+    else {
+        Variants variants;
+        variants.push(rstd::move(entry));
+        entries_.insert(NodeId(owner), rstd::move(variants));
+    }
+}
+
+void ParagraphCache::keep(NodeId owner) {
+    if (auto entries = entries_.get_mut(owner))
+        for (auto &entry : **entries)
+            entry->used = true;
+}
+
+void ParagraphCache::finish() {
+    entries_.retain([&](NodeId, Variants &entries) {
+        for (auto i = entries.len(); i > usize();) {
+            auto &entry = entries[--i];
+            if (!rstd::exchange(entry->used, false)) {
+                bytes_ -= entry->bytes;
+                entries.remove(i);
+            }
+        }
+        return !entries.is_empty();
+    });
+}
+
 class DocumentLayout {
     const Document &document_;
     slice<ComputedStyle> styles_;
@@ -1050,9 +1156,28 @@ class DocumentLayout {
             label.pending_space = true;
     }
 
+    auto layout_text(NodeId owner, const TextRequest &request) -> Result<rstd::sync::Arc<ParagraphLayout>, Error> {
+        if (options_.paragraphs) {
+            if (auto cached = options_.paragraphs->lookup(owner, request)) {
+                ++result_.paragraph_cache_hits_;
+                return Ok(rstd::move(cached).unwrap());
+            }
+        }
+        ++result_.text_layouts_;
+        auto measured = text_->layout(request);
+        if (!measured)
+            return Err(measured.unwrap_err());
+        if (request.intrinsic)
+            *measured = ParagraphLayout { .size = measured->size, .last_baseline = measured->last_baseline };
+        auto line = rstd::sync::Arc<ParagraphLayout>::make(rstd::move(measured).unwrap());
+        if (options_.paragraphs)
+            options_.paragraphs->remember(owner, request, line);
+        return Ok(rstd::move(line));
+    }
+
     auto measure_paragraph(const Paragraph &source, const ComputedStyle &style, Scalar width,
                            Option<IntrinsicWidth> intrinsic = {}, NodeId owner = no_node)
-        -> Result<ParagraphLayout, Error> {
+        -> Result<rstd::sync::Arc<ParagraphLayout>, Error> {
         const auto mode = intrinsic.unwrap_or(IntrinsicWidth::MaxContent);
         const auto space = intrinsic && mode == IntrinsicWidth::MaxContent ? WhiteSpace::NoWrap : style.white_space;
         TextRequest request { source.text.as_str(), text_style(style), width, style.line_height,
@@ -1063,36 +1188,7 @@ class DocumentLayout {
         if (!intrinsic && space == WhiteSpace::NoWrap && style.overflow_x != Overflow::Visible &&
             style.text_overflow == TextOverflow::Ellipsis && source.images.is_empty() && !scroll_offset(owner).x)
             request.text_overflow = style.text_overflow;
-        const bool cacheable = options_.paragraphs && owner != no_node && !intrinsic &&
-                               source.spans.len() == usize(1) && source.spans[usize()].style == request.style &&
-                               source.images.is_empty() && source.links.is_empty() && source.inlines.is_empty() &&
-                               source.spaces.is_empty();
-        auto font = request.style;
-        font.font_family = ""_str;
-        font.font_fallbacks = {};
-        if (cacheable) {
-            if (auto found = options_.paragraphs->entries_.get_mut(usize(owner))) {
-                auto &old = **found;
-                if (old.text.as_str() == request.text && old.family.as_str() == request.style.font_family &&
-                    old.fallbacks.as_slice() == request.style.font_fallbacks &&
-                    old.style == font && old.width == width && old.line_height == request.line_height &&
-                    old.indent == request.text_indent && old.alignment == request.alignment &&
-                    old.white_space == request.white_space && old.direction == request.direction &&
-                    old.text_overflow == request.text_overflow) {
-                    old.used = true;
-                    return Ok(ParagraphLayout { .size = old.size, .data = old.data.clone(), .last_baseline = old.last_baseline });
-                }
-            }
-        }
-        ++result_.text_layouts_;
-        auto line = text_->layout(request);
-        if (line && cacheable && line->images.is_empty() && line->links.is_empty() && line->inlines.is_empty() &&
-            !line->caret && !line->hit && !line->clip && line->selection.is_empty())
-            options_.paragraphs->entries_.insert(usize(owner), ParagraphCache::Entry {
-                source.text.clone(), style.font_family.clone(), style.font_fallbacks.clone(), font, width,
-                request.line_height, request.text_indent, request.alignment, request.white_space, request.direction,
-                request.text_overflow, line->size, line->data.clone(), true, line->last_baseline });
-        return line;
+        return layout_text(owner, request);
     }
 
     auto place_object(const Paragraph &source, usize index, Rect bounds, Scalar width) -> Result<empty, Error> {
@@ -1136,12 +1232,12 @@ class DocumentLayout {
         Scalar ascent {}, descent {};
         if ((style.normal_line_height || style.line_height > 0) && style.font_size > 0) {
             // Only the parent strut needs font metrics. Object extents are CSS geometry.
-            ++result_.text_layouts_;
-            auto strut = text_->layout({ .text = " "_str, .style = text_style(style), .line_height = style.line_height, .intrinsic = true });
+            auto strut = layout_text(no_node, { .text = " "_str, .style = text_style(style), .line_height = style.line_height, .intrinsic = true });
             if (!strut)
                 return Err(strut.unwrap_err());
-            ascent = strut->last_baseline.unwrap_or(Scalar(strut->size.height));
-            descent = strut->size.height - ascent;
+            const auto &metrics = **strut;
+            ascent = metrics.last_baseline ? *metrics.last_baseline : metrics.size.height;
+            descent = metrics.size.height - ascent;
         }
         const bool wrap = style.white_space == WhiteSpace::Normal || style.white_space == WhiteSpace::PreWrap;
         const bool rtl = style.direction == Direction::Rtl;
@@ -1253,7 +1349,7 @@ class DocumentLayout {
         auto result = measure_paragraph(source, style, width, {}, owner);
         if (result.is_err())
             return Err(result.unwrap_err());
-        auto paragraph = rstd::move(result).unwrap();
+        const auto &paragraph = **result;
         const auto size = paragraph.size;
         if (last_baseline)
             *last_baseline = paragraph.last_baseline;
@@ -1300,15 +1396,12 @@ class DocumentLayout {
             result_.boxes_.push({ id, bounds, { border.left, border.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
         }
-        const auto *placements = &paragraph.images;
         if (source.has_visible_text) {
-            auto retained = rstd::sync::Arc<ParagraphLayout>::make(rstd::move(paragraph));
-            placements = &retained->images;
             result_.draws_.push({ .kind = Layout::Kind::Text,
                                   .bounds = { origin.x, origin.y, max(size.width, width), size.height },
-                                  .paragraph = Some(rstd::move(retained)) });
+                                  .paragraph = Some(rstd::move(result).unwrap()) });
         }
-        for (const auto &image : *placements) {
+        for (const auto &image : paragraph.images) {
             if (usize(image.index) >= source.images.len() || !valid_extent(image.bounds.width) ||
                 !valid_extent(image.bounds.height) || !__builtin_isfinite(image.bounds.x) || !__builtin_isfinite(image.bounds.y))
                 return Err(Error::Backend);
@@ -1888,6 +1981,18 @@ class DocumentLayout {
         : document_(document), styles_(styles.styles()), text_(text), options_(options), tables_(&tables), style_cache_(&styles) {}
 
     auto run(Scalar width) -> Result<Layout, Error> {
+        auto result = layout_document(width);
+        if (options_.paragraphs) {
+            if (result)
+                options_.paragraphs->finish();
+            else
+                options_.paragraphs->clear();
+        }
+        return result;
+    }
+
+  private:
+    auto layout_document(Scalar width) -> Result<Layout, Error> {
         if (!valid_extent(width) || !valid_extent(options_.viewport_height) || styles_.len() != document_.nodes().len())
             return Err(Error::InvalidInput);
         const auto canvas = options_.canvas_background;
@@ -1970,10 +2075,6 @@ class DocumentLayout {
             }
         }
         result_.size_ = { width, height.unwrap() };
-        if (options_.paragraphs)
-            options_.paragraphs->entries_.retain([](usize, ParagraphCache::Entry &entry) {
-                return rstd::exchange(entry.used, false);
-            });
         return Ok(rstd::move(result_));
     }
 };
@@ -2107,7 +2208,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
             auto appended = inline_content(inline_only, id, content_width, link, depth, definite_height);
             if (appended.is_err())
                 return Err(appended.unwrap_err());
-            return paragraph(inline_only, format, content, content_width, no_node, &last_baseline);
+            return paragraph(inline_only, format, content, content_width, id, &last_baseline);
         }
         const bool isolated = format.overflow_x != Overflow::Visible || format.overflow_y != Overflow::Visible ||
                               format.display == Display::TableCell || format.atomic_inline() || node.parent == document_.root();
@@ -2218,12 +2319,13 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     auto flush = [&]() -> Result<empty, Error> {
         if (source.text.is_empty())
             return Ok(empty {});
-        auto measured = measure_paragraph(source, format, width, Some(IntrinsicWidth(mode)));
+        auto measured = measure_paragraph(source, format, width, Some(IntrinsicWidth(mode)), id);
         if (!measured)
             return Err(measured.unwrap_err());
-        if (!valid_extent(measured->size.width))
+        const auto advance = (*measured)->size.width;
+        if (!valid_extent(advance))
             return Err(Error::Backend);
-        maximum = max(maximum, measured->size.width);
+        maximum = max(maximum, advance);
         float_width = 0;
         source = {};
         return Ok(empty {});
@@ -2679,8 +2781,11 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         }
         total += current.cross;
     }
-    if (probe)
+    if (probe) {
         image_sizes_ = rstd::move(measurement.image_sizes_);
+        result_.text_layouts_ += measurement.result_.text_layouts_;
+        result_.paragraph_cache_hits_ += measurement.result_.paragraph_cache_hits_;
+    }
     const auto cross_size = row ? height.unwrap_or(limits.clamp(total)) : width;
     const auto extra = flex.align_content == FlexAlign::Stretch ? max(0., cross_size - total) / Scalar(lines.len().to_primitive()) : 0;
     const auto distribution = flex.wrap ? spacing(flex.align_content, cross_size - total, lines.len()) : Spacing {};
@@ -2919,10 +3024,8 @@ auto DocumentLayout::measure_cell(TableGrid::Cell &part, Scalar width, Option<Sc
                 ++result_.reused_cells_;
                 for (const auto &box : cell.boxes) {
                     result_.boxes_.push(Layout::Box(box));
-                    if (options_.paragraphs) {
-                        if (auto old = options_.paragraphs->entries_.get_mut(usize(box.id)))
-                            (*old)->used = true;
-                    }
+                    if (options_.paragraphs)
+                        options_.paragraphs->keep(box.id);
                 }
                 for (const auto &draw : cell.draws)
                     result_.draws_.push(draw.clone());
