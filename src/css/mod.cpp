@@ -76,7 +76,13 @@ struct Condition {
     bool any_namespace {};
 };
 struct Selector;
-enum class Function { Is, Where, Not, Has, Nth, Host, HostContext };
+enum class Function { Is,
+                      Where,
+                      Not,
+                      Has,
+                      Nth,
+                      Host,
+                      HostContext };
 struct Predicate {
     Function kind;
     Vec<Selector> arguments;
@@ -101,7 +107,9 @@ struct Specificity {
         return tags > other.tags;
     }
 };
-enum class PseudoElement { None, Before, After };
+enum class PseudoElement { None,
+                           Before,
+                           After };
 struct Selector {
     Vec<Compound> compounds;
     Specificity weight;
@@ -165,7 +173,8 @@ auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
         if (!minus)
             cursor.take('+');
         const bool coefficient = digit(cursor.peek());
-        const auto value = coefficient ? number(minus) : minus ? -1 : 1;
+        const auto value = coefficient ? number(minus) : minus ? -1
+                                                               : 1;
         if (lower(cursor.peek()) == 'n') {
             cursor.advance();
             predicate.a = value;
@@ -413,7 +422,9 @@ auto any_word(ref<str> input, auto accept) -> bool {
     return false;
 }
 auto includes_word(ref<str> input, ref<str> target) -> bool {
-    return any_word(input, [&](ref<str> word) { return word == target; });
+    return any_word(input, [&](ref<str> word) {
+        return word == target;
+    });
 }
 auto edge_child(const Document &doc, NodeId parent, bool last) -> NodeId {
     const auto &children = doc.node(parent).children;
@@ -439,16 +450,23 @@ auto previous_element(const Document &doc, NodeId id) -> NodeId {
 }
 auto matches_attribute(Match match, ref<str> value, ref<str> wanted) -> bool {
     switch (match) {
-    case Match::Attribute: return true;
-    case Match::Exact: return value == wanted;
-    case Match::Includes: return includes_word(value, wanted);
-    case Match::Prefix: return !wanted->is_empty() && value->starts_with(wanted);
-    case Match::Suffix: return !wanted->is_empty() && value->ends_with(wanted);
-    case Match::Substring: return !wanted->is_empty() && value->contains(wanted);
+    case Match::Attribute:
+        return true;
+    case Match::Exact:
+        return value == wanted;
+    case Match::Includes:
+        return includes_word(value, wanted);
+    case Match::Prefix:
+        return !wanted->is_empty() && value->starts_with(wanted);
+    case Match::Suffix:
+        return !wanted->is_empty() && value->ends_with(wanted);
+    case Match::Substring:
+        return !wanted->is_empty() && value->contains(wanted);
     case Match::Dash:
         return value == wanted || (value->len() > wanted->len() && byte_at(value, wanted->len()) == '-' &&
                                    part(value, {}, wanted->len()) == wanted);
-    default: return false;
+    default:
+        return false;
     }
 }
 
@@ -689,14 +707,17 @@ struct MatchingContext {
         switch (test.kind) {
         case Function::Host:
         case Function::Is:
-        case Function::Where: return any(test.arguments, id);
+        case Function::Where:
+            return any(test.arguments, id);
         case Function::HostContext:
             for (auto current = id; current != no_node && remaining; current = doc.node(current).parent_or_host())
                 if (any(test.arguments, current))
                     return true;
             return false;
-        case Function::Not: return !any(test.arguments, id);
-        case Function::Nth: return nth(test, id);
+        case Function::Not:
+            return !any(test.arguments, id);
+        case Function::Nth:
+            return nth(test, id);
         case Function::Has:
             for (const auto &selector : test.arguments)
                 if (has(selector, id))
@@ -1022,7 +1043,9 @@ constexpr Keyword<FlexDirection> flex_directions[] {
     { "row-reverse"_str, FlexDirection::RowReverse },
     { "column-reverse"_str, FlexDirection::ColumnReverse },
 };
-enum class Wrap { None, Forward, Reverse };
+enum class Wrap { None,
+                  Forward,
+                  Reverse };
 constexpr Keyword<Wrap> flex_wrap[] {
     { "nowrap"_str, Wrap::None },
     { "wrap"_str, Wrap::Forward },
@@ -1374,7 +1397,7 @@ auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
     auto component = trim(cursor.read_components(",)"_str));
     bool direction = true;
     if (auto angle = numeric(component); angle &&
-        same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
+                                         same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
         const f64 radians(angle->number * 0.017453292519943295);
         gradient.direction = { radians.sin().to_primitive(), -radians.cos().to_primitive() };
     } else if (same_keyword(component, "to right"_str))
@@ -1644,7 +1667,11 @@ auto valid(Property property, ref<str> value) -> bool {
         if (same_keyword(value, "none"_str) || same_keyword(value, "strict"_str) || same_keyword(value, "content"_str))
             return true;
         constexpr Keyword<unsigned> types[] {
-            { "size"_str, 1 }, { "inline-size"_str, 1 }, { "layout"_str, 2 }, { "style"_str, 4 }, { "paint"_str, 8 },
+            { "size"_str, 1 },
+            { "inline-size"_str, 1 },
+            { "layout"_str, 2 },
+            { "style"_str, 4 },
+            { "paint"_str, 8 },
         };
         Tokenizer cursor { value };
         unsigned mask {};
@@ -1687,8 +1714,7 @@ auto valid(Property property, ref<str> value) -> bool {
             return true;
         if (property == P::FlexBasis && same_keyword(value, "content"_str))
             return true;
-        auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis ||
-                                   property == P::MinWidth || property == P::MinHeight);
+        auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis || property == P::MinWidth || property == P::MinHeight);
         return parsed && parsed->value >= 0;
     }
     case P::BorderTop:
@@ -1853,8 +1879,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         output.push({ property, String::make(value), important });
     } else if (property == P::AspectRatio) {
         if (auto ratio = aspect_ratio(value))
-            output.push({ .property = property, .value = String::make(value), .important = important,
-                          .ratio = *ratio });
+            output.push({ .property = property, .value = String::make(value), .important = important, .ratio = *ratio });
     } else if (property == P::BorderSpacing) {
         Declaration result { property, String::make(value), important };
         Tokenizer cursor { value };
@@ -1878,8 +1903,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (!suffix->is_empty() && suffix != "%"_str)
             return;
         const auto opacity = suffix->is_empty() ? number->number : number->number / 100;
-        output.push({ .property = property, .value = String::make(value), .important = important,
-                      .opacity = rstd::cmp::min(1., rstd::cmp::max(0., opacity)) });
+        output.push({ .property = property, .value = String::make(value), .important = important, .opacity = rstd::cmp::min(1., rstd::cmp::max(0., opacity)) });
     } else if (property == P::GridRow || property == P::GridColumn) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "auto"_str)) {
@@ -1916,8 +1940,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         Tokenizer cursor { value };
         auto string = cursor.quoted();
         if (string && cursor.end())
-            output.push({ .property = property, .value = rstd::move(string).unwrap(), .important = important,
-                          .resolved = Resolution::Specified, .quoted = true });
+            output.push({ .property = property, .value = rstd::move(string).unwrap(), .important = important, .resolved = Resolution::Specified, .quoted = true });
     } else if (valid(property, value))
         output.push({ property, String::make(value), important });
 }
@@ -2235,8 +2258,7 @@ auto next_variable(Tokenizer &cursor) -> Option<usize> {
 
 void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (custom_name(name)) {
-        output.push({ .property = P::Custom, .value = String::make(value), .important = important,
-                      .name = String::make(name) });
+        output.push({ .property = P::Custom, .value = String::make(value), .important = important, .name = String::make(name) });
         return;
     }
     Tokenizer cursor { value };
@@ -2415,9 +2437,7 @@ auto font_sources(ref<str> value) -> Option<Vec<String>> {
             if (!format || !entry.take(')') || !entry.end())
                 continue;
             bool supported {};
-            for (auto known : { "woff"_str, "woff2"_str, "opentype"_str, "truetype"_str,
-                                "woff-variations"_str, "woff2-variations"_str, "opentype-variations"_str,
-                                "truetype-variations"_str })
+            for (auto known : { "woff"_str, "woff2"_str, "opentype"_str, "truetype"_str, "woff-variations"_str, "woff2-variations"_str, "opentype-variations"_str, "truetype-variations"_str })
                 supported |= same_keyword(format->as_str(), known);
             if (!supported)
                 continue;
@@ -2546,14 +2566,22 @@ struct GeneratedCascade {
 
     auto target(Property property) -> Winner * {
         switch (property) {
-        case P::Content: return &content;
-        case P::Color: return &color;
-        case P::Display: return &display;
-        case P::Clear: return &clear;
-        case P::WhiteSpace: return &white_space;
-        case P::Position: return &position;
-        case P::Float: return &floating;
-        default: return nullptr;
+        case P::Content:
+            return &content;
+        case P::Color:
+            return &color;
+        case P::Display:
+            return &display;
+        case P::Clear:
+            return &clear;
+        case P::WhiteSpace:
+            return &white_space;
+        case P::Position:
+            return &position;
+        case P::Float:
+            return &floating;
+        default:
+            return nullptr;
         }
     }
 
@@ -2568,9 +2596,7 @@ struct GeneratedCascade {
     }
 
     auto spaces(const ComputedStyle &host) const -> WhiteSpace {
-        return lookup(white_space.value(), whitespace_modes).unwrap_or(
-            white_space.declaration && white_space.declaration->resolved == Resolution::Initial ?
-                WhiteSpace::Normal : host.white_space);
+        return lookup(white_space.value(), whitespace_modes).unwrap_or(white_space.declaration && white_space.declaration->resolved == Resolution::Initial ? WhiteSpace::Normal : host.white_space);
     }
 
     auto clears(const ComputedStyle &host) const -> bool {
@@ -2613,18 +2639,19 @@ struct Cascade {
 void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
            bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
     for (const auto &declaration : declarations) {
-        auto *target = pseudo == PseudoElement::After ? cascade.after.target(declaration.property)
-                     : pseudo == PseudoElement::Before ? cascade.before.target(declaration.property)
-                                                       : cascade.target(declaration);
+        auto *target = pseudo == PseudoElement::After    ? cascade.after.target(declaration.property)
+                       : pseudo == PseudoElement::Before ? cascade.before.target(declaration.property)
+                                                         : cascade.target(declaration);
         if (!target)
             continue;
         auto &winner = *target;
-        const unsigned rank = origin == 2 ? (declaration.important ? 4 : 3)
-                              : origin == 3 ? (declaration.important ? 5 : 2) : origin;
+        const unsigned rank = origin == 2   ? (declaration.important ? 4 : 3)
+                              : origin == 3 ? (declaration.important ? 5 : 2)
+                                            : origin;
         if (winner.declaration) {
-            if (winner.rank != rank ? winner.rank > rank :
-                winner.in_line != in_line ? winner.in_line :
-                winner.weight != weight ? winner.weight > weight : winner.order > order)
+            if (winner.rank != rank ? winner.rank > rank : winner.in_line != in_line ? winner.in_line
+                                                       : winner.weight != weight     ? winner.weight > weight
+                                                                                     : winner.order > order)
                 continue;
         }
         winner = { &declaration, weight, rank, in_line, order };
@@ -2944,8 +2971,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                 }
             }
             const auto margin = property >= P::MarginTop && property <= P::MarginLeft;
-            return relative ? Length { percent, LengthUnit::Percent, pixels } :
-                              Length { margin ? pixels : rstd::cmp::max(0., pixels) };
+            return relative ? Length { percent, LengthUnit::Percent, pixels } : Length { margin ? pixels : rstd::cmp::max(0., pixels) };
         }
         return computed_length(length(value, true).unwrap(), style.font_size, root_em, viewport);
     };
@@ -3274,8 +3300,7 @@ auto parse_font(ref<str> value) -> Option<Font> {
             return None();
         set_property(declaration.property, style, metrics, declaration, parent, parent.font_size);
     }
-    return Some(Font { rstd::move(style.font_family), style.font_size, style.font_weight, style.italic,
-                       rstd::move(style.font_fallbacks) });
+    return Some(Font { rstd::move(style.font_family), style.font_size, style.font_weight, style.italic, rstd::move(style.font_fallbacks) });
 }
 
 auto MediaQuery::parse(ref<str> source) -> Option<MediaQuery> {
@@ -3378,13 +3403,19 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
         auto resolve = *resolve_url;
         for (auto &source : imports)
             source = (*resolve)(source.as_str()).unwrap_or(String {});
-        imports.retain([](const String &source) { return !source.is_empty(); });
+        imports.retain([](const String &source) {
+            return !source.is_empty();
+        });
         for (auto &face : faces) {
             for (auto &source : face.sources)
                 source = (*resolve)(source.as_str()).unwrap_or(String {});
-            face.sources.retain([](const String &source) { return !source.is_empty(); });
+            face.sources.retain([](const String &source) {
+                return !source.is_empty();
+            });
         }
-        faces.retain([](const FontFace &face) { return !face.sources.is_empty(); });
+        faces.retain([](const FontFace &face) {
+            return !face.sources.is_empty();
+        });
         for (auto &rule : rules)
             for (auto &declaration : rule.declarations)
                 for (auto &image : declaration.images)
@@ -3392,7 +3423,11 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
                         image.source = (*resolve)(image.source.as_str()).unwrap_or(String {});
     }
     auto contents = rstd::sync::Arc<State::Contents>::make(State::Contents {
-        origin, rstd::move(rules), rstd::move(imports), rstd::move(faces), rstd::move(order) });
+        origin,
+        rstd::move(rules),
+        rstd::move(imports),
+        rstd::move(faces),
+        rstd::move(order) });
     return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { rstd::move(contents) })));
 }
 
@@ -3477,7 +3512,8 @@ void serialize_quoted(String &result, ref<str> value) {
     while (auto item = chars.next()) {
         const auto ch = item->to_primitive();
         if (ch == '\n' || ch == '\r' || ch == '\f') {
-            result.push_str(ch == '\n' ? "\\a "_str : ch == '\r' ? "\\d "_str : "\\c "_str);
+            result.push_str(ch == '\n' ? "\\a "_str : ch == '\r' ? "\\d "_str
+                                                                 : "\\c "_str);
             continue;
         }
         if (ch == '"' || ch == '\\')
@@ -3714,7 +3750,10 @@ struct StyleCache::State {
     struct Variable {
         String name;
         Option<String> value;
-        enum { Pending, Visiting, Done, Cyclic } state { Pending };
+        enum { Pending,
+               Visiting,
+               Done,
+               Cyclic } state { Pending };
     };
     struct Flags {
         LineHeight line;
@@ -3753,7 +3792,9 @@ struct StyleCache::State {
 
     auto inline_style(const Document &document, NodeId id) -> StyleDeclaration & {
         if (inline_styles.len() <= usize(id))
-            inline_styles.resize_with(usize(id) + usize(1), [] { return None<StyleDeclaration>(); });
+            inline_styles.resize_with(usize(id) + usize(1), [] {
+                return None<StyleDeclaration>();
+            });
         auto &cached = inline_styles[usize(id)];
         const auto source = document.unqualified_attribute(id, "style"_str).unwrap_or(""_str);
         if (!cached || cached->state_->source.as_str() != source)
@@ -3832,7 +3873,8 @@ struct StyleCache::State {
             universal.push(rstd::move(candidate));
             return;
         }
-        auto &map = key->match == Match::Tag ? tags : key->match == Match::Id ? ids : classes;
+        auto &map = key->match == Match::Tag ? tags : key->match == Match::Id ? ids
+                                                                              : classes;
         auto name = key->name.clone();
         if (key->match == Match::Tag)
             name.as_mut_str()->make_ascii_lowercase();
@@ -3895,8 +3937,7 @@ struct StyleCache::State {
                         continue;
                 }
                 if (matches_subject(*entry.selector, document, id, entry.scope.id, relative))
-                    offer(cascade, entry.rule->declarations, host ? 3u : entry.origin, entry.selector->weight, false,
-                          entry.order, entry.selector->pseudo);
+                    offer(cascade, entry.rule->declarations, host ? 3u : entry.origin, entry.selector->weight, false, entry.order, entry.selector->pseudo);
             }
         };
         auto lookup = [&](const IndexMap &map, ref<str> name) {
@@ -4015,8 +4056,8 @@ struct StyleCache::State {
     void resolve(const Document &document, NodeId id, RelativeMatches &relative, HintCache &shared_hints) {
         const LineHeight default_flags;
         const auto &node = document.node(id);
-        flags[usize(id)].shadow = node.host != no_node ? id :
-                                  node.parent == no_node ? no_node : flags[usize(node.parent)].shadow;
+        flags[usize(id)].shadow = node.host != no_node ? id : node.parent == no_node ? no_node
+                                                                                     : flags[usize(node.parent)].shadow;
         auto parent_id = document.assigned_slot(id);
         if (parent_id == no_node)
             parent_id = node.parent_or_host();
@@ -4046,7 +4087,8 @@ struct StyleCache::State {
         auto &style = styles[usize(id)];
         auto &info = flags[usize(id)];
         info.variable_parent = parent_id != no_node && flags[usize(parent_id)].variables.is_empty()
-                                  ? flags[usize(parent_id)].variable_parent : parent_id;
+                                   ? flags[usize(parent_id)].variable_parent
+                                   : parent_id;
         info.variables.clear();
         Substitution substitution { *this, info.variable_parent, cascade, info.variables };
         for (const auto &winner : cascade.variables)
@@ -4082,8 +4124,7 @@ struct StyleCache::State {
             const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
             const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
             if (resolved == Resolution::Specified)
-                set_property(property, style, metadata, *declaration, parent, root_em,
-                             { width.unwrap_or(0.), height.unwrap_or(0.) });
+                set_property(property, style, metadata, *declaration, parent, root_em, { width.unwrap_or(0.), height.unwrap_or(0.) });
             else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
                 copy_property(property, style, metadata, parent, parent_flags);
             else if (property >= P::BorderTopColor && property <= P::BorderLeftColor)
@@ -4114,7 +4155,9 @@ struct StyleCache::State {
             for (auto &side : style.border_side_colors)
                 side = None();
         }
-        auto invisible = [](BorderStyle edge) { return edge == BorderStyle::None || edge == BorderStyle::Hidden; };
+        auto invisible = [](BorderStyle edge) {
+            return edge == BorderStyle::None || edge == BorderStyle::Hidden;
+        };
         if (invisible(style.border_style[0]))
             style.border_width.top = {};
         if (invisible(style.border_style[1]))
@@ -4137,7 +4180,7 @@ struct StyleCache::State {
         else if (node.is_text())
             style.vertical_align = parent.vertical_align;
         else if ((style.display == Display::Inline || style.atomic_inline()) && (out_of_flow(style.position) ||
-                     style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
+                                                                                 style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
             style.display = style.is_table() ? Display::Table : Display::Block;
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
@@ -4325,7 +4368,7 @@ struct StyleCache::State {
             };
             for (auto parent : groups_changed)
                 invalidate_host(parent);
-            for (usize i{}; i < pending.len(); ++i)
+            for (usize i {}; i < pending.len(); ++i)
                 invalidate_host(pending[i]);
         }
         for (auto parent : groups_changed) {
@@ -4376,8 +4419,12 @@ struct StyleCache::State {
             revision = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed).to_primitive();
         }
         const auto nodes = document.nodes();
-        styles.resize_with(nodes.len(), [] { return ComputedStyle {}; });
-        flags.resize_with(nodes.len(), [] { return Flags {}; });
+        styles.resize_with(nodes.len(), [] {
+            return ComputedStyle {};
+        });
+        flags.resize_with(nodes.len(), [] {
+            return Flags {};
+        });
         if (owner != &document || !current(sheets, viewport_width) || height != viewport_height) {
             height = viewport_height;
             prepare(document, sheets, viewport_width);
@@ -4527,7 +4574,7 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return String::make(border_collapse ? "collapse"_str : "separate"_str);
     if (name == "border-spacing"_str)
         return border_spacing.width == border_spacing.height ? rstd::format("{}px", border_spacing.width)
-            : rstd::format("{}px {}px", border_spacing.width, border_spacing.height);
+                                                             : rstd::format("{}px {}px", border_spacing.width, border_spacing.height);
     if (name == "text-align"_str)
         return keyword(alignments, text_align);
     if (name == "vertical-align"_str)
@@ -4544,7 +4591,9 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     if (name == "text-indent"_str)
         return dimension(text_indent);
     auto sides = [&](const auto &values, auto serialize) -> String {
-        const auto count = shorthand_count(usize(4), [&](unsigned i, unsigned j) { return values[i] == values[j]; });
+        const auto count = shorthand_count(usize(4), [&](unsigned i, unsigned j) {
+            return values[i] == values[j];
+        });
         String output;
         for (unsigned i {}; i < count.to_primitive(); ++i) {
             auto value = serialize(values[i]);
@@ -4557,9 +4606,12 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
         return output;
     };
     if (name == "border-style"_str)
-        return sides(border_style, [&](BorderStyle value) { return keyword(border_styles, value); });
+        return sides(border_style, [&](BorderStyle value) {
+            return keyword(border_styles, value);
+        });
     if (name == "padding"_str || name == "border-width"_str || name == "margin"_str) {
-        const auto &edges = name == "padding"_str ? padding : name == "margin"_str ? margin : border_width;
+        const auto &edges = name == "padding"_str ? padding : name == "margin"_str ? margin
+                                                                                   : border_width;
         const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
         return sides(values, dimension);
     }
@@ -4567,7 +4619,8 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     if (p && *p >= P::MarginTop && *p <= P::BorderLeftStyle) {
         if (*p >= P::BorderTopStyle)
             return keyword(border_styles, border_style[border_index(*p)]);
-        const auto &edges = *p >= P::BorderTop ? border_width : *p >= P::PaddingTop ? padding : margin;
+        const auto &edges = *p >= P::BorderTop ? border_width : *p >= P::PaddingTop ? padding
+                                                                                    : margin;
         const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
         return dimension(values[(unsigned(*p) - unsigned(P::MarginTop)) % 4]);
     }

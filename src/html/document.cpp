@@ -206,9 +206,7 @@ auto role_for(ref<str> name) -> ContentRole {
 }
 
 auto is_void(ref<str> tag) -> bool {
-    return among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "br"_str, "col"_str, "embed"_str, "frame"_str,
-                        "hr"_str, "img"_str, "input"_str, "keygen"_str, "link"_str, "meta"_str, "param"_str,
-                        "source"_str, "track"_str, "wbr"_str });
+    return among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "br"_str, "col"_str, "embed"_str, "frame"_str, "hr"_str, "img"_str, "input"_str, "keygen"_str, "link"_str, "meta"_str, "param"_str, "source"_str, "track"_str, "wbr"_str });
 }
 
 auto leading_integer(ref<str> value) -> Option<int> {
@@ -240,7 +238,9 @@ auto canvas_dimension(ref<str> value, int fallback) -> Scalar {
 }
 
 void table_attributes(Document &tree, NodeId id, String &css) {
-    auto attr = [&](ref<str> key) { return tree.node(id).attribute(key).unwrap_or(""_str); };
+    auto attr = [&](ref<str> key) {
+        return tree.node(id).attribute(key).unwrap_or(""_str);
+    };
     TableHints hints;
     hint_length(css, "border-spacing"_str, attr("cellspacing"_str), false);
     hint_length(hints.cell, "padding"_str, attr("cellpadding"_str), false);
@@ -251,8 +251,8 @@ void table_attributes(Document &tree, NodeId id, String &css) {
     if (has_rules) {
         css.push_str("border-collapse:collapse;border-style:hidden;"_str);
         hints.cell.push_str("border-width:1px;border-color:black;"_str);
-        hint(hints.cell, "border-style"_str, rule == "all"_str ? "solid"_str :
-             rule == "cols"_str ? "none solid"_str : "none"_str);
+        hint(hints.cell, "border-style"_str, rule == "all"_str ? "solid"_str : rule == "cols"_str ? "none solid"_str
+                                                                                                  : "none"_str);
         if (rule == "rows"_str)
             hints.row.push_str("border-width:1px;border-style:solid none;"_str);
         if (rule == "groups"_str) {
@@ -312,8 +312,7 @@ void update_element(Document &tree, NodeId id) {
     } else if (tag == "img"_str) {
         tree.set_resource(id, attr("src"_str));
     } else if (tag == "canvas"_str) {
-        tree.set_local_image(id, { canvas_dimension(attr("width"_str), 300),
-                                   canvas_dimension(attr("height"_str), 150) });
+        tree.set_local_image(id, { canvas_dimension(attr("width"_str), 300), canvas_dimension(attr("height"_str), 150) });
     } else if (tag == "ol"_str) {
         tree.set_list_start(id, integer(attr("start"_str)).unwrap_or(1));
     } else if (tag == "li"_str) {
@@ -411,37 +410,60 @@ auto doctype_mode(const Token &token) -> CompatibilityMode {
         return CompatibilityMode::Quirks;
     // Legacy public identifier prefixes from the HTML initial insertion mode.
     static constexpr ref<str> quirky[] {
-        "+//silmaril//dtd html pro v0r11 19970101//"_str, "-//as//dtd html 3.0 aswedit + extensions//"_str,
-        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//"_str, "-//ietf//dtd html 2.0 level 1//"_str,
-        "-//ietf//dtd html 2.0 level 2//"_str, "-//ietf//dtd html 2.0 strict level 1//"_str,
-        "-//ietf//dtd html 2.0 strict level 2//"_str, "-//ietf//dtd html 2.0 strict//"_str,
-        "-//ietf//dtd html 2.0//"_str, "-//ietf//dtd html 2.1e//"_str, "-//ietf//dtd html 3.0//"_str,
-        "-//ietf//dtd html 3.2 final//"_str, "-//ietf//dtd html 3.2//"_str, "-//ietf//dtd html 3//"_str,
-        "-//ietf//dtd html level 0//"_str, "-//ietf//dtd html level 1//"_str,
-        "-//ietf//dtd html level 2//"_str, "-//ietf//dtd html level 3//"_str,
-        "-//ietf//dtd html strict level 0//"_str, "-//ietf//dtd html strict level 1//"_str,
-        "-//ietf//dtd html strict level 2//"_str, "-//ietf//dtd html strict level 3//"_str,
-        "-//ietf//dtd html strict//"_str, "-//ietf//dtd html//"_str,
+        "+//silmaril//dtd html pro v0r11 19970101//"_str,
+        "-//as//dtd html 3.0 aswedit + extensions//"_str,
+        "-//advasoft ltd//dtd html 3.0 aswedit + extensions//"_str,
+        "-//ietf//dtd html 2.0 level 1//"_str,
+        "-//ietf//dtd html 2.0 level 2//"_str,
+        "-//ietf//dtd html 2.0 strict level 1//"_str,
+        "-//ietf//dtd html 2.0 strict level 2//"_str,
+        "-//ietf//dtd html 2.0 strict//"_str,
+        "-//ietf//dtd html 2.0//"_str,
+        "-//ietf//dtd html 2.1e//"_str,
+        "-//ietf//dtd html 3.0//"_str,
+        "-//ietf//dtd html 3.2 final//"_str,
+        "-//ietf//dtd html 3.2//"_str,
+        "-//ietf//dtd html 3//"_str,
+        "-//ietf//dtd html level 0//"_str,
+        "-//ietf//dtd html level 1//"_str,
+        "-//ietf//dtd html level 2//"_str,
+        "-//ietf//dtd html level 3//"_str,
+        "-//ietf//dtd html strict level 0//"_str,
+        "-//ietf//dtd html strict level 1//"_str,
+        "-//ietf//dtd html strict level 2//"_str,
+        "-//ietf//dtd html strict level 3//"_str,
+        "-//ietf//dtd html strict//"_str,
+        "-//ietf//dtd html//"_str,
         "-//metrius//dtd metrius presentational//"_str,
         "-//microsoft//dtd internet explorer 2.0 html strict//"_str,
         "-//microsoft//dtd internet explorer 2.0 html//"_str,
         "-//microsoft//dtd internet explorer 2.0 tables//"_str,
         "-//microsoft//dtd internet explorer 3.0 html strict//"_str,
         "-//microsoft//dtd internet explorer 3.0 html//"_str,
-        "-//microsoft//dtd internet explorer 3.0 tables//"_str, "-//netscape comm. corp.//dtd html//"_str,
-        "-//netscape comm. corp.//dtd strict html//"_str, "-//o'reilly and associates//dtd html 2.0//"_str,
+        "-//microsoft//dtd internet explorer 3.0 tables//"_str,
+        "-//netscape comm. corp.//dtd html//"_str,
+        "-//netscape comm. corp.//dtd strict html//"_str,
+        "-//o'reilly and associates//dtd html 2.0//"_str,
         "-//o'reilly and associates//dtd html extended 1.0//"_str,
         "-//o'reilly and associates//dtd html extended relaxed 1.0//"_str,
         "-//sq//dtd html 2.0 hotmetal + extensions//"_str,
         "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//"_str,
         "-//softquad//dtd hotmetal pro 4.0::19971010::extensions to html 4.0//"_str,
-        "-//spyglass//dtd html 2.0 extended//"_str, "-//sun microsystems corp.//dtd hotjava html//"_str,
-        "-//sun microsystems corp.//dtd hotjava strict html//"_str, "-//w3c//dtd html 3 1995-03-24//"_str,
-        "-//w3c//dtd html 3.2 draft//"_str, "-//w3c//dtd html 3.2 final//"_str, "-//w3c//dtd html 3.2//"_str,
-        "-//w3c//dtd html 3.2s draft//"_str, "-//w3c//dtd html 4.0 frameset//"_str,
-        "-//w3c//dtd html 4.0 transitional//"_str, "-//w3c//dtd html experimental 19960712//"_str,
-        "-//w3c//dtd html experimental 970421//"_str, "-//w3c//dtd w3 html//"_str,
-        "-//w3o//dtd w3 html 3.0//"_str, "-//webtechs//dtd mozilla html 2.0//"_str,
+        "-//spyglass//dtd html 2.0 extended//"_str,
+        "-//sun microsystems corp.//dtd hotjava html//"_str,
+        "-//sun microsystems corp.//dtd hotjava strict html//"_str,
+        "-//w3c//dtd html 3 1995-03-24//"_str,
+        "-//w3c//dtd html 3.2 draft//"_str,
+        "-//w3c//dtd html 3.2 final//"_str,
+        "-//w3c//dtd html 3.2//"_str,
+        "-//w3c//dtd html 3.2s draft//"_str,
+        "-//w3c//dtd html 4.0 frameset//"_str,
+        "-//w3c//dtd html 4.0 transitional//"_str,
+        "-//w3c//dtd html experimental 19960712//"_str,
+        "-//w3c//dtd html experimental 970421//"_str,
+        "-//w3c//dtd w3 html//"_str,
+        "-//w3o//dtd w3 html 3.0//"_str,
+        "-//webtechs//dtd mozilla html 2.0//"_str,
         "-//webtechs//dtd mozilla html//"_str,
     };
     for (const auto prefix : quirky)
@@ -455,33 +477,109 @@ auto doctype_mode(const Token &token) -> CompatibilityMode {
 }
 
 auto metadata(ref<str> tag) -> bool {
-    return among(tag, { "base"_str, "basefont"_str, "bgsound"_str, "link"_str, "meta"_str, "noframes"_str,
-                        "script"_str, "style"_str, "template"_str, "title"_str });
+    return among(tag, { "base"_str, "basefont"_str, "bgsound"_str, "link"_str, "meta"_str, "noframes"_str, "script"_str, "style"_str, "template"_str, "title"_str });
 }
 
 // The HTML tokenizer lowercases token names before the namespace is known.
 auto svg_case(ref<str> key, bool attribute) -> ref<str> {
     static constexpr ref<str> tags[] {
-        "altGlyph"_str, "altGlyphDef"_str, "altGlyphItem"_str, "animateColor"_str, "animateMotion"_str,
-        "animateTransform"_str, "clipPath"_str, "feBlend"_str, "feColorMatrix"_str, "feComponentTransfer"_str,
-        "feComposite"_str, "feConvolveMatrix"_str, "feDiffuseLighting"_str, "feDisplacementMap"_str, "feDistantLight"_str,
-        "feDropShadow"_str, "feFlood"_str, "feFuncA"_str, "feFuncB"_str, "feFuncG"_str, "feFuncR"_str,
-        "feGaussianBlur"_str, "feImage"_str, "feMerge"_str, "feMergeNode"_str, "feMorphology"_str, "feOffset"_str,
-        "fePointLight"_str, "feSpecularLighting"_str, "feSpotLight"_str, "feTile"_str, "feTurbulence"_str,
-        "foreignObject"_str, "glyphRef"_str, "linearGradient"_str, "radialGradient"_str, "textPath"_str,
+        "altGlyph"_str,
+        "altGlyphDef"_str,
+        "altGlyphItem"_str,
+        "animateColor"_str,
+        "animateMotion"_str,
+        "animateTransform"_str,
+        "clipPath"_str,
+        "feBlend"_str,
+        "feColorMatrix"_str,
+        "feComponentTransfer"_str,
+        "feComposite"_str,
+        "feConvolveMatrix"_str,
+        "feDiffuseLighting"_str,
+        "feDisplacementMap"_str,
+        "feDistantLight"_str,
+        "feDropShadow"_str,
+        "feFlood"_str,
+        "feFuncA"_str,
+        "feFuncB"_str,
+        "feFuncG"_str,
+        "feFuncR"_str,
+        "feGaussianBlur"_str,
+        "feImage"_str,
+        "feMerge"_str,
+        "feMergeNode"_str,
+        "feMorphology"_str,
+        "feOffset"_str,
+        "fePointLight"_str,
+        "feSpecularLighting"_str,
+        "feSpotLight"_str,
+        "feTile"_str,
+        "feTurbulence"_str,
+        "foreignObject"_str,
+        "glyphRef"_str,
+        "linearGradient"_str,
+        "radialGradient"_str,
+        "textPath"_str,
     };
     static constexpr ref<str> attributes[] {
-        "attributeName"_str, "attributeType"_str, "baseFrequency"_str, "baseProfile"_str, "calcMode"_str,
-        "clipPathUnits"_str, "diffuseConstant"_str, "edgeMode"_str, "filterUnits"_str, "glyphRef"_str,
-        "gradientTransform"_str, "gradientUnits"_str, "kernelMatrix"_str, "kernelUnitLength"_str, "keyPoints"_str,
-        "keySplines"_str, "keyTimes"_str, "lengthAdjust"_str, "limitingConeAngle"_str, "markerHeight"_str,
-        "markerUnits"_str, "markerWidth"_str, "maskContentUnits"_str, "maskUnits"_str, "numOctaves"_str,
-        "pathLength"_str, "patternContentUnits"_str, "patternTransform"_str, "patternUnits"_str, "pointsAtX"_str,
-        "pointsAtY"_str, "pointsAtZ"_str, "preserveAlpha"_str, "preserveAspectRatio"_str, "primitiveUnits"_str,
-        "refX"_str, "refY"_str, "repeatCount"_str, "repeatDur"_str, "requiredExtensions"_str, "requiredFeatures"_str,
-        "specularConstant"_str, "specularExponent"_str, "spreadMethod"_str, "startOffset"_str, "stdDeviation"_str,
-        "stitchTiles"_str, "surfaceScale"_str, "systemLanguage"_str, "tableValues"_str, "targetX"_str, "targetY"_str,
-        "textLength"_str, "viewBox"_str, "viewTarget"_str, "xChannelSelector"_str, "yChannelSelector"_str, "zoomAndPan"_str,
+        "attributeName"_str,
+        "attributeType"_str,
+        "baseFrequency"_str,
+        "baseProfile"_str,
+        "calcMode"_str,
+        "clipPathUnits"_str,
+        "diffuseConstant"_str,
+        "edgeMode"_str,
+        "filterUnits"_str,
+        "glyphRef"_str,
+        "gradientTransform"_str,
+        "gradientUnits"_str,
+        "kernelMatrix"_str,
+        "kernelUnitLength"_str,
+        "keyPoints"_str,
+        "keySplines"_str,
+        "keyTimes"_str,
+        "lengthAdjust"_str,
+        "limitingConeAngle"_str,
+        "markerHeight"_str,
+        "markerUnits"_str,
+        "markerWidth"_str,
+        "maskContentUnits"_str,
+        "maskUnits"_str,
+        "numOctaves"_str,
+        "pathLength"_str,
+        "patternContentUnits"_str,
+        "patternTransform"_str,
+        "patternUnits"_str,
+        "pointsAtX"_str,
+        "pointsAtY"_str,
+        "pointsAtZ"_str,
+        "preserveAlpha"_str,
+        "preserveAspectRatio"_str,
+        "primitiveUnits"_str,
+        "refX"_str,
+        "refY"_str,
+        "repeatCount"_str,
+        "repeatDur"_str,
+        "requiredExtensions"_str,
+        "requiredFeatures"_str,
+        "specularConstant"_str,
+        "specularExponent"_str,
+        "spreadMethod"_str,
+        "startOffset"_str,
+        "stdDeviation"_str,
+        "stitchTiles"_str,
+        "surfaceScale"_str,
+        "systemLanguage"_str,
+        "tableValues"_str,
+        "targetX"_str,
+        "targetY"_str,
+        "textLength"_str,
+        "viewBox"_str,
+        "viewTarget"_str,
+        "xChannelSelector"_str,
+        "yChannelSelector"_str,
+        "zoomAndPan"_str,
     };
     auto adjusted = [&](const auto &names) {
         for (const auto value : names)
@@ -493,8 +591,7 @@ auto svg_case(ref<str> key, bool attribute) -> ref<str> {
 }
 
 auto foreign_attribute(ref<str> key) -> Namespace {
-    if (among(key, { "xlink:actuate"_str, "xlink:arcrole"_str, "xlink:href"_str, "xlink:role"_str,
-                     "xlink:show"_str, "xlink:title"_str, "xlink:type"_str }))
+    if (among(key, { "xlink:actuate"_str, "xlink:arcrole"_str, "xlink:href"_str, "xlink:role"_str, "xlink:show"_str, "xlink:title"_str, "xlink:type"_str }))
         return Namespace::XLink;
     if (among(key, { "xml:lang"_str, "xml:space"_str }))
         return Namespace::Xml;
@@ -511,7 +608,7 @@ auto integration_point(Namespace ns, ref<str> tag, ref<str> encoding) -> bool {
     if (ns == Namespace::Svg)
         return among(tag, { "foreignObject"_str, "desc"_str, "title"_str });
     return ns == Namespace::MathML && (math_text(tag) ||
-        (tag == "annotation-xml"_str && (same_ascii(encoding, "text/html"_str) || same_ascii(encoding, "application/xhtml+xml"_str))));
+                                       (tag == "annotation-xml"_str && (same_ascii(encoding, "text/html"_str) || same_ascii(encoding, "application/xhtml+xml"_str))));
 }
 
 auto foreign_breakout(const Token &token) -> bool {
@@ -520,12 +617,7 @@ auto foreign_breakout(const Token &token) -> bool {
         for (const auto &entry : token.attributes)
             if (among(entry.name.as_str(), { "color"_str, "face"_str, "size"_str }))
                 return true;
-    return among(tag, { "b"_str, "big"_str, "blockquote"_str, "body"_str, "br"_str, "center"_str, "code"_str,
-                        "dd"_str, "div"_str, "dl"_str, "dt"_str, "em"_str, "embed"_str, "h1"_str, "h2"_str, "h3"_str,
-                        "h4"_str, "h5"_str, "h6"_str, "head"_str, "hr"_str, "i"_str, "img"_str, "li"_str, "listing"_str,
-                        "menu"_str, "meta"_str, "nobr"_str, "ol"_str, "p"_str, "pre"_str, "ruby"_str, "s"_str,
-                        "small"_str, "span"_str, "strong"_str, "strike"_str, "sub"_str, "sup"_str, "table"_str,
-                        "tt"_str, "u"_str, "ul"_str, "var"_str });
+    return among(tag, { "b"_str, "big"_str, "blockquote"_str, "body"_str, "br"_str, "center"_str, "code"_str, "dd"_str, "div"_str, "dl"_str, "dt"_str, "em"_str, "embed"_str, "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "head"_str, "hr"_str, "i"_str, "img"_str, "li"_str, "listing"_str, "menu"_str, "meta"_str, "nobr"_str, "ol"_str, "p"_str, "pre"_str, "ruby"_str, "s"_str, "small"_str, "span"_str, "strong"_str, "strike"_str, "sub"_str, "sup"_str, "table"_str, "tt"_str, "u"_str, "ul"_str, "var"_str });
 }
 
 auto hidden_input(const Token &token) -> bool {
@@ -541,15 +633,11 @@ auto heading(ref<str> tag) -> bool {
 }
 
 auto formatting(ref<str> tag) -> bool {
-    return among(tag, { "a"_str, "b"_str, "big"_str, "code"_str, "em"_str, "font"_str, "i"_str, "nobr"_str,
-                        "s"_str, "small"_str, "strike"_str, "strong"_str, "tt"_str, "u"_str });
+    return among(tag, { "a"_str, "b"_str, "big"_str, "code"_str, "em"_str, "font"_str, "i"_str, "nobr"_str, "s"_str, "small"_str, "strike"_str, "strong"_str, "tt"_str, "u"_str });
 }
 
 auto block(ref<str> tag) -> bool {
-    return among(tag, { "address"_str, "article"_str, "aside"_str, "blockquote"_str, "center"_str, "details"_str,
-                        "dialog"_str, "dir"_str, "div"_str, "dl"_str, "fieldset"_str, "figcaption"_str, "figure"_str,
-                        "footer"_str, "header"_str, "hgroup"_str, "listing"_str, "main"_str, "menu"_str, "nav"_str,
-                        "ol"_str, "pre"_str, "search"_str, "section"_str, "summary"_str, "ul"_str });
+    return among(tag, { "address"_str, "article"_str, "aside"_str, "blockquote"_str, "center"_str, "details"_str, "dialog"_str, "dir"_str, "div"_str, "dl"_str, "fieldset"_str, "figcaption"_str, "figure"_str, "footer"_str, "header"_str, "hgroup"_str, "listing"_str, "main"_str, "menu"_str, "nav"_str, "ol"_str, "pre"_str, "search"_str, "section"_str, "summary"_str, "ul"_str });
 }
 
 auto marker(ref<str> tag) -> bool {
@@ -574,12 +662,7 @@ auto table_part(ref<str> tag) -> bool {
 
 auto special(ref<str> tag) -> bool {
     return (tag != "dialog"_str && block(tag)) || heading(tag) || scope_boundary(tag) || table_part(tag) ||
-           among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "body"_str, "br"_str, "button"_str,
-                        "dd"_str, "dt"_str, "embed"_str, "form"_str, "frame"_str, "frameset"_str, "head"_str,
-                        "hr"_str, "iframe"_str, "img"_str, "input"_str, "keygen"_str, "li"_str, "link"_str,
-                        "meta"_str, "noembed"_str, "noframes"_str, "noscript"_str, "p"_str, "param"_str,
-                        "plaintext"_str, "script"_str, "source"_str, "style"_str, "textarea"_str, "title"_str,
-                        "track"_str, "wbr"_str, "xmp"_str });
+           among(tag, { "area"_str, "base"_str, "basefont"_str, "bgsound"_str, "body"_str, "br"_str, "button"_str, "dd"_str, "dt"_str, "embed"_str, "form"_str, "frame"_str, "frameset"_str, "head"_str, "hr"_str, "iframe"_str, "img"_str, "input"_str, "keygen"_str, "li"_str, "link"_str, "meta"_str, "noembed"_str, "noframes"_str, "noscript"_str, "p"_str, "param"_str, "plaintext"_str, "script"_str, "source"_str, "style"_str, "textarea"_str, "title"_str, "track"_str, "wbr"_str, "xmp"_str });
 }
 
 auto position(const auto &list, NodeId id) -> usize {
@@ -632,7 +715,7 @@ class TreeBuilder {
     rstd::collections::HashMap<NodeId, Observations> observed_;
     Vec<ParserMutation> mutations_;
     Vec<MergedAttributes> merged_attributes_;
-    usize old_text_bytes_{};
+    usize old_text_bytes_ {};
     rstd::collections::HashSet<usize> metadata_nodes_;
     rstd::collections::HashMap<usize, Node> format_tokens_;
     Vec<TemplateState> templates_;
@@ -642,7 +725,11 @@ class TreeBuilder {
     NodeId form_ { no_node };
     ParseOptions options_;
     bool fragment_;
-    enum class Boundary { BeforeHtml, BeforeHead, Inside, AfterBody, AfterHtml };
+    enum class Boundary { BeforeHtml,
+                          BeforeHead,
+                          Inside,
+                          AfterBody,
+                          AfterHtml };
     Boundary boundary_ { Boundary::BeforeHtml };
     bool initial_ { true };
     bool skip_newline_ {}, after_head_ {};
@@ -843,8 +930,7 @@ class TreeBuilder {
                 record->added = result_.tree.node(target).children.clone();
             }
         };
-        auto changed = result_.refresh_selected_content(root, max_nodes, {}, mode,
-            Some(HtmlDocument::ContentReplaced::from_ref(replaced).as_ref()), pending);
+        auto changed = result_.refresh_selected_content(root, max_nodes, {}, mode, Some(HtmlDocument::ContentReplaced::from_ref(replaced).as_ref()), pending);
         if (!changed)
             failure_ = Some(changed.unwrap_err());
     }
@@ -880,7 +966,12 @@ class TreeBuilder {
         }
     }
 
-    enum class Scope { Normal, Button, List, Table, ListStart, Ordinary };
+    enum class Scope { Normal,
+                       Button,
+                       List,
+                       Table,
+                       ListStart,
+                       Ordinary };
 
     auto in_scope(auto matches, Scope scope = Scope::Normal) const -> usize {
         for (auto i = stack_.len(); i > usize(fragment_ ? 0 : 1);) {
@@ -888,7 +979,7 @@ class TreeBuilder {
             const auto &node = result_.tree.node(stack_[i]);
             if (!node.is_html() && node.host == no_node) {
                 if (scope != Scope::Table && ((node.ns == Namespace::MathML && node.name.as_str() == "annotation-xml"_str) ||
-                    integration_point(node.ns, node.name.as_str(), ""_str)))
+                                              integration_point(node.ns, node.name.as_str(), ""_str)))
                     break;
                 continue;
             }
@@ -910,7 +1001,10 @@ class TreeBuilder {
     }
 
     auto close_open(ref<str> tag, Scope scope = Scope::Normal) -> bool {
-        const auto i = in_scope([&](ref<str> open) { return open == tag; }, scope);
+        const auto i = in_scope([&](ref<str> open) {
+            return open == tag;
+        },
+                                scope);
         if (i == stack_.len())
             return false;
         pop_to(i);
@@ -1303,13 +1397,14 @@ class TreeBuilder {
     }
 
     auto is_open(ref<str> tag) const -> bool {
-        return in_scope([&](ref<str> open) { return open == tag; }) < stack_.len();
+        return in_scope([&](ref<str> open) {
+                   return open == tag;
+               }) < stack_.len();
     }
 
     void implied_end_tags(ref<str> except = ""_str) {
         while (!stack_.is_empty() && current_name() != except &&
-               among(current_name(), { "dd"_str, "dt"_str, "li"_str, "optgroup"_str, "option"_str, "p"_str,
-                                       "rb"_str, "rp"_str, "rt"_str, "rtc"_str }))
+               among(current_name(), { "dd"_str, "dt"_str, "li"_str, "optgroup"_str, "option"_str, "p"_str, "rb"_str, "rp"_str, "rt"_str, "rtc"_str }))
             pop_to(stack_.len() - usize(1));
     }
 
@@ -1330,7 +1425,10 @@ class TreeBuilder {
         if (tag == "li"_str)
             close_open(tag, Scope::ListStart);
         if (tag == "dd"_str || tag == "dt"_str)
-            pop_to(in_scope([](ref<str> open) { return open == "dd"_str || open == "dt"_str; }, Scope::ListStart));
+            pop_to(in_scope([](ref<str> open) {
+                return open == "dd"_str || open == "dt"_str;
+            },
+                            Scope::ListStart));
         if (block(tag) || heading(tag) ||
             among(tag, { "p"_str, "hr"_str, "li"_str, "dd"_str, "dt"_str, "table"_str, "form"_str, "xmp"_str, "plaintext"_str })) {
             if (tag != "table"_str || result_.tree.compatibility_mode(result_.tree.root()) != CompatibilityMode::Quirks)
@@ -1368,7 +1466,10 @@ class TreeBuilder {
         return true;
     }
 
-    enum class Route { Ignore, Head, Frameset, Body };
+    enum class Route { Ignore,
+                       Head,
+                       Frameset,
+                       Body };
 
     auto route(const Token &token, ref<str> tag) -> Route {
         auto merge = [&](NodeId id) {
@@ -1483,14 +1584,19 @@ class TreeBuilder {
         skip_newline_ = false;
         auto &tree = result_.tree;
         const auto id = token.kind == TokenKind::Comment
-            ? tree.create_comment(token.value.as_str())
-            : tree.create_processing_instruction(token.target.as_str(), token.value.as_str());
+                            ? tree.create_comment(token.value.as_str())
+                            : tree.create_processing_instruction(token.target.as_str(), token.value.as_str());
         switch (boundary_) {
-        case Boundary::BeforeHtml: return place(id, { tree.root(), html_ });
-        case Boundary::BeforeHead: return place(id, { html_, head_ });
-        case Boundary::Inside: return place(id, { parent() });
-        case Boundary::AfterBody: return place(id, { html_ });
-        case Boundary::AfterHtml: return place(id, { tree.root() });
+        case Boundary::BeforeHtml:
+            return place(id, { tree.root(), html_ });
+        case Boundary::BeforeHead:
+            return place(id, { html_, head_ });
+        case Boundary::Inside:
+            return place(id, { parent() });
+        case Boundary::AfterBody:
+            return place(id, { html_ });
+        case Boundary::AfterHtml:
+            return place(id, { tree.root() });
         }
     }
 
@@ -1549,10 +1655,7 @@ class TreeBuilder {
             return TextMode::Data;
         }
         if (frameset_ok_ && !hidden &&
-            among(tag_name, { "template"_str, "pre"_str, "listing"_str, "li"_str, "dd"_str, "dt"_str, "button"_str,
-                              "applet"_str, "marquee"_str, "object"_str, "table"_str, "area"_str, "br"_str, "embed"_str,
-                              "img"_str, "input"_str, "keygen"_str, "wbr"_str, "hr"_str, "textarea"_str, "xmp"_str,
-                              "iframe"_str, "select"_str }))
+            among(tag_name, { "template"_str, "pre"_str, "listing"_str, "li"_str, "dd"_str, "dt"_str, "button"_str, "applet"_str, "marquee"_str, "object"_str, "table"_str, "area"_str, "br"_str, "embed"_str, "img"_str, "input"_str, "keygen"_str, "wbr"_str, "hr"_str, "textarea"_str, "xmp"_str, "iframe"_str, "select"_str }))
             frameset_ok_ = false;
         const auto at = location(target == Route::Head && !in_head() ? head_ : parent(), foster);
         if (tag_name == "template"_str) {
@@ -1673,7 +1776,9 @@ class TreeBuilder {
             close_open(tag);
         } else if (tag == "form"_str) {
             const auto form = rstd::exchange(form_, no_node);
-            auto i = in_scope([](ref<str> open) { return open == "form"_str; });
+            auto i = in_scope([](ref<str> open) {
+                return open == "form"_str;
+            });
             if (i != stack_.len() && stack_[i] == form)
                 stack_.remove(i);
         } else if (marker(tag)) {
@@ -1763,10 +1868,10 @@ class TreeBuilder {
     }
     auto take_mutations() -> Vec<ParserMutation> {
         old_text_bytes_ = {};
-        return rstd::exchange(mutations_, Vec<ParserMutation>{});
+        return rstd::exchange(mutations_, Vec<ParserMutation> {});
     }
     auto take_merged_attributes() -> Vec<MergedAttributes> {
-        return rstd::exchange(merged_attributes_, Vec<MergedAttributes>{});
+        return rstd::exchange(merged_attributes_, Vec<MergedAttributes> {});
     }
 
     auto paused() const -> bool { return script_ != no_node; }
@@ -1782,7 +1887,7 @@ class TreeBuilder {
             return Err(failure());
         auto &tree = result_.tree;
         if (!boundary || !in_template()) {
-            auto inert = rstd::exchange(inert_, Vec<NodeId>{});
+            auto inert = rstd::exchange(inert_, Vec<NodeId> {});
             for (auto id : inert) {
                 if (tree.nodes().len() >= max_nodes)
                     return Err(Error::Limit);
@@ -1875,9 +1980,9 @@ struct DocumentParser::State {
     TreeBuilder builder;
     String input, pending;
     Tokenizer::Context context;
-    usize offset, total, consumed{}, copied{}, scripts{};
+    usize offset, total, consumed {}, copied {}, scripts {};
     NodeId blocked { no_node };
-    bool paused{}, done{};
+    bool paused {}, done {};
 
     State(HtmlDocument &document, String source, ParseOptions options)
         : builder(document, None(), options, ""_str, true, options.scripting), input(rstd::move(source)),
@@ -1900,7 +2005,7 @@ struct DocumentParser::State {
             return Err(Error::Limit);
         total += size(markup);
         pending.push_str(markup);
-        return Ok(empty{});
+        return Ok(empty {});
     }
 
     // Unfinished tokens can cross both a write boundary and the insertion point.
@@ -1909,7 +2014,7 @@ struct DocumentParser::State {
         if (copied > max_input * usize(4))
             return Err(Error::Limit);
         pending.push_str(tail);
-        return Ok(rstd::exchange(pending, String{}));
+        return Ok(rstd::exchange(pending, String {}));
     }
 };
 
@@ -1980,7 +2085,7 @@ auto DocumentParser::write(ref<str> markup, ref<InsertedScript> execute) -> Resu
             return Err(next.unwrap_err());
         chunk = rstd::move(next).unwrap();
     }
-    return Ok(empty{});
+    return Ok(empty {});
 }
 
 auto HtmlDocument::table_items(NodeId root, TableCollection collection) const -> Vec<NodeId> {
@@ -2106,8 +2211,7 @@ auto HtmlDocument::create_html_document(Option<ref<str>> name, usize limit, Opti
 auto is_custom_element_name(ref<str> name) -> bool {
     const auto first = byte(name, {});
     if (first < 'a' || first > 'z' || !name->contains("-"_str) ||
-        among(name, { "annotation-xml"_str, "color-profile"_str, "font-face"_str, "font-face-src"_str,
-                      "font-face-uri"_str, "font-face-format"_str, "font-face-name"_str, "missing-glyph"_str }))
+        among(name, { "annotation-xml"_str, "color-profile"_str, "font-face"_str, "font-face-src"_str, "font-face-uri"_str, "font-face-format"_str, "font-face-name"_str, "missing-glyph"_str }))
         return false;
     for (usize i {}; i < size(name); ++i) {
         const auto c = byte(name, i);
@@ -2118,9 +2222,7 @@ auto is_custom_element_name(ref<str> name) -> bool {
 }
 
 auto HtmlDocument::allows_shadow(ref<str> name) const -> bool {
-    return among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str,
-                         "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str,
-                         "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str }) ||
+    return among(name, { "article"_str, "aside"_str, "blockquote"_str, "body"_str, "div"_str, "footer"_str, "h1"_str, "h2"_str, "h3"_str, "h4"_str, "h5"_str, "h6"_str, "header"_str, "main"_str, "nav"_str, "p"_str, "section"_str, "span"_str }) ||
            (is_custom_element_name(name) && (shadow_disabled_.is_empty() || !shadow_disabled_.contains(String::make(name))));
 }
 
@@ -2156,7 +2258,7 @@ auto HtmlDocument::inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previou
 }
 
 void HtmlDocument::insert_loaded_sheet(usize index, StyleSheet sheet, NodeHandle owner, bool imported) {
-    sheet.associate(imported ? NodeHandle{} : owner, {}, ++next_sheet_);
+    sheet.associate(imported ? NodeHandle {} : owner, {}, ++next_sheet_);
     if (imported)
         sheet.set_import_owner(owner);
     sheets.insert(index, rstd::move(sheet));
@@ -2172,14 +2274,14 @@ auto HtmlDocument::invalidate_style_block(NodeId id) -> bool {
 void HtmlDocument::refresh_style_sheets() {
     rstd::collections::HashMap<NodeId, StyleSheet> previous;
     rstd::collections::HashMap<NodeId, Vec<StyleSheet>> imports;
-    auto old = rstd::exchange(sheets, Vec<StyleSheet>{});
+    auto old = rstd::exchange(sheets, Vec<StyleSheet> {});
     sheets.reserve(old.len());
     for (auto &sheet : old) {
         const auto owner = sheet.owner();
         const auto importer = sheet.import_owner();
         if (importer.id != no_node) {
             if (!imports.contains_key(importer.id))
-                imports.insert(NodeId(importer.id), Vec<StyleSheet>{});
+                imports.insert(NodeId(importer.id), Vec<StyleSheet> {});
             imports.get_mut(importer.id).unwrap()->push(rstd::move(sheet));
         } else if (owner.id != no_node) {
             previous.insert(NodeId(owner.id), rstd::move(sheet));
@@ -2232,7 +2334,9 @@ void HtmlDocument::refresh_style_sheets() {
         if (tree.tree_root(id, true) == tree.root())
             collect(id, tree.handle(id));
     changed_styles_.clear();
-    style_sources_.retain([](const String &, StyleSource &entry) { return rstd::exchange(entry.used, false); });
+    style_sources_.retain([](const String &, StyleSource &entry) {
+        return rstd::exchange(entry.used, false);
+    });
 }
 
 void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace ns) {
@@ -2274,8 +2378,12 @@ auto omit_from_selection(const Node &item) -> bool {
     return item.is_html() && among(name, { "script"_str, "iframe"_str, "frame"_str, "embed"_str, "object"_str });
 }
 
-enum class CopyKind { Clone, Selection, Parsed };
-enum class CopyEdge { Child, Template, Shadow };
+enum class CopyKind { Clone,
+                      Selection,
+                      Parsed };
+enum class CopyEdge { Child,
+                      Template,
+                      Shadow };
 
 // Counting and copying must follow the same edges before replacing any existing content.
 auto copy_descendants(const Document &source, NodeId root, NodeId result, bool deep, CopyKind kind, auto visit) -> bool {
@@ -2387,7 +2495,9 @@ void escape_markup(String &out, ref<str> text, bool attribute) {
         if (c != '&' && !(attribute ? c == '"' : c == '<' || c == '>'))
             continue;
         out.push_str(cut(text, start, i));
-        out.push_str(c == '&' ? "&amp;"_str : c == '"' ? "&quot;"_str : c == '<' ? "&lt;"_str : "&gt;"_str);
+        out.push_str(c == '&' ? "&amp;"_str : c == '"' ? "&quot;"_str
+                                          : c == '<'   ? "&lt;"_str
+                                                       : "&gt;"_str);
         start = i + usize(1);
     }
     out.push_str(cut(text, start, size(text)));
@@ -2497,9 +2607,7 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
     if (!tree.contains(context_id) || tree.node(context_id).kind != NodeKind::Element)
         return Err(Error::InvalidInput);
     const auto &context = tree.node(context_id);
-    const ParseOptions options { .scripting = scripting, .context_namespace = context.ns,
-                                 .context_mode = tree.compatibility_mode(context_id),
-                                 .declarative_shadow_roots = Some(bool(declarative_shadow_roots)) };
+    const ParseOptions options { .scripting = scripting, .context_namespace = context.ns, .context_mode = tree.compatibility_mode(context_id), .declarative_shadow_roots = Some(bool(declarative_shadow_roots)) };
     auto parsed = parse_html(markup, Some(context.name.as_str()), options, false, context.attribute("encoding"_str).unwrap_or(""_str), this);
     if (!parsed)
         return Err(parsed.unwrap_err());
@@ -2522,7 +2630,8 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
 namespace {
 auto serialized_element_name(const Node &node) -> ref<str> {
     return node.is_html() || node.ns == Namespace::Svg || node.ns == Namespace::MathML
-        ? node.name.as_str() : node.qualified_name();
+               ? node.name.as_str()
+               : node.qualified_name();
 }
 
 auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
@@ -2574,7 +2683,8 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
         } else if (item.is_text()) {
             const auto parent = item.parent;
             const auto mode = parent != no_node && tree.node(parent).is_html()
-                ? text_mode(tree.node(parent).name.as_str(), scripting) : TextMode::Data;
+                                  ? text_mode(tree.node(parent).name.as_str(), scripting)
+                                  : TextMode::Data;
             if (mode == TextMode::RawText || mode == TextMode::PlainText)
                 out.push_str(item.text.as_str());
             else

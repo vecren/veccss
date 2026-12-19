@@ -1,2 +1,14 @@
+<release version="0.1.1" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Query and edit Document trees, move nodes between documents and retarget events across shadow roots.</li>
+      <li>Use DocumentParser to pause HTML parsing for scripts, write markup synchronously and resume after document changes.</li>
+      <li>Support declarative shadow roots, slot assignment, form validation and HTML table collections. Extend HTML tree construction for SVG and MathML.</li>
+      <li>Resolve CSS variables, relational selectors, scoped styles and layered backgrounds. Preserve font-family lists through paragraph layout.</li>
+      <li>Lay out flex and grid containers, tables with shared borders, inline blocks, fixed elements and iframes. Display alternative text for broken images.</li>
+      <li>Use Layout::hit_test for pointer targeting and reuse style, paragraph and table data across document updates.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.0" date="2026-12-11">
 </release>

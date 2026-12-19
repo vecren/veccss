@@ -103,10 +103,38 @@ auto numeric_reference(Cursor<u8> &cursor) -> Option<Reference> {
         number = 0xfffd;
     if (number >= 0x80 && number <= 0x9f) {
         constexpr char32_t replacements[] {
-            0x20ac, 0x0081, 0x201a, 0x0192, 0x201e, 0x2026, 0x2020, 0x2021,
-            0x02c6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008d, 0x017d, 0x008f,
-            0x0090, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
-            0x02dc, 0x2122, 0x0161, 0x203a, 0x0153, 0x009d, 0x017e, 0x0178,
+            0x20ac,
+            0x0081,
+            0x201a,
+            0x0192,
+            0x201e,
+            0x2026,
+            0x2020,
+            0x2021,
+            0x02c6,
+            0x2030,
+            0x0160,
+            0x2039,
+            0x0152,
+            0x008d,
+            0x017d,
+            0x008f,
+            0x0090,
+            0x2018,
+            0x2019,
+            0x201c,
+            0x201d,
+            0x2022,
+            0x2013,
+            0x2014,
+            0x02dc,
+            0x2122,
+            0x0161,
+            0x203a,
+            0x0153,
+            0x009d,
+            0x017e,
+            0x0178,
         };
         number = replacements[number - 0x80];
     }
@@ -233,7 +261,9 @@ auto Tokenizer::at_text_end() const -> bool {
 auto Tokenizer::read_doctype() -> Token {
     (void)cursor_.advance(usize(9));
     skip_space(cursor_);
-    auto span = consume_until(cursor_, [](u8 byte) { return white(byte.to_primitive()) || byte == u8('>'); });
+    auto span = consume_until(cursor_, [](u8 byte) {
+        return white(byte.to_primitive()) || byte == u8('>');
+    });
     Token token { TokenKind::Doctype, name(input_.text(span).unwrap()) };
     skip_space(cursor_);
     auto identifier = [&](String &out) {
@@ -264,7 +294,9 @@ auto Tokenizer::read_doctype() -> Token {
     } else if (peek(cursor_) != '>') {
         token.force_quirks = true;
     }
-    (void)consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    (void)consume_until(cursor_, [](u8 byte) {
+        return byte == u8('>');
+    });
     if (cursor_.is_eof() && !final_)
         return { TokenKind::Boundary };
     if (cursor_.is_eof())
@@ -274,7 +306,9 @@ auto Tokenizer::read_doctype() -> Token {
 }
 
 auto Tokenizer::read_bogus_comment() -> Token {
-    const auto data = consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    const auto data = consume_until(cursor_, [](u8 byte) {
+        return byte == u8('>');
+    });
     if (cursor_.is_eof() && !final_)
         return { TokenKind::Boundary };
     (void)cursor_.take();
@@ -327,7 +361,9 @@ auto Tokenizer::read_processing_instruction() -> Token {
     if (normalized.as_str() == "xml"_str || normalized.as_str() == "xml-stylesheet"_str)
         return bogus();
     skip_space(cursor_);
-    const auto span = consume_until(cursor_, [](u8 byte) { return byte == u8('>'); });
+    const auto span = consume_until(cursor_, [](u8 byte) {
+        return byte == u8('>');
+    });
     if (cursor_.is_eof())
         return { TokenKind::Eof };
     (void)cursor_.take();
@@ -374,7 +410,9 @@ auto Tokenizer::read_tag() -> Result<Option<Token>, Error> {
         }
         const auto start = cursor_.checkpoint();
         (void)cursor_.take();
-        (void)consume_while(cursor_, [](u8 c) { return name_byte(c) && c != u8('='); });
+        (void)consume_while(cursor_, [](u8 c) {
+            return name_byte(c) && c != u8('=');
+        });
         auto attribute = name(input_.text(cursor_.span_from(start)).unwrap());
         skip_space(cursor_);
         auto value = consume_literal(cursor_, "="_str) ? read_value(input_, cursor_) : String {};
@@ -402,9 +440,13 @@ auto Tokenizer::read_text(bool foreign) -> Token {
     if (mode_ == TextMode::Data) {
         decoding = foreign ? DecodeMode::Foreign : DecodeMode::Text;
         (void)cursor_.take();
-        (void)consume_until(cursor_, [](u8 byte) { return byte == u8('<'); });
+        (void)consume_until(cursor_, [](u8 byte) {
+            return byte == u8('<');
+        });
     } else if (end_tag_.as_str() == "script"_str) {
-        enum class Escape { None, Single, Double };
+        enum class Escape { None,
+                            Single,
+                            Double };
         auto escape = Escape::None;
         while (!cursor_.is_eof()) {
             if (at_text_end()) {

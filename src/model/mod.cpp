@@ -6,13 +6,20 @@ using namespace rstd::literals;
 namespace veccss {
 auto namespace_uri(Namespace ns) -> ref<str> {
     switch (ns) {
-    case Namespace::Html: return "http://www.w3.org/1999/xhtml"_str;
-    case Namespace::Svg: return "http://www.w3.org/2000/svg"_str;
-    case Namespace::MathML: return "http://www.w3.org/1998/Math/MathML"_str;
-    case Namespace::XLink: return "http://www.w3.org/1999/xlink"_str;
-    case Namespace::Xml: return "http://www.w3.org/XML/1998/namespace"_str;
-    case Namespace::Xmlns: return "http://www.w3.org/2000/xmlns/"_str;
-    case Namespace::None: return ""_str;
+    case Namespace::Html:
+        return "http://www.w3.org/1999/xhtml"_str;
+    case Namespace::Svg:
+        return "http://www.w3.org/2000/svg"_str;
+    case Namespace::MathML:
+        return "http://www.w3.org/1998/Math/MathML"_str;
+    case Namespace::XLink:
+        return "http://www.w3.org/1999/xlink"_str;
+    case Namespace::Xml:
+        return "http://www.w3.org/XML/1998/namespace"_str;
+    case Namespace::Xmlns:
+        return "http://www.w3.org/2000/xmlns/"_str;
+    case Namespace::None:
+        return ""_str;
     }
 }
 
@@ -79,7 +86,7 @@ auto parse_qualified_name(ref<str> uri, ref<str> name, NameKind kind) -> Result<
         (prefix == "xml"_str && uri != namespace_uri(Namespace::Xml)) ||
         ((name == "xmlns"_str || prefix == "xmlns"_str) != (uri == namespace_uri(Namespace::Xmlns))))
         return Err(NameError::Namespace);
-    return Ok(QualifiedName{ns ? *ns : Namespace::None, local, prefix, ns ? ""_str : uri});
+    return Ok(QualifiedName { ns ? *ns : Namespace::None, local, prefix, ns ? ""_str : uri });
 }
 
 auto Node::namespace_uri() const -> ref<str> {
@@ -88,7 +95,8 @@ auto Node::namespace_uri() const -> ref<str> {
 
 auto Node::qualified_name() const -> ref<str> {
     return element_namespace && (*element_namespace)->prefix_length != usize()
-        ? (*element_namespace)->qualified.as_str() : name.as_str();
+               ? (*element_namespace)->qualified.as_str()
+               : name.as_str();
 }
 
 auto Node::prefix() const -> ref<str> {
@@ -176,7 +184,7 @@ auto AttributeTokens::next() -> Option<ref<str>> {
         ++position_;
     if (position_ == start)
         return None();
-    return Some(input_[Range<usize>{start, position_}]);
+    return Some(input_[Range<usize> { start, position_ }]);
 }
 
 auto Document::elements_by_class(NodeId root, ref<str> names) const -> Vec<NodeId> {
@@ -217,7 +225,7 @@ auto Document::elements_by_class(NodeId root, ref<str> names) const -> Vec<NodeI
 auto Document::elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> uri) const -> Vec<NodeId> {
     Vec<NodeId> result;
     const bool html = !uri && is_html_document(root);
-    const auto lower = html ? ascii_case(name, false) : String{};
+    const auto lower = html ? ascii_case(name, false) : String {};
     auto walk = subtree(root);
     while (auto id = walk.next()) {
         const auto &item = node(*id);
@@ -304,7 +312,7 @@ auto preceding_node(const Document &tree, NodeId node) -> NodeId {
 }
 
 NodeIterator::NodeIterator(NodeHandle root)
-    : position_(rstd::rc::make_rc<Position>(Position{ root, { root.id, true }, {} })) {}
+    : position_(rstd::rc::make_rc<Position>(Position { root, { root.id, true }, {} })) {}
 
 void NodeIterator::begin() {
     position_->candidate = Some(Pointer(position_->reference));
@@ -464,7 +472,7 @@ void Document::update_slots() const {
                     continue;
                 auto name = unqualified_attribute(id, "slot"_str).unwrap_or(""_str);
                 if (!named.contains_key(name))
-                    named.insert(String::make(name), Vec<NodeId>{});
+                    named.insert(String::make(name), Vec<NodeId> {});
                 named.get_mut(name).unwrap()->push(NodeId(id));
             }
         }
@@ -506,7 +514,9 @@ auto Document::assign_slot(NodeId id, slice<NodeId> nodes) -> bool {
             slot->manual = rstd::move(next);
         } else {
             const auto previous = slot->manual.len();
-            slot->manual.retain([&](NodeHandle child) { return !seen.contains(child.id) && handle(child.id) == child; });
+            slot->manual.retain([&](NodeHandle child) {
+                return !seen.contains(child.id) && handle(child.id) == child;
+            });
             slot->manual_changed |= slot->manual.len() != previous;
         }
     }
@@ -552,7 +562,7 @@ auto Document::take_slot_changes() -> Vec<NodeId> {
     update_slots();
     for (auto id : signaled_slots_)
         slots_.get_mut(id).unwrap()->signaled = false;
-    return rstd::exchange(signaled_slots_, Vec<NodeId>{});
+    return rstd::exchange(signaled_slots_, Vec<NodeId> {});
 }
 
 auto Document::layout_children(NodeId id) const -> slice<NodeId> {
@@ -626,8 +636,12 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         }
     }
     if (before != free_.len()) {
-        signaled_slots_.retain([&](NodeId id) { return contains(id); });
-        shadow_roots_.retain([&](NodeId id) { return contains(id); });
+        signaled_slots_.retain([&](NodeId id) {
+            return contains(id);
+        });
+        shadow_roots_.retain([&](NodeId id) {
+            return contains(id);
+        });
         for (auto &item : nodes_)
             if (item.control_selection && *item.control_selection != no_node && !contains(*item.control_selection))
                 item.control_selection = None();
@@ -664,7 +678,7 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
         nodes_.push(rstd::move(value));
     }
     if (node(id).is_html() && node(id).name.as_str() == "slot"_str)
-        slots_.insert(NodeId(id), Slot{});
+        slots_.insert(NodeId(id), Slot {});
     if (parent != no_node) {
         nodes_[usize(parent)].children.push(NodeId(id));
         invalidate_children(parent);
@@ -699,8 +713,7 @@ auto Document::create_comment(ref<str> text, NodeId document) -> NodeId {
 }
 
 auto Document::create_processing_instruction(ref<str> target, ref<str> data, NodeId document) -> NodeId {
-    return append(no_node, { .kind = NodeKind::ProcessingInstruction, .document = document,
-                             .name = String::make(target), .text = String::make(data) });
+    return append(no_node, { .kind = NodeKind::ProcessingInstruction, .document = document, .name = String::make(target), .text = String::make(data) });
 }
 
 auto Document::create_element(ref<str> name, ContentRole role, NodeId document, Namespace ns) -> NodeId {
@@ -754,8 +767,7 @@ auto Document::attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options
         detach_children(root);
         return Some(NodeId(root));
     }
-    const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host,
-                                      .mode = mode, .shadow_options = options });
+    const auto id = append(no_node, { .kind = NodeKind::DocumentFragment, .document = node(host).document, .host = host, .mode = mode, .shadow_options = options });
     nodes_[usize(host)].shadow_root = id;
     hover_path_.clear();
     shadow_roots_.push(NodeId(id));
@@ -771,7 +783,9 @@ auto Document::set_top_layer(NodeId id, TopLayerKind kind) -> bool {
     if (current == kind)
         return true;
     if (current != TopLayerKind::None)
-        top_layer_.retain([&](NodeId item) { return item != id; });
+        top_layer_.retain([&](NodeId item) {
+            return item != id;
+        });
     current = kind;
     hover_path_.clear();
     if (kind != TopLayerKind::None)
@@ -1326,7 +1340,9 @@ auto Document::label_control(NodeId id) const -> NodeId {
 }
 
 auto Document::form_owner(NodeId id) const -> NodeId {
-    return resolve_form(*this, id, [&](ref<str> name) { return form_by_id(*this, tree_root(id), name); });
+    return resolve_form(*this, id, [&](ref<str> name) {
+        return form_by_id(*this, tree_root(id), name);
+    });
 }
 
 auto Document::form_controls(NodeId form) const -> Vec<NodeId> {
@@ -1781,8 +1797,8 @@ auto Document::move_before(NodeId parent, NodeId child, NodeId reference) -> Res
     const auto old_owner = containing_select(node(child).parent);
     const auto new_owner = containing_select(parent);
     const auto old_choice = old_owner != no_node ? selected_option(old_owner) : no_node;
-    const auto new_choice = old_owner == new_owner ? old_choice :
-                            new_owner != no_node ? selected_option(new_owner) : no_node;
+    const auto new_choice = old_owner == new_owner ? old_choice : new_owner != no_node ? selected_option(new_owner)
+                                                                                       : no_node;
     bool moving_options {};
     struct Target {
         NodeId id, owner;
@@ -1928,7 +1944,9 @@ auto Document::table_hint(NodeId id) const -> Option<ref<str>> {
     const auto &item = node(id);
     if (!item.is_html())
         return None();
-    auto section = [](ref<str> tag) { return tag == "thead"_str || tag == "tbody"_str || tag == "tfoot"_str; };
+    auto section = [](ref<str> tag) {
+        return tag == "thead"_str || tag == "tbody"_str || tag == "tfoot"_str;
+    };
     const auto tag = item.name.as_str();
     const bool cell = tag == "td"_str || tag == "th"_str;
     auto parent = item.parent;
@@ -1945,8 +1963,9 @@ auto Document::table_hint(NodeId id) const -> Option<ref<str>> {
     if (parent == no_node || !node(parent).table_hints)
         return None();
     const auto &hints = **node(parent).table_hints;
-    const auto &css = cell ? hints.cell : tag == "tr"_str ? hints.row :
-                      tag == "colgroup"_str ? hints.column_group : hints.section;
+    const auto &css = cell ? hints.cell : tag == "tr"_str     ? hints.row
+                                      : tag == "colgroup"_str ? hints.column_group
+                                                              : hints.section;
     if (css.is_empty())
         return None();
     return Some(css.as_str());

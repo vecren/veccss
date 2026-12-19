@@ -171,8 +171,7 @@ class Layout {
         Option<rstd::sync::Arc<LinearGradient>> gradient;
         bool foreground {};
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip,
-                     opacity, local, gradient.clone(), foreground };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground };
         }
     };
     Size size_;
@@ -183,7 +182,7 @@ class Layout {
     NodeId modal_ { no_node };
     usize modal_boxes_ {}, modal_links_ {};
     Vec<Option<Rect>> bounds_;
-    usize text_layouts_{}, measured_cells_{}, reused_cells_{};
+    usize text_layouts_ {}, measured_cells_ {}, reused_cells_ {};
     void index_bounds(usize first);
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;

@@ -17,7 +17,7 @@ struct NodeHandle {
 
 class AttributeTokens {
     ref<str> input_;
-    usize position_{};
+    usize position_ {};
 
   public:
     explicit AttributeTokens(ref<str> input) : input_(input) {}
@@ -58,14 +58,18 @@ enum class NodeKind { Document,
                       ProcessingInstruction,
                       DocumentFragment,
                       Vacant };
-enum class InsertionError { Hierarchy, NotFound };
+enum class InsertionError { Hierarchy,
+                            NotFound };
 enum class NameCase { Sensitive,
                       AsciiInsensitive };
-enum class ShadowMode { Open, Closed };
+enum class ShadowMode { Open,
+                        Closed };
 struct ShadowOptions {
     bool clonable {}, serializable {}, delegates_focus {}, manual_slot_assignment {}, declarative {}, available_to_internals {};
 };
-enum class TopLayerKind { None, Modal, Popover };
+enum class TopLayerKind { None,
+                          Modal,
+                          Popover };
 enum class ContentRole { Normal,
                          LineBreak,
                          Image,
@@ -73,14 +77,30 @@ enum class ContentRole { Normal,
                          TextInput,
                          TextArea,
                          Select };
-enum class ControlKind { None, Text, Checkbox, Radio, Select, Button, Hidden };
-enum class CompatibilityMode { NoQuirks, LimitedQuirks, Quirks };
-enum class Namespace { None, Html, Svg, MathML, XLink, Xml, Xmlns };
+enum class ControlKind { None,
+                         Text,
+                         Checkbox,
+                         Radio,
+                         Select,
+                         Button,
+                         Hidden };
+enum class CompatibilityMode { NoQuirks,
+                               LimitedQuirks,
+                               Quirks };
+enum class Namespace { None,
+                       Html,
+                       Svg,
+                       MathML,
+                       XLink,
+                       Xml,
+                       Xmlns };
 auto namespace_uri(Namespace ns) -> ref<str>;
 auto namespace_from_uri(ref<str> uri) -> Option<Namespace>;
 
-enum class NameError { InvalidCharacter, Namespace };
-enum class NameKind { Element, Attribute };
+enum class NameError { InvalidCharacter,
+                       Namespace };
+enum class NameKind { Element,
+                      Attribute };
 struct QualifiedName {
     Namespace ns;
     ref<str> local, prefix { ""_str }, custom_uri { ""_str };
@@ -158,7 +178,7 @@ struct Node {
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool {
         return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
-               (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
+                                                              (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
     }
     auto is_replaced() const -> bool { return has_image() || role == ContentRole::Frame; }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
@@ -229,7 +249,10 @@ class Document {
     void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
     void adopt(NodeId id, NodeId document);
-    enum class Insertion { Insert, Replace, ReplaceAll, Move };
+    enum class Insertion { Insert,
+                           Replace,
+                           ReplaceAll,
+                           Move };
     auto validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode) const -> Result<empty, InsertionError>;
     auto insert_nodes(NodeId parent, NodeId child, NodeId reference, Insertion mode) -> Result<empty, InsertionError>;
     void reparent(NodeId parent, NodeId child, NodeId reference, bool moving = false);

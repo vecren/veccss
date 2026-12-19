@@ -25,7 +25,9 @@ struct Token {
     bool self_closing {}, force_quirks {};
 };
 
-enum class ForeignMode { Html, IntegrationPoint, Foreign };
+enum class ForeignMode { Html,
+                         IntegrationPoint,
+                         Foreign };
 
 enum class TextMode {
     Data,

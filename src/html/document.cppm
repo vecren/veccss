@@ -22,7 +22,9 @@ struct HtmlDocument {
     Vec<LinkedStyle> linked_styles;
     bool scripting {};
 
-    enum class TableCollection { Bodies, Rows, Cells };
+    enum class TableCollection { Bodies,
+                                 Rows,
+                                 Cells };
     auto table_items(NodeId root, TableCollection collection) const -> Vec<NodeId>;
     auto tab_index(NodeId id) const -> Option<int>;
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
@@ -45,13 +47,14 @@ struct HtmlDocument {
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {},
                     NodeId document = no_node) -> Result<NodeId, Error>;
-    enum class SelectionUpdate { Changed, Force, FinishMultiple };
+    enum class SelectionUpdate { Changed,
+                                 Force,
+                                 FinishMultiple };
     auto refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim, SelectionUpdate mode,
                                   Option<ref<ContentReplaced>> replaced, NodeId pending_option) -> Result<empty, Error>;
     auto refresh_selected_content(NodeId root, usize limit, Option<ref<Reclaim>> reclaim = {}, bool force = false,
                                   Option<ref<ContentReplaced>> replaced = {}, NodeId pending_option = no_node) -> Result<empty, Error> {
-        return refresh_selected_content(root, limit, reclaim, force ? SelectionUpdate::Force : SelectionUpdate::Changed,
-                                        replaced, pending_option);
+        return refresh_selected_content(root, limit, reclaim, force ? SelectionUpdate::Force : SelectionUpdate::Changed, replaced, pending_option);
     }
     auto set_inner_html(NodeId id, ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {},
                         NodeId context_id = no_node, bool declarative_shadow_roots = false) -> Result<empty, Error>;
@@ -72,7 +75,7 @@ struct HtmlDocument {
     rstd::collections::HashSet<String> shadow_disabled_;
     rstd::collections::HashMap<String, StyleSource> style_sources_;
     rstd::collections::HashSet<NodeId> changed_styles_;
-    rstd::uint64_t next_sheet_{};
+    rstd::uint64_t next_sheet_ {};
 };
 
 struct ParseOptions {

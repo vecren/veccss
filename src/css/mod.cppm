@@ -30,18 +30,48 @@ enum class LengthUnit { Px,
                         Percent,
                         Auto,
                         MaxContent };
-enum class BoxPosition { Static, Relative, Absolute, Fixed };
+enum class BoxPosition { Static,
+                         Relative,
+                         Absolute,
+                         Fixed };
 
 constexpr auto out_of_flow(BoxPosition position) -> bool {
     return position == BoxPosition::Absolute || position == BoxPosition::Fixed;
 }
-enum class Overflow { Visible, Hidden, Scroll, Auto };
-enum class Visibility { Visible, Hidden, Collapse };
-enum class BorderStyle { None, Solid, Dashed, Dotted, Hidden, Inset, Outset };
-enum class FloatSide { None, Left, Right };
-enum class ClearSide { None, Left, Right, Both, InlineStart, InlineEnd };
-enum class FlexDirection { Row, Column, RowReverse, ColumnReverse };
-enum class FlexAlign { Start, End, Center, Stretch, SpaceBetween, SpaceAround, SpaceEvenly };
+enum class Overflow { Visible,
+                      Hidden,
+                      Scroll,
+                      Auto };
+enum class Visibility { Visible,
+                        Hidden,
+                        Collapse };
+enum class BorderStyle { None,
+                         Solid,
+                         Dashed,
+                         Dotted,
+                         Hidden,
+                         Inset,
+                         Outset };
+enum class FloatSide { None,
+                       Left,
+                       Right };
+enum class ClearSide { None,
+                       Left,
+                       Right,
+                       Both,
+                       InlineStart,
+                       InlineEnd };
+enum class FlexDirection { Row,
+                           Column,
+                           RowReverse,
+                           ColumnReverse };
+enum class FlexAlign { Start,
+                       End,
+                       Center,
+                       Stretch,
+                       SpaceBetween,
+                       SpaceAround,
+                       SpaceEvenly };
 enum class WhiteSpace { Normal,
                         Pre,
                         NoWrap,
@@ -66,8 +96,13 @@ enum class ObjectFit { Fill,
                        Cover,
                        None,
                        ScaleDown };
-enum class ImageRendering { Auto, CrispEdges, Pixelated };
-enum class BackgroundRepeat { Repeat, RepeatX, RepeatY, NoRepeat };
+enum class ImageRendering { Auto,
+                            CrispEdges,
+                            Pixelated };
+enum class BackgroundRepeat { Repeat,
+                              RepeatX,
+                              RepeatY,
+                              NoRepeat };
 enum class ListStyle { None,
                        Disc,
                        Circle,
@@ -107,7 +142,9 @@ struct LinearGradient {
     Point direction { 0, 1 };
     Vec<Stop> stops;
 };
-enum class BackgroundOrigin { BorderBox, PaddingBox, ContentBox };
+enum class BackgroundOrigin { BorderBox,
+                              PaddingBox,
+                              ContentBox };
 struct BackgroundImage {
     String source;
     Option<rstd::sync::Arc<LinearGradient>> gradient;
@@ -253,8 +290,8 @@ class StyleSheet {
     struct State;
     rstd::sync::Arc<State> state_;
     NodeHandle scope_, owner_, import_owner_;
-    bool matching_{true}, disabled_{};
-    rstd::uint64_t association_{};
+    bool matching_ { true }, disabled_ {};
+    rstd::uint64_t association_ {};
     explicit StyleSheet(rstd::sync::Arc<State> state);
     friend class StyleCache;
 
@@ -269,7 +306,10 @@ class StyleSheet {
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
     auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
     // CSSOM type numbers, in source order. Nested rules stay inside their group.
-    enum class RuleType : unsigned { Style = 1, Import = 3, Media = 4, FontFace = 5 };
+    enum class RuleType : unsigned { Style = 1,
+                                     Import = 3,
+                                     Media = 4,
+                                     FontFace = 5 };
     auto rule_count() const -> usize;
     auto rule_type(usize index) const -> Option<RuleType>;
     auto style_rule_text(usize index) const -> String;
