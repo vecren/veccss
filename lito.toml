@@ -1,6 +1,6 @@
 [package]
 name = "veccss"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -16,4 +16,4 @@ rtti = false
 rstd-std = { version = "0.1.17", pub = true }
 rstd-parse = { version = "0.1.17" }
 licolor = { version = "0.1.0" }
-liunicode = { version = "0.1.0" }
+liunicode = { version = "0.1.4" }

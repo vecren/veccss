@@ -1,3 +1,13 @@
+<release version="0.1.2" date="2026-12-19">
+  <description>
+    <ul>
+      <li>Lay out inline SVG, positioned inline elements, inline flex and inline grid containers.</li>
+      <li>Use Layout::text_range for text selection and word hit testing. Mask password fields by grapheme cluster.</li>
+      <li>Fix stacking order and apply animated opacity over cascaded styles.</li>
+      <li>Edit style rules with StyleSheet::insert_rule and StyleSheet::delete_rule and compare nodes with Document::equal_node.</li>
+    </ul>
+  </description>
+</release>
 <release version="0.1.1" date="2026-12-19">
   <description>
     <ul>
