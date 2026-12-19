@@ -150,6 +150,27 @@ auto attribute_condition(Tokenizer &cursor) -> Option<Condition> {
     return Some(Condition { match, rstd::move(name).unwrap(), rstd::move(value).unwrap(), any_namespace });
 }
 
+auto integer_digits(Tokenizer &cursor, bool negative) -> int {
+    const auto limit = negative ? 2147483648LL : 2147483647LL;
+    long long value {};
+    while (digit(cursor.peek())) {
+        value = rstd::cmp::min(limit, value * 10 + cursor.peek() - '0');
+        cursor.advance();
+    }
+    return int(negative ? -value : value);
+}
+
+auto integer(ref<str> text) -> Option<int> {
+    Tokenizer cursor { text };
+    const bool negative = cursor.take('-');
+    if (!negative)
+        cursor.take('+');
+    if (!digit(cursor.peek()))
+        return None();
+    const auto value = integer_digits(cursor, negative);
+    return cursor.end() ? Some(int(value)) : None<int>();
+}
+
 auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
     cursor.skip_space();
     if (lower(cursor.peek()) == 'o' || lower(cursor.peek()) == 'e') {
@@ -159,22 +180,11 @@ auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
         predicate.a = 2;
         predicate.b = same_keyword(keyword->as_str(), "odd"_str) ? 1 : 0;
     } else {
-        const auto number = [&](bool negative) {
-            const auto sign = negative ? -1LL : 1LL;
-            const auto limit = negative ? 2147483648LL : 2147483647LL;
-            long long value {};
-            while (digit(cursor.peek())) {
-                value = rstd::cmp::min(limit, value * 10 + cursor.peek() - '0');
-                cursor.advance();
-            }
-            return int(value * sign);
-        };
         const bool minus = cursor.take('-');
         if (!minus)
             cursor.take('+');
         const bool coefficient = digit(cursor.peek());
-        const auto value = coefficient ? number(minus) : minus ? -1
-                                                               : 1;
+        const auto value = coefficient ? integer_digits(cursor, minus) : minus ? -1 : 1;
         if (lower(cursor.peek()) == 'n') {
             cursor.advance();
             predicate.a = value;
@@ -186,7 +196,7 @@ auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
                 cursor.skip_space();
                 if (!digit(cursor.peek()))
                     return false;
-                predicate.b = number(negative);
+                predicate.b = integer_digits(cursor, negative);
             } else {
                 cursor.rewind(gap);
             }
@@ -1605,7 +1615,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::Float:
         return lookup(value, float_sides).is_some();
     case P::ZIndex:
-        return same_keyword(value, "auto"_str) || rstd::from_str<i32>(value).is_ok();
+        return same_keyword(value, "auto"_str) || integer(value).is_some();
     case P::OverflowX:
     case P::OverflowY:
         return lookup(value, overflows).is_some();
@@ -2386,6 +2396,16 @@ struct Rule {
 struct SheetRule {
     StyleSheet::RuleType type;
     usize style_index {};
+    usize count {};
+    Option<rstd::sync::Arc<Rule>> inserted;
+    Option<rstd::sync::Arc<SelectorList>> edited;
+
+    auto rule(slice<Rule> source, usize offset = {}) const -> const Rule & {
+        return inserted ? **inserted : source[style_index + offset];
+    }
+    auto prelude(const Rule &rule) const -> const SelectorList & {
+        return edited ? **edited : rule.prelude;
+    }
 };
 
 auto read_import(Vec<String> &imports, ref<str> prelude) -> bool {
@@ -2484,6 +2504,16 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
     return Some(rstd::move(face));
 }
 
+auto read_style_rule(Tokenizer &cursor, ref<str> prelude, MediaQuery query) -> Option<Rule> {
+    auto selectors = parse_selector_list(prelude);
+    if (selectors.is_empty()) {
+        cursor.read_components("}"_str);
+        cursor.take('}');
+        return None();
+    }
+    return Some(Rule { { rstd::move(selectors), String::make(trim(prelude)) }, declarations(cursor, true), query });
+}
+
 void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQuery query, unsigned depth,
                 Vec<SheetRule> *order = nullptr, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
@@ -2510,9 +2540,10 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
             auto name = condition.identifier();
             if (depth < 16 && name && same_keyword(name->as_str(), "media"_str)) {
                 if (auto nested = media_conditions(condition, query)) {
-                    if (order)
-                        order->push({ StyleSheet::RuleType::Media });
+                    const auto first = rules.len();
                     read_rules(rules, faces, content, *nested, depth + 1);
+                    if (order)
+                        order->push({ StyleSheet::RuleType::Media, first, rules.len() - first });
                 }
             } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
                 condition.skip_space();
@@ -2525,17 +2556,11 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
             }
             continue;
         }
-        auto selectors = parse_selector_list(prelude);
-        if (selectors.is_empty()) {
-            cursor.read_components("}"_str);
-            cursor.take('}');
-            continue;
+        if (auto rule = read_style_rule(cursor, prelude, query)) {
+            if (order)
+                order->push({ StyleSheet::RuleType::Style, rules.len(), usize(1) });
+            rules.push(rstd::move(rule).unwrap());
         }
-
-        auto properties = declarations(cursor, true);
-        if (order)
-            order->push({ StyleSheet::RuleType::Style, rules.len() });
-        rules.push({ { rstd::move(selectors), String::make(trim(prelude)) }, rstd::move(properties), query });
     }
 }
 
@@ -2641,7 +2666,8 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
         if (!target)
             continue;
         auto &winner = *target;
-        const unsigned rank = origin == 2   ? (declaration.important ? 4 : 3)
+        const unsigned rank = origin == 0 && declaration.important ? 6
+                              : origin == 2   ? (declaration.important ? 4 : 3)
                               : origin == 3 ? (declaration.important ? 5 : 2)
                                             : origin;
         if (winner.declaration) {
@@ -3024,7 +3050,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::ZIndex:
         style.z_auto = same_keyword(value, "auto"_str);
-        style.z_index = style.z_auto ? 0 : rstd::from_str<i32>(value).unwrap().to_primitive();
+        style.z_index = style.z_auto ? 0 : integer(value).unwrap();
         break;
     case P::OverflowX:
         style.overflow_x = lookup(value, overflows).unwrap();
@@ -3341,17 +3367,9 @@ struct StyleSheet::State {
         Vec<Rule> rules;
         Vec<String> imports;
         Vec<FontFace> faces;
-        Vec<SheetRule> order;
     };
     rstd::sync::Arc<Contents> contents;
-    rstd::collections::HashMap<usize, rstd::sync::Arc<SelectorList>> edits;
-
-    auto prelude(usize index) const -> const SelectorList & {
-        if (!edits.is_empty())
-            if (auto edited = edits.get(index))
-                return ***edited;
-        return contents->rules[index].prelude;
-    }
+    Vec<SheetRule> order;
 };
 
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
@@ -3360,34 +3378,77 @@ StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
 auto StyleSheet::imports() const -> slice<String> { return state_->contents->imports.as_slice(); }
 auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->contents->faces.as_slice(); }
-auto StyleSheet::rule_count() const -> usize { return state_->contents->order.len(); }
+auto StyleSheet::rule_count() const -> usize { return state_->order.len(); }
 auto StyleSheet::rule_type(usize index) const -> Option<RuleType> {
     if (index >= rule_count())
         return None();
-    return Some(RuleType(state_->contents->order[index].type));
+    return Some(RuleType(state_->order[index].type));
 }
 auto StyleSheet::selector_text(usize index) const -> Option<ref<str>> {
-    if (index >= rule_count() || state_->contents->order[index].type != RuleType::Style)
+    if (index >= rule_count() || state_->order[index].type != RuleType::Style)
         return None();
-    return Some(state_->prelude(state_->contents->order[index].style_index).text.as_str());
+    const auto &entry = state_->order[index];
+    return Some(entry.prelude(entry.rule(state_->contents->rules.as_slice())).text.as_str());
+}
+
+void StyleSheet::detach_rules() {
+    // The index retains selector and declaration pointers until the next style update.
+    if (state_.get_mut())
+        return;
+    State next { state_->contents.clone() };
+    next.order.reserve(rule_count());
+    for (const auto &entry : state_->order)
+        next.order.push({ entry.type, entry.style_index, entry.count, entry.inserted.clone(), entry.edited.clone() });
+    state_ = rstd::sync::Arc<State>::make(rstd::move(next));
+}
+
+auto StyleSheet::insert_rule(usize index, ref<str> text) -> Result<empty, RuleError> {
+    if (index > rule_count())
+        return Err(RuleError::Index);
+    const auto normalized = css::without_comments(text);
+    Tokenizer cursor { normalized ? normalized->as_str() : text };
+    cursor.skip_space();
+    if (cursor.peek() == '@')
+        return Err(RuleError::Unsupported);
+    const auto prelude = cursor.read_components("{;}"_str);
+    if (!cursor.take('{'))
+        return Err(RuleError::Syntax);
+    auto rule = read_style_rule(cursor, prelude, {});
+    cursor.skip_space();
+    if (!rule || !cursor.end())
+        return Err(RuleError::Syntax);
+    if (index < rule_count() && state_->order[index].type == RuleType::Import)
+        return Err(RuleError::Hierarchy);
+    detach_rules();
+    state_.get_mut().unwrap()->order.insert(index, { RuleType::Style, {}, usize(1),
+        Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
+    return Ok(empty {});
+}
+
+auto StyleSheet::delete_rule(usize index) -> Result<empty, RuleError> {
+    if (index >= rule_count())
+        return Err(RuleError::Index);
+    if (state_->order[index].type != RuleType::Style)
+        return Err(RuleError::Unsupported);
+    detach_rules();
+    (void)state_.get_mut().unwrap()->order.remove(index);
+    return Ok(empty {});
 }
 
 auto StyleSheet::set_selector_text(usize index, ref<str> selector) -> bool {
-    if (index >= rule_count() || state_->contents->order[index].type != RuleType::Style)
+    const auto previous = selector_text(index);
+    if (!previous)
         return false;
     const auto normalized = css::without_comments(selector);
     const auto text = trim(normalized ? normalized->as_str() : selector);
-    const auto rule = state_->contents->order[index].style_index;
-    if (text == state_->prelude(rule).text.as_str())
+    if (text == *previous)
         return false;
     auto parsed = parse_selector_list(text);
     if (parsed.is_empty())
         return false;
     auto entry = rstd::sync::Arc<SelectorList>::make(SelectorList { rstd::move(parsed), String::make(text) });
-    // StyleCache keeps pointers into the indexed selectors until the next update.
-    if (!state_.get_mut())
-        state_ = rstd::sync::Arc<State>::make(State { state_->contents.clone(), state_->edits.clone() });
-    state_.get_mut().unwrap()->edits.insert(usize(rule), rstd::move(entry));
+    detach_rules();
+    state_.get_mut().unwrap()->order[index].edited = Some(rstd::move(entry));
     return true;
 }
 
@@ -3433,9 +3494,8 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
         origin,
         rstd::move(rules),
         rstd::move(imports),
-        rstd::move(faces),
-        rstd::move(order) });
-    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { rstd::move(contents) })));
+        rstd::move(faces) });
+    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { rstd::move(contents), rstd::move(order) })));
 }
 
 namespace {
@@ -3724,8 +3784,8 @@ auto StyleSheet::style_rule_text(usize index) const -> String {
     auto selector = selector_text(index);
     if (!selector)
         return {};
-    const auto rule = state_->contents->order[index].style_index;
-    const auto body = serialize_declarations(state_->contents->rules[rule].declarations.as_slice());
+    const auto &rule = state_->order[index].rule(state_->contents->rules.as_slice());
+    const auto body = serialize_declarations(rule.declarations.as_slice());
     auto result = String::make(*selector);
     result.push_str(" { "_str);
     if (!body.is_empty()) {
@@ -3929,13 +3989,15 @@ struct StyleCache::State {
                 continue;
             const auto &contents = *sheet.state_->contents;
             const auto origin = contents.origin == StyleOrigin::Author ? 2u : 0u;
-            for (usize i {}; i < contents.rules.len(); ++i) {
-                const auto &rule = contents.rules[i];
-                if (!rule.query.matches(width) || rule.declarations.is_empty())
-                    continue;
-                for (const auto &selector : sheet.state_->prelude(i).selectors)
-                    index({ &rule, &selector, origin, order, sheet.scope() });
-                ++order;
+            for (const auto &entry : sheet.state_->order) {
+                for (usize i {}; i < entry.count; ++i) {
+                    const auto &rule = entry.rule(contents.rules.as_slice(), i);
+                    if (!rule.query.matches(width) || rule.declarations.is_empty())
+                        continue;
+                    for (const auto &selector : entry.prelude(rule).selectors)
+                        index({ &rule, &selector, origin, order, sheet.scope() });
+                    ++order;
+                }
             }
         }
     }
@@ -3945,7 +4007,11 @@ struct StyleCache::State {
             for (const auto &entry : bucket) {
                 const auto &parts = entry.selector->compounds;
                 const bool host = parts.len() == usize(1) && parts[usize()].host;
-                if (entry.origin != 0) {
+                if (entry.origin == 0) {
+                    // The built-in HTML sheet has the HTML default namespace.
+                    if (!document.node(id).is_html())
+                        continue;
+                } else {
                     const auto root = host ? document.node(id).shadow_root : flags[usize(id)].shadow;
                     if (entry.scope.id != root || (root != no_node && document.handle(root) != entry.scope))
                         continue;

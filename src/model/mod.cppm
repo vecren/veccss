@@ -87,6 +87,7 @@ enum class ControlKind { None,
 enum class CompatibilityMode { NoQuirks,
                                LimitedQuirks,
                                Quirks };
+enum class DocumentFormat { Html, Xhtml, Xml, Svg };
 enum class Namespace { None,
                        Html,
                        Svg,
@@ -128,7 +129,7 @@ struct TableHints {
 struct Node {
     NodeKind kind { NodeKind::Document };
     Namespace ns { Namespace::None };
-    bool html_document {};
+    DocumentFormat format { DocumentFormat::Xml };
     CompatibilityMode compatibility { CompatibilityMode::NoQuirks };
     NodeId parent { no_node };
     NodeId document {};
@@ -271,6 +272,7 @@ class Document {
     // Released subtrees must no longer be observable. Their IDs can be reused by subsequent insertions.
     auto release_detached(slice<NodeId> roots) -> usize;
     auto node(NodeId id) const [[clang::lifetimebound]] -> const Node & { return nodes_[usize(id)]; }
+    auto equal_node(NodeId id, const Document &other, NodeId other_id) const -> bool;
     auto names_equal(ref<str> a, ref<str> b) const -> bool;
     auto names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool;
     auto matches_name(NodeId id, ref<str> name) const -> bool;
@@ -305,10 +307,17 @@ class Document {
     auto set_top_layer(NodeId id, TopLayerKind kind) -> bool;
 
     // All documents in this arena share node identities, including after adoption.
-    auto create_document(bool html = true) -> NodeId;
+    auto create_document(DocumentFormat format = DocumentFormat::Html) -> NodeId;
+    auto create_document(bool html) -> NodeId {
+        return create_document(html ? DocumentFormat::Html : DocumentFormat::Xml);
+    }
     auto compatibility_mode(NodeId id) const -> CompatibilityMode { return node(node(id).document).compatibility; }
     void set_compatibility_mode(NodeId document, CompatibilityMode mode);
-    auto is_html_document(NodeId id) const -> bool { return node(node(id).document).html_document; }
+    auto is_html_document(NodeId id) const -> bool { return node(node(id).document).format == DocumentFormat::Html; }
+    auto default_element_namespace(NodeId id) const -> Namespace {
+        const auto format = node(node(id).document).format;
+        return format == DocumentFormat::Html || format == DocumentFormat::Xhtml ? Namespace::Html : Namespace::None;
+    }
     auto create_document_type(NodeId document, ref<str> name, ref<str> public_id = ""_str,
                               ref<str> system_id = ""_str) -> NodeId;
     auto create_element(ref<str> name, ContentRole role = ContentRole::Normal, NodeId document = 0,

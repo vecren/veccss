@@ -97,6 +97,7 @@ struct Placement {
     FloatBottoms *floats {};
     bool content_height {}, external_margins {};
     const BoxEdges *shared_borders {};
+    Option<usize> paint_group;
 };
 
 auto relative_offset(const ComputedStyle &style, Scalar width, Option<Scalar> height) -> Point {
@@ -290,6 +291,7 @@ struct PositionedChild {
     Link link;
     Index depth;
     Point alignment {};
+    Option<usize> paint_group;
 };
 
 struct LinkLabel {
@@ -492,12 +494,14 @@ class DocumentLayout {
     const ComputedStyle *canvas_background_ {};
     Layout result_;
     Vec<PositionedChild> positioned_;
-    struct StackingContext {
+    struct PaintGroup {
         FragmentMark begin, contents, end;
-        int level {};
+        Option<int> level;
+        usize stacking_context {};
         Vec<usize> children;
+        Vec<usize> layers;
     };
-    Vec<StackingContext> contexts_;
+    Vec<PaintGroup> contexts_;
     usize current_context_ {};
     bool reorder_ {}, measuring_flex_ {};
     rstd::collections::HashMap<usize, usize> link_indices_;
@@ -512,6 +516,36 @@ class DocumentLayout {
     void foreground(usize first) {
         for (auto i = first; i < result_.draws_.len(); ++i)
             result_.draws_[i].foreground = true;
+    }
+
+    auto paint_group(NodeId id) -> Option<usize> {
+        const auto &node = document_.node(id);
+        const auto &format = style(id);
+        const bool root = node.parent == document_.root() || node.top_layer != TopLayerKind::None;
+        const bool positioned = format.position != BoxPosition::Static;
+        const bool indexed = !format.z_auto && (positioned || (node.parent != no_node &&
+            (style(node.parent).display == Display::Flex || style(node.parent).display == Display::Grid)));
+        const bool isolated = root || indexed || format.position == BoxPosition::Fixed ||
+                              format.transformed || format.opacity < 1;
+        if (!isolated && !positioned)
+            return None();
+        const auto owner = contexts_[current_context_].stacking_context;
+        const auto index = contexts_.len();
+        PaintGroup group {};
+        group.stacking_context = isolated ? index : owner;
+        if (!root) {
+            group.level = Some(indexed ? int(format.z_index) : 0);
+            contexts_[owner].layers.push(usize(index));
+            reorder_ = true;
+        }
+        contexts_.push(rstd::move(group));
+        return Some(usize(index));
+    }
+
+    void defer_positioned(PositionedChild child) {
+        // The containing block resolves geometry later, but the stacking parent is known now.
+        child.paint_group = paint_group(child.id);
+        positioned_.push(rstd::move(child));
     }
 
     void stack() {
@@ -541,29 +575,25 @@ class DocumentLayout {
             }
         };
         // Keep the same fragment order for painting and reverse-order hit testing.
-        auto visit = [&](auto &&self, const StackingContext &context) -> void {
+        auto visit = [&](auto &&self, PaintGroup &context) -> void {
             append(context.begin, context.contents);
-            Vec<usize> raised;
-            for (auto i : context.children)
-                if (contexts_[i].level != 0)
-                    raised.push(usize(i));
-            rstd::slice_::sort_by_key(raised.as_mut_slice().as_mut_ref(), [&](usize i) {
-                return i32(contexts_[i].level);
+            rstd::slice_::sort_by_key(context.layers.as_mut_slice().as_mut_ref(), [&](usize i) {
+                return i32(*contexts_[i].level);
             });
-            for (auto i : raised)
-                if (contexts_[i].level < 0)
+            for (auto i : context.layers)
+                if (*contexts_[i].level < 0)
                     self(self, contexts_[i]);
             auto cursor = context.contents;
             for (auto i : context.children) {
-                const auto &child = contexts_[i];
+                auto &child = contexts_[i];
                 append(cursor, child.begin);
-                if (child.level == 0)
+                if (!child.level)
                     self(self, child);
                 cursor = child.end;
             }
             append(cursor, context.end);
-            for (auto i : raised)
-                if (contexts_[i].level > 0)
+            for (auto i : context.layers)
+                if (*contexts_[i].level >= 0)
                     self(self, contexts_[i]);
         };
         visit(visit, contexts_[usize()]);
@@ -1423,7 +1453,7 @@ class DocumentLayout {
             const auto child = item.id;
             const auto &child_style = style(child);
             if (out_of_flow(child_style.position)) {
-                positioned_.push({ child, { origin.x + item.shift.x, y + item.shift.y }, item.link, item.depth });
+                defer_positioned({ child, { origin.x + item.shift.x, y + item.shift.y }, item.link, item.depth });
                 continue;
             }
             if (child_style.display == Display::Inline || child_style.atomic_inline() || document_.node(child).is_text()) {
@@ -1547,7 +1577,7 @@ class DocumentLayout {
                     result_.modal_links_ = result_.links_.len();
                     result_.draws_.push({ Layout::Kind::Fill, port, { 0, 0, 0, 26 } });
                 }
-                positioned_.push({ id, {}, {}, 1 });
+                defer_positioned({ id, {}, {}, 1 });
                 if (auto placed = place_positioned({}, port, ContainingBlock::Viewport); !placed)
                     return Err(placed.unwrap_err());
             }
@@ -1664,13 +1694,11 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto contents = mark();
     const auto first_absolute = positioned_.len();
     const auto enclosing = current_context_;
-    const bool top = node.top_layer != TopLayerKind::None;
-    const bool indexed = !top && !format.z_auto && (format.position != BoxPosition::Static || (node.parent != no_node && (style(node.parent).display == Display::Flex || style(node.parent).display == Display::Grid)));
-    if (top || indexed || format.transformed || format.opacity < 1 || node.parent == document_.root()) {
-        current_context_ = contexts_.len();
+    if (auto group = placement.paint_group ? placement.paint_group : paint_group(id)) {
+        current_context_ = *group;
         contexts_[enclosing].children.push(usize(current_context_));
-        contexts_.push({ start, contents, {}, indexed ? format.z_index : 0 });
-        reorder_ |= indexed && format.z_index != 0;
+        contexts_[current_context_].begin = start;
+        contexts_[current_context_].contents = contents;
     }
 
     if (format.display == Display::ListItem && format.list_style != ListStyle::None) {
@@ -1870,9 +1898,6 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
             children.push(PositionedChild(child));
     }
     positioned_.truncate(keep);
-    rstd::slice_::sort_by_key(children.as_mut_slice().as_mut_ref(), [&](const PositionedChild &child) {
-        return i32(style(child.id).z_index);
-    });
     for (const auto &child : children) {
         const auto &format = style(child.id);
         auto containing = bounds;
@@ -1889,7 +1914,8 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
         const bool has_right = offset.right.unit != LengthUnit::Auto;
         const bool has_top = offset.top.unit != LengthUnit::Auto;
         const bool has_bottom = offset.bottom.unit != LengthUnit::Auto;
-        Placement placement { .containing_height = Some(Scalar(containing.height)), .external_margins = true };
+        Placement placement { .containing_height = Some(Scalar(containing.height)), .external_margins = true,
+                              .paint_group = child.paint_group };
         if (format.width.unit == LengthUnit::Auto && !document_.node(child.id).is_replaced()) {
             const auto available = max(0., containing.width - left - right);
             if (has_left && has_right && !format.is_table())
@@ -2153,7 +2179,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
                 b = 1 - b;
             const Point fraction = row ? Point { a, b } : Point { b, a };
             const Point anchor { origin.x + width * fraction.x, origin.y + height.unwrap_or(natural_height) * fraction.y };
-            positioned_.push({ child, anchor, link, depth + 1, fraction });
+            defer_positioned({ child, anchor, link, depth + 1, fraction });
         }
         return Ok(Scalar(natural_height));
     };
@@ -2286,7 +2312,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
     for (auto child : document_.layout_children(id)) {
         const auto kind = item_kind(document_.node(child), style(child));
         if (kind == ItemKind::Positioned)
-            positioned_.push({ child, origin, link, depth + 1 });
+            defer_positioned({ child, origin, link, depth + 1 });
         else if (kind == ItemKind::Item)
             placement.add(child, style(child).grid);
     }

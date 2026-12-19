@@ -140,7 +140,7 @@ auto Node::attribute(ref<str> name) const -> Option<ref<str>> {
 }
 
 Document::Document(NameCase names) : names_(names) {
-    nodes_.push(Node { .html_document = names == NameCase::AsciiInsensitive });
+    nodes_.push(Node { .format = names == NameCase::AsciiInsensitive ? DocumentFormat::Html : DocumentFormat::Xml });
 }
 
 auto Document::names_equal(ref<str> a, ref<str> b) const -> bool {
@@ -262,6 +262,41 @@ auto Document::attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) const 
         if (attribute.namespace_uri() == uri && attribute.local_name() == local_name)
             return Some(attribute.value.as_str());
     return None();
+}
+
+auto Document::equal_node(NodeId id, const Document &other, NodeId other_id) const -> bool {
+    if (!contains(id) || !other.contains(other_id))
+        return false;
+    if (this == &other && id == other_id)
+        return true;
+    auto left = subtree(id);
+    auto right = other.subtree(other_id);
+    while (auto l = left.next()) {
+        auto r = right.next();
+        if (!r)
+            return false;
+        const auto &a = node(*l);
+        const auto &b = other.node(*r);
+        if (a.kind != b.kind || a.children.len() != b.children.len())
+            return false;
+        if (a.kind == NodeKind::Element) {
+            if (a.name != b.name || a.prefix() != b.prefix() || a.namespace_uri() != b.namespace_uri() ||
+                a.attributes.len() != b.attributes.len())
+                return false;
+            for (const auto &attr : a.attributes) {
+                auto value = other.attribute_ns(*r, attr.namespace_uri(), attr.local_name());
+                if (!value || *value != attr.value.as_str())
+                    return false;
+            }
+        } else if (a.kind == NodeKind::DocumentType) {
+            if (a.name != b.name || a.public_id() != b.public_id() || a.system_id() != b.system_id())
+                return false;
+        } else if (a.is_character_data()) {
+            if (a.text != b.text || (a.kind == NodeKind::ProcessingInstruction && a.name != b.name))
+                return false;
+        }
+    }
+    return right.next().is_none();
 }
 
 auto Document::subtree(NodeId start, bool include_templates) const -> TreeCursor {
@@ -691,8 +726,8 @@ void Document::set_compatibility_mode(NodeId document, CompatibilityMode mode) {
         nodes_[usize(document)].compatibility = mode;
 }
 
-auto Document::create_document(bool html) -> NodeId {
-    const auto id = append(no_node, { .html_document = html });
+auto Document::create_document(DocumentFormat format) -> NodeId {
+    const auto id = append(no_node, { .format = format });
     nodes_[usize(id)].document = id;
     return id;
 }

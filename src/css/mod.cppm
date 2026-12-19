@@ -293,6 +293,7 @@ class StyleSheet {
     bool matching_ { true }, disabled_ {};
     rstd::uint64_t association_ {};
     explicit StyleSheet(rstd::sync::Arc<State> state);
+    void detach_rules();
     friend class StyleCache;
 
   public:
@@ -315,6 +316,9 @@ class StyleSheet {
     auto style_rule_text(usize index) const -> String;
     auto selector_text(usize index) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto set_selector_text(usize index, ref<str> selector) -> bool;
+    enum class RuleError { Syntax, Index, Hierarchy, Unsupported };
+    auto insert_rule(usize index, ref<str> text) -> Result<empty, RuleError>;
+    auto delete_rule(usize index) -> Result<empty, RuleError>;
     auto shares_contents(const StyleSheet &other) const -> bool;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }

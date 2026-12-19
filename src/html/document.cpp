@@ -1548,7 +1548,10 @@ class TreeBuilder {
           context_encoding_(String::make(encoding)) {
         result_.scripting = options.scripting;
         if (collect_styles_) {
-            auto defaults = StyleSheet::parse(default_css, StyleOrigin::UserAgent);
+            auto css = String::make(default_css);
+            if (options.scripting)
+                css.push_str("noscript { display: none !important; }"_str);
+            auto defaults = StyleSheet::parse(css.as_str(), StyleOrigin::UserAgent);
             if (!defaults)
                 failure_ = Some(defaults.unwrap_err());
             else
@@ -2444,7 +2447,7 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
     auto copy = [&](NodeId id) {
         const auto &node = source.node(id);
         if (node.kind == NodeKind::Document) {
-            document = target.create_document(source.is_html_document(id));
+            document = target.create_document(node.format);
             target.set_compatibility_mode(document, source.compatibility_mode(id));
             return document;
         }
