@@ -130,6 +130,9 @@ struct BoxGeometry {
     Scalar scroll_height, scroll_top;
     Size content_size;
     Point content_offset;
+    auto content_box() const -> Rect {
+        return { padding_box.x + content_offset.x, padding_box.y + content_offset.y, content_size.width, content_size.height };
+    }
 };
 struct LinkOccurrence {
     NodeId id;
@@ -149,12 +152,17 @@ class Layout {
         bool pointer_events { true };
         bool shared_borders {};
         Option<Scalar> last_baseline;
+        enum class HitPart { Background, Foreground, Frame };
+        HitPart hit_part { HitPart::Background };
+        NodeId hit_group { no_node };
+        auto geometry() const -> BoxGeometry;
     };
     enum class Kind { Fill,
                       Dashed,
                       Dotted,
                       Text,
-                      Image };
+                      Image,
+                      Frame };
     struct Draw {
         Kind kind;
         Rect bounds;
@@ -195,7 +203,7 @@ class Layout {
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
     Option<usize> caret_draw_;
-    auto next_hit(Point point, usize &end) const -> Option<NodeId>;
+    auto collect_hits(Point point, Vec<NodeId> *all) const -> Option<NodeId>;
     friend class DocumentLayout;
     friend class TableCache;
 
@@ -222,7 +230,9 @@ class Layout {
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto text_range(NodeId id, Point point, bool word) const -> Option<TextRange>;
     auto caret() const -> Option<Rect>;
-    void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
+    // Content box, visible clip and cumulative opacity in parent document coordinates.
+    using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
+    void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {}) const;
 };
 
 // Retains plain paragraphs from the last layout. Clear when fonts or the text backend change.

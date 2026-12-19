@@ -501,6 +501,7 @@ class DocumentLayout {
     TableCache *tables_ {};
     const StyleCache *style_cache_ {};
     const ComputedStyle *canvas_background_ {};
+    Option<Rect> canvas_origin_;
     Layout result_;
     Vec<PositionedChild> positioned_;
     struct PaintGroup {
@@ -522,9 +523,12 @@ class DocumentLayout {
         return { result_.draws_.len(), result_.boxes_.len(), result_.links_.len(), positioned_.len() };
     }
 
-    void foreground(usize first) {
-        for (auto i = first; i < result_.draws_.len(); ++i)
+    void foreground(FragmentMark first) {
+        for (auto i = first.draws; i < result_.draws_.len(); ++i)
             result_.draws_[i].foreground = true;
+        for (auto i = first.boxes; i < result_.boxes_.len(); ++i)
+            if (result_.boxes_[i].hit_group == no_node)
+                result_.boxes_[i].hit_part = Layout::Box::HitPart::Foreground;
     }
 
     auto paint_group(NodeId id) -> Option<usize> {
@@ -723,8 +727,6 @@ class DocumentLayout {
 
     auto image_tile(Rect box, Option<Size> natural, ObjectFit fit, ObjectPosition position, Scalar font,
                     BackgroundSize size = {}) const -> Rect {
-        if (box.width <= 0 || box.height <= 0)
-            return {};
         Size object { box.width, box.height };
         if (!natural && fit == ObjectFit::None) {
             object.width = used(size.width, box.width, font, box.width);
@@ -747,6 +749,11 @@ class DocumentLayout {
             return axis.from_end ? spare - amount : amount;
         };
         return { offset(position.x, box.width - object.width), offset(position.y, box.height - object.height), object.width, object.height };
+    }
+
+    void draw_frame(NodeId id, const ComputedStyle &format, Rect box) {
+        if (format.visibility == Visibility::Visible && box.width > 0 && box.height > 0)
+            result_.draws_.push({ .kind = Layout::Kind::Frame, .bounds = box, .local = Some(document_.handle(id)), .foreground = true });
     }
 
     void draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural) {
@@ -820,6 +827,12 @@ class DocumentLayout {
         return first;
     }
 
+    static auto background_area(Rect bounds, Rect padding_box, BoxEdges padding, BackgroundOrigin origin) -> Rect {
+        if (origin == BackgroundOrigin::ContentBox)
+            return inset(padding_box, padding);
+        return origin == BackgroundOrigin::BorderBox ? bounds : padding_box;
+    }
+
     void update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style,
                            bool shared = false) {
         if (style.visibility != Visibility::Visible)
@@ -829,9 +842,7 @@ class DocumentLayout {
             const auto background = inset(bounds, border);
             const auto side = min(background.width, background.height);
             const auto radius = min(side / 2, used(style.border_radius, side, style.font_size));
-            const auto area = style.background_origin == BackgroundOrigin::ContentBox  ? inset(background, padding)
-                              : style.background_origin == BackgroundOrigin::BorderBox ? bounds
-                                                                                       : background;
+            const auto area = background_area(bounds, background, padding, style.background_origin);
             index = update_background(index, background, area, style, radius);
         }
         if (shared)
@@ -1064,7 +1075,7 @@ class DocumentLayout {
             if (!place_link(occurrences[usize(link.index)], range.target, bounds))
                 return Err(Error::Limit);
         }
-        const auto first_draw = result_.draws_.len();
+        const auto first = mark();
         Vec<InlineGeometry> geometry;
         if (!source.positioned.is_empty())
             geometry.resize_with(source.inlines.len(), [] { return InlineGeometry {}; });
@@ -1121,13 +1132,15 @@ class DocumentLayout {
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
             if (node.has_image())
                 draw_image(placed.id, format, content, intrinsic_size(placed.id));
-            else if (node.role != ContentRole::Frame) {
+            else if (node.role == ContentRole::Frame)
+                draw_frame(placed.id, format, content);
+            else {
                 auto rendered = control(placed.id, { content.x, content.y }, content.width, Some(Scalar(content.height)));
                 if (!rendered)
                     return Err(rendered.unwrap_err());
             }
         }
-        foreground(first_draw);
+        foreground(first);
         if (auto placed = position_inlines(source, geometry.as_slice(), origin); !placed)
             return Err(placed.unwrap_err());
         return Ok(Scalar(size.height));
@@ -1472,7 +1485,7 @@ class DocumentLayout {
     auto table_grid(NodeId id) -> Result<TableGrid, Error>;
     void collapse_borders(NodeId id, TableGrid &grid);
     auto table_width(TableGrid &grid, Scalar available) -> Option<Scalar>;
-    void order_table_draws(usize first, usize first_context);
+    void order_foreground(usize first, usize first_context);
     void table_rules(const TableGrid &grid, Point origin, Scalar width, slice<Scalar> edges, slice<Scalar> tops, bool rtl);
     auto table(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth, TableGrid &grid)
         -> Result<Scalar, Error>;
@@ -1522,6 +1535,8 @@ class DocumentLayout {
               Option<Scalar> *last_baseline = nullptr) -> Result<Scalar, Error> {
         const auto &parent = document_.node(id);
         const auto &format = style(id);
+        const auto first_context = contexts_.len();
+        Option<FragmentMark> replaced;
         FloatBottoms local;
         auto &floats = inherited ? *inherited : local;
         Paragraph text;
@@ -1616,6 +1631,8 @@ class DocumentLayout {
             auto laid_out = block(child, { origin.x, y }, width, item.link, item.depth, list_number, { .containing_height = height, .floats = &floats });
             if (laid_out.is_err())
                 return Err(laid_out.unwrap_err());
+            if (!replaced && result_.boxes_[start.boxes].hit_part == Layout::Box::HitPart::Frame)
+                replaced = Some(FragmentMark(start));
             if (item.shift.x || item.shift.y)
                 translate(start, mark(), item.shift);
             if (last_baseline && result_.boxes_[start.boxes].last_baseline)
@@ -1630,6 +1647,13 @@ class DocumentLayout {
         auto flushed = flush();
         if (flushed.is_err())
             return Err(flushed.unwrap_err());
+        if (replaced) {
+            order_foreground(replaced->draws, first_context);
+            const auto group = result_.boxes_[replaced->boxes].id;
+            for (auto i = replaced->boxes; i < result_.boxes_.len(); ++i)
+                if (result_.boxes_[i].hit_group == no_node)
+                    result_.boxes_[i].hit_group = group;
+        }
         if (format.clears_floats_after || !inherited)
             y = max(y, max(floats.left, floats.right));
         return Ok(Scalar(max(0.0, y - origin.y)));
@@ -1667,7 +1691,7 @@ class DocumentLayout {
             return Err(positioned.unwrap_err());
         if (canvas_background_) {
             const Rect area { 0, 0, width, max(result_.scroll_height_, options_.viewport_height) };
-            update_background({}, area, area, *canvas_background_);
+            update_background({}, area, canvas_origin_.unwrap_or(area), *canvas_background_);
         }
         stack();
         if (!document_.top_layer().is_empty()) {
@@ -1677,8 +1701,11 @@ class DocumentLayout {
             reorder_ = false;
             for (auto id : document_.top_layer()) {
                 auto p = id;
-                while (p != no_node && p != document_.root() && style(p).display != Display::None)
+                while (p != no_node && p != document_.root() && style(p).display != Display::None) {
+                    if (p != id && document_.node(p).role == ContentRole::Frame)
+                        break;
                     p = document_.layout_parent(p);
+                }
                 if (p != document_.root())
                     continue;
                 if (document_.node(id).top_layer == TopLayerKind::Modal) {
@@ -1874,9 +1901,15 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         if (link.id != no_node && !place_link(link_index(link.id), link.target, bounds))
             return Err(Error::Limit);
     }
+    if (frame) {
+        outer.hit_part = Layout::Box::HitPart::Frame;
+        draw_frame(id, format, { content.x, content.y, content_width, content_height });
+    }
     auto decorated = outer.bounds;
     decorated.y += table_data.caption_height;
     decorated.height -= table_data.caption_height;
+    if (canvas_background_ && node.parent == document_.root())
+        canvas_origin_ = Some(background_area(decorated, inset(decorated, border), padding, canvas_background_->background_origin));
     update_decoration(first_draw, decorated, border, padding, format, outer.shared_borders);
     if ((format.position != BoxPosition::Static || format.transformed) && positioned_.len() > first_absolute) {
         auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), format.transformed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
@@ -1891,9 +1924,9 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         for (auto i = start.draws; i < result_.draws_.len(); ++i)
             result_.draws_[i].opacity *= format.opacity;
     if (format.atomic_inline() || format.floating != FloatSide::None || current_context_ != enclosing || image)
-        foreground(start.draws);
+        foreground(start);
     else if (format.position != BoxPosition::Static)
-        foreground(placement.shared_borders ? contents.draws : start.draws);
+        foreground(placement.shared_borders ? contents : start);
     if (current_context_ != enclosing) {
         contexts_[current_context_].end = mark();
         current_context_ = enclosing;
@@ -3049,13 +3082,13 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
         const auto end = result_.draws_.len();
         table_rules(grid, origin, width, edges.as_slice(), tops.as_slice(), rtl);
         if (end != result_.draws_.len())
-            order_table_draws(first_column.draws, first_context);
+            order_foreground(first_column.draws, first_context);
     }
     return Ok(Scalar(bottom - origin.y - caption_height));
 }
 
-void DocumentLayout::order_table_draws(usize first, usize first_context) {
-    // Collapsed borders follow descendant block backgrounds but precede inline content.
+void DocumentLayout::order_foreground(usize first, usize first_context) {
+    // Block backgrounds and collapsed borders precede replaced and inline content.
     auto &draws = result_.draws_;
     while (first < draws.len() && !draws[first].foreground)
         ++first;
@@ -3204,40 +3237,60 @@ auto Layout::padding_origin(NodeId id) const -> Option<Point> {
     return None();
 }
 
+auto Layout::Box::geometry() const -> BoxGeometry {
+    const auto padding = inset(bounds, { border.y, trailing.x, trailing.y, border.x });
+    return { padding, { bounds.x - visual_offset.x, bounds.y - visual_offset.y }, max(padding.height, scroll_height), scroll_top, content_size, content_offset };
+}
+
 auto Layout::geometry(NodeId id) const -> Option<BoxGeometry> {
-    for (const auto &box : boxes_) {
-        if (box.id != id)
-            continue;
-        const auto &b = box.bounds;
-        const auto padding = inset(b, { box.border.y, box.trailing.x, box.trailing.y, box.border.x });
-        return Some(BoxGeometry { padding, { b.x - box.visual_offset.x, b.y - box.visual_offset.y }, max(padding.height, box.scroll_height), box.scroll_top, box.content_size, box.content_offset });
-    }
+    for (const auto &box : boxes_)
+        if (box.id == id)
+            return Some(box.geometry());
     return None();
 }
 
-auto Layout::next_hit(Point point, usize &end) const -> Option<NodeId> {
+auto Layout::collect_hits(Point point, Vec<NodeId> *all) const -> Option<NodeId> {
+    auto end = boxes_.len();
     while (end > modal_boxes_) {
-        const auto &box = boxes_[--end];
-        if (box.pointer_events && box.bounds.contains(point) && (!box.clip || box.clip->contains(point)))
-            return Some(NodeId(box.id));
+        auto first = end - usize(1);
+        const auto group = boxes_[first].hit_group;
+        if (group != no_node)
+            while (first > modal_boxes_ && boxes_[first - usize(1)].hit_group == group)
+                --first;
+        // A block iframe's content can cover later backgrounds while its padding stays behind them.
+        for (int pass = group == no_node ? 0 : 1; pass >= 0; --pass) {
+            for (auto i = end; i > first;) {
+                const auto &box = boxes_[--i];
+                if (!box.pointer_events || !box.bounds.contains(point) || (box.clip && !box.clip->contains(point)))
+                    continue;
+                if (group != no_node) {
+                    const bool foreground = box.hit_part == Box::HitPart::Foreground ||
+                                            (box.hit_part == Box::HitPart::Frame && box.geometry().content_box().contains(point));
+                    if (foreground != (pass == 1))
+                        continue;
+                }
+                if (!all)
+                    return Some(NodeId(box.id));
+                all->push(NodeId(box.id));
+            }
+        }
+        end = first;
+    }
+    if (modal_ != no_node && (!all || all->is_empty())) {
+        if (!all)
+            return Some(NodeId(modal_));
+        all->push(NodeId(modal_));
     }
     return None();
 }
 
 auto Layout::hit_test(Point point) const -> Option<NodeId> {
-    auto end = boxes_.len();
-    if (auto hit = next_hit(point, end))
-        return hit;
-    return modal_ == no_node ? None<NodeId>() : Some(NodeId(modal_));
+    return collect_hits(point, nullptr);
 }
 
 auto Layout::hit_test_all(Point point) const -> Vec<NodeId> {
     Vec<NodeId> hits;
-    auto end = boxes_.len();
-    while (auto hit = next_hit(point, end))
-        hits.push(NodeId(*hit));
-    if (hits.is_empty() && modal_ != no_node)
-        hits.push(NodeId(modal_));
+    collect_hits(point, &hits);
     return hits;
 }
 
@@ -3302,7 +3355,7 @@ auto Layout::text_range(NodeId id, Point point, bool word) const -> Option<TextR
     return None();
 }
 
-void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport) const {
+void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<FramePaint>> frames) const {
     for (const auto &draw : draws_) {
         if (draw.opacity == 0 || (viewport && !intersects(draw.bounds, *viewport)) ||
             (draw.clip && !intersects(draw.bounds, *draw.clip)))
@@ -3346,6 +3399,14 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport) const {
                 sink->text(visible, { draw.bounds.x, draw.bounds.y });
             } else
                 sink->text(paragraph, { draw.bounds.x, draw.bounds.y });
+            break;
+        }
+        case Kind::Frame: {
+            auto clip = draw.clip ? clipped(draw.bounds, *draw.clip) : draw.bounds;
+            if (viewport)
+                clip = clipped(clip, *viewport);
+            if (frames && clip.width > 0 && clip.height > 0)
+                (**frames)(*draw.local, draw.bounds, clip, draw.opacity);
             break;
         }
         case Kind::Image: {
