@@ -70,6 +70,7 @@ struct TextRequest {
     Index cursor {};
     TextRange selection;
     IntrinsicWidth intrinsic_width { IntrinsicWidth::MaxContent };
+    TextOverflow text_overflow { TextOverflow::Clip };
 };
 struct TextBox {
     Index index;
@@ -86,6 +87,8 @@ struct ParagraphLayout {
     Vec<Rect> selection;
     Option<Rect> clip;
     Option<Scalar> last_baseline;
+    // Size, clip and the backend data stay in paragraph coordinates.
+    Scalar paint_scale { 1 };
 };
 
 struct TextBackend {
@@ -121,6 +124,11 @@ struct RoundedBorder {
     Scalar width, radius;
     unsigned sides; // Clockwise bits starting at the top.
 };
+struct RoundedClip {
+    Rect bounds;
+    Scalar radius {};
+    auto contains(Point point) const -> bool;
+};
 struct PaintSink {
     template <class Self, class Delegate = void>
     struct Api {
@@ -139,19 +147,43 @@ struct LinkBox {
     NodeId id { no_node };
     Option<Rect> clip;
     bool pointer_events { true };
+    Index rounded_clip { no_node };
 };
 struct ScrollOffset {
     NodeHandle node;
     Scalar top;
+    Scalar left {};
+};
+struct BoxTransform {
+    Point offset;
+    Scalar scale { 1 };
+    auto map(Point p) const -> Point { return { offset.x + p.x * scale, offset.y + p.y * scale }; }
+    auto unmap(Point p) const -> Point { return { (p.x - offset.x) / scale, (p.y - offset.y) / scale }; }
+    auto map_rect(Rect r) const -> Rect {
+        const auto p = map({ r.x, r.y });
+        return { p.x, p.y, r.width * scale, r.height * scale };
+    }
+    auto unmap_rect(Rect r) const -> Rect {
+        const auto p = unmap({ r.x, r.y });
+        return { p.x, p.y, r.width / scale, r.height / scale };
+    }
+    auto compose(BoxTransform inner) const -> BoxTransform { return { map(inner.offset), scale * inner.scale }; }
 };
 struct BoxGeometry {
+    // The padding box is visual. Layout dimensions and scroll offsets are unscaled.
     Rect padding_box;
     Point layout_origin;
     Scalar scroll_height, scroll_top;
     Size content_size;
     Point content_offset;
+    Size border_size, padding_size;
+    Point border;
+    Scalar scale { 1 };
+    Scalar scroll_width {}, scroll_left {};
+    auto padding_transform() const -> BoxTransform { return { { padding_box.x, padding_box.y }, scale }; }
+    auto content_transform() const -> BoxTransform { return { padding_transform().map(content_offset), scale }; }
     auto content_box() const -> Rect {
-        return { padding_box.x + content_offset.x, padding_box.y + content_offset.y, content_size.width, content_size.height };
+        return content_transform().map_rect({ 0, 0, content_size.width, content_size.height });
     }
 };
 struct LinkOccurrence {
@@ -164,18 +196,23 @@ class Layout {
         NodeId id;
         Rect bounds;
         Point border {};
-        Point trailing {}, visual_offset {};
+        Point trailing {};
+        BoxTransform transform {};
         Size content_size {};
         Point content_offset {};
-        Scalar scroll_height {}, scroll_top {};
+        Scalar scroll_height {}, scroll_top {}, scroll_width {}, scroll_left {};
         Option<Rect> clip;
         bool pointer_events { true };
         bool shared_borders {};
         Option<Scalar> last_baseline;
+        Option<Scalar> first_baseline;
         enum class HitPart { Background, Foreground, Frame };
         HitPart hit_part { HitPart::Background };
         NodeId hit_group { no_node };
+        auto visual_bounds() const -> Rect { return transform.map_rect(bounds); }
         auto geometry() const -> BoxGeometry;
+        Scalar radius {};
+        Index rounded_clip { no_node }, overflow_clip { no_node };
     };
     enum class Kind { Fill,
                       Border,
@@ -202,9 +239,12 @@ class Layout {
         bool foreground {};
         unsigned border_sides {};
         Scalar border_width {};
+        Scalar scale { 1 };
+        Index rounded_clip { no_node };
+        auto transform() const -> BoxTransform { return { { bounds.x, bounds.y }, scale }; }
         auto clone() const -> Draw {
             return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity,
-                     local, gradient.clone(), foreground, border_sides, border_width };
+                     local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip };
         }
     };
     Size size_;
@@ -217,11 +257,21 @@ class Layout {
     Vec<PasswordMap> passwords_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
+    struct ClipNode {
+        RoundedClip shape;
+        Index parent { no_node };
+    };
+    Vec<ClipNode> rounded_clips_;
+    auto inside_clips(Index clip, Point point) const -> bool;
     bool has_fixed_ {};
-    Scalar scroll_height_ {};
+    Point scroll_extent_ {};
     NodeId modal_ { no_node };
     usize modal_boxes_ {}, modal_links_ {};
-    Vec<Option<Rect>> bounds_;
+    struct NodeBounds {
+        Rect layout;
+        usize first;
+    };
+    Vec<Option<NodeBounds>> bounds_;
     usize text_layouts_ {}, measured_cells_ {}, reused_cells_ {};
     void index_bounds(usize first);
     Vec<LinkBox> links_;
@@ -232,7 +282,8 @@ class Layout {
     friend class TableCache;
 
   public:
-    auto scroll_height() const -> Scalar { return scroll_height_; }
+    auto scroll_width() const -> Scalar { return scroll_extent_.x; }
+    auto scroll_height() const -> Scalar { return scroll_extent_.y; }
     auto has_fixed() const -> bool { return has_fixed_; }
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
@@ -257,8 +308,14 @@ class Layout {
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
     using BorderPaint = dyn<rstd::Fn<void(const RoundedBorder &)>>;
+    struct ClipPaint {
+        using Push = dyn<rstd::Fn<void(const RoundedClip &)>>;
+        using Pop = dyn<rstd::Fn<void()>>;
+        ref<Push> push;
+        ref<Pop> pop;
+    };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
-               Option<ref<BorderPaint>> borders = {}) const;
+               Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}) const;
 };
 
 // Retains plain paragraphs from the last layout. Clear when fonts or the text backend change.
@@ -271,6 +328,7 @@ class ParagraphCache {
         TextAlign alignment;
         WhiteSpace white_space;
         Direction direction;
+        TextOverflow text_overflow;
         Size size;
         Option<rstd::sync::Arc<dyn<rstd::any::Any>>> data;
         bool used;
@@ -301,6 +359,7 @@ struct LayoutOptions {
     Option<ref<str>> editing_text;
     ParagraphCache *paragraphs {};
     slice<ScrollOffset> scroll_offsets {};
+    Scalar scroll_x {};
 };
 
 // Retains local table cell fragments. Clear when fonts or the text backend change.

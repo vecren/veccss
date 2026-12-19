@@ -166,7 +166,10 @@ struct Track {
     Scalar size {}, offset {}, fraction {};
     Option<Scalar> maximum;
     Index preceding {};
-    bool automatic { true }, collapsed {};
+    Option<GridTrack::Intrinsic> intrinsic;
+    bool automatic { true }, automatic_minimum { true }, collapsed {};
+
+    auto content_sized() const -> bool { return automatic_minimum || intrinsic || fraction > 0; }
 };
 
 class Axis {
@@ -183,9 +186,11 @@ class Axis {
             auto &track = tracks_[usize(i)];
             const auto &rule = i < specified.count() ? specified[i] : implicit;
             track.collapsed = specified.collapsible(i);
-            if (rule.size.unit == LengthUnit::Auto || (!available && rule.size.unit == LengthUnit::Percent))
+            if (!rule.intrinsic && (rule.size.unit == LengthUnit::Auto || (!available && rule.size.unit == LengthUnit::Percent)))
                 continue;
             track.automatic = false;
+            track.intrinsic = rule.intrinsic;
+            track.automatic_minimum = !rule.fixed_minimum && !rule.intrinsic;
             track.fraction = rule.fraction;
             track.size = resolve(rule.size, available.unwrap_or(0.));
             if (rule.maximum)
@@ -211,32 +216,30 @@ class Axis {
         return last.offset + last.size - (*this)[line].offset + extra * (span - 1);
     }
 
-    auto distribute(Option<Scalar> available, bool stretch, bool shrink) -> Scalar {
+    auto distribute(Option<Scalar> available, bool stretch, bool min_content = false) -> Scalar {
         if (!visible_)
             return 0;
         Scalar fixed = gap_ * Scalar(visible_ - 1);
-        Scalar intrinsic {}, count {}, factors {}, fraction {}, minimum {}, growable {};
+        Scalar count {}, factors {}, fraction {}, minimum {}, growable {};
         for (const auto &track : tracks_) {
             if (track.collapsed)
                 continue;
-            if (track.automatic) {
-                ++count;
-                intrinsic += track.size;
-            } else if (track.fraction > 0) {
+            if (track.fraction > 0) {
                 factors += track.fraction;
                 minimum += track.size;
-                fraction = max(fraction, track.size / max(1., track.fraction));
+                if (!min_content)
+                    fraction = max(fraction, track.size / max(1., track.fraction));
             } else {
                 fixed += track.size;
+                if (track.automatic)
+                    ++count;
                 if (track.maximum && *track.maximum > track.size)
                     ++growable;
             }
         }
-        Scalar scale = 1, extra {};
+        Scalar extra {};
         if (available) {
-            auto free = *available - fixed - intrinsic;
-            if (shrink && free < minimum && intrinsic > 0)
-                scale = max(0., *available - fixed - minimum) / intrinsic;
+            auto free = *available - fixed;
             while (growable > 0 && free > minimum) {
                 const auto share = (free - minimum) / growable;
                 bool limited {};
@@ -280,7 +283,7 @@ class Axis {
                 continue;
             }
             if (track.automatic)
-                track.size = track.size * scale + extra;
+                track.size += extra;
             else if (track.fraction > 0)
                 track.size = max(track.size, fraction * track.fraction);
             offset += track.size + gap_;

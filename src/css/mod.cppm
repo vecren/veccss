@@ -44,6 +44,7 @@ enum class Overflow { Visible,
                       Hidden,
                       Scroll,
                       Auto };
+enum class TextOverflow { Clip, Ellipsis };
 enum class Visibility { Visible,
                         Hidden,
                         Collapse };
@@ -116,10 +117,67 @@ enum class ListStyle { None,
                        UpperRoman };
 
 struct Length {
+    struct Expression;
     Scalar value {};
     LengthUnit unit { LengthUnit::Px };
-    Scalar pixel_offset {};
-    auto operator==(const Length &) const -> bool = default;
+
+  private:
+    // A percentage can carry a pixel offset or an expression requiring its basis.
+    using SharedExpression = rstd::sync::Arc<Expression>;
+    bool calculated_ {};
+    union {
+        Scalar offset_;
+        SharedExpression expression_;
+    };
+    explicit Length(SharedExpression expression);
+    void copy_expression(const Length &other);
+    void drop_expression();
+    auto same_expression(const Length &other) const -> bool;
+    auto evaluate(Scalar basis, Scalar font) const -> Scalar;
+
+  public:
+    constexpr Length(Scalar amount = 0, LengthUnit type = LengthUnit::Px, Scalar offset = 0) : value(amount), unit(type), offset_(offset) {}
+    constexpr Length(const Length &other) : value(other.value), unit(other.unit), calculated_(other.calculated_), offset_ {} {
+        if (calculated_)
+            copy_expression(other);
+        else
+            offset_ = other.offset_;
+    }
+    constexpr auto operator=(const Length &other) -> Length & {
+        if (this != &other) {
+            this->~Length();
+            rstd::construct_at(this, other);
+        }
+        return *this;
+    }
+    constexpr ~Length() {
+        if (calculated_)
+            drop_expression();
+    }
+    auto clone() const -> Length { return *this; }
+    constexpr auto is_simple() const -> bool { return !calculated_ && offset_ == 0; }
+    constexpr auto operator==(const Length &other) const -> bool {
+        return unit == other.unit && value == other.value && calculated_ == other.calculated_ &&
+               (calculated_ ? same_expression(other) : offset_ == other.offset_);
+    }
+    constexpr auto used(Scalar basis, Scalar font, Scalar automatic = 0) const -> Scalar {
+        switch (unit) {
+        case LengthUnit::Px:
+            return value;
+        case LengthUnit::Em:
+            return value * font;
+        case LengthUnit::Rem:
+            return value * 16;
+        case LengthUnit::Percent:
+            return calculated_ ? evaluate(basis, font) : basis * value / 100 + offset_;
+        case LengthUnit::Vw:
+        case LengthUnit::Vh:
+        case LengthUnit::MaxContent:
+        case LengthUnit::Auto:
+            return automatic;
+        }
+        return automatic;
+    }
 };
 struct Edges {
     Length top, right, bottom, left;
@@ -173,10 +231,13 @@ struct FlexStyle : BoxAlignment {
     bool content_basis {};
 };
 struct GridTrack {
+    enum class Intrinsic { MinContent, MaxContent };
     Length size { 0, LengthUnit::Auto };
     Scalar fraction {};
     Option<Length> maximum;
     bool fixed_minimum {};
+    Option<Intrinsic> intrinsic;
+    auto clone() const -> GridTrack { return { size, fraction, maximum.clone(), fixed_minimum, intrinsic }; }
 };
 struct GridRepeat {
     Index first {}, count {};
@@ -203,8 +264,19 @@ struct GeneratedFloat {
     Edges padding, margin;
     bool border_box;
 };
+struct SvgPaint {
+    enum class Kind { Solid, CurrentColor, None };
+    Kind kind { Kind::None };
+    Color color {};
+};
 struct ComputedStyle {
-    auto property_value(ref<str> name) const -> String;
+    auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
+    auto translation(Size box) const -> Point {
+        return { translate_x.used(box.width, font_size), translate_y.used(box.height, font_size) };
+    }
+    auto transform_origin(Size box) const -> Point {
+        return { transform_origin_x.used(box.width, font_size), transform_origin_y.used(box.height, font_size) };
+    }
     auto is_table() const -> bool { return display == Display::Table || display == Display::InlineTable; }
     auto is_flex() const -> bool { return display == Display::Flex || display == Display::InlineFlex; }
     auto is_grid() const -> bool { return display == Display::Grid || display == Display::InlineGrid; }
@@ -234,13 +306,19 @@ struct ComputedStyle {
     int z_index {};
     bool z_auto { true };
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
+    TextOverflow text_overflow { TextOverflow::Clip };
     Scalar opacity { 1 };
     bool transformed {};
     Length translate_x, translate_y;
+    Scalar scale { 1 };
+    Length transform_origin_x { 50, LengthUnit::Percent }, transform_origin_y { 50, LengthUnit::Percent };
     FlexStyle flex;
     GridStyle grid;
     auto alignment() const -> const BoxAlignment & { return flex; }
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
+    SvgPaint fill { SvgPaint::Kind::Solid, { 0, 0, 0, 255 } }, stroke;
+    bool explicit_fill {}, explicit_stroke {}, explicit_color {};
+    auto svg_presentation(bool root) const -> String;
     Option<Color> border_side_colors[4];
     auto border_color_at(unsigned side) const -> Color {
         return border_side_colors[side] ? *border_side_colors[side] : border_color;
@@ -343,7 +421,8 @@ class StyleSheet {
     enum class RuleType : unsigned { Style = 1,
                                      Import = 3,
                                      Media = 4,
-                                     FontFace = 5 };
+                                     FontFace = 5,
+                                     Supports = 12 };
     auto rule_count() const -> usize;
     auto rule_type(usize index) const -> Option<RuleType>;
     auto style_rule_text(usize index) const -> String;
@@ -370,6 +449,9 @@ class StyleSheet {
     auto disabled() const -> bool { return disabled_; }
     void set_disabled(bool disabled) { disabled_ = disabled; }
 };
+
+auto supports_declaration(ref<str> property, ref<str> value) -> bool;
+auto supports_condition(ref<str> condition) -> bool;
 
 class StyleDeclaration {
     struct State;
@@ -438,3 +520,8 @@ auto matches_selector(const Document &document, NodeId id, ref<str> selector) ->
 auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},
                     Option<Scalar> viewport_height = {}) -> Result<Vec<ComputedStyle>, Error>;
 } // namespace veccss
+
+export template <>
+struct rstd::Impl<rstd::clone::Clone, veccss::GridTrack> : rstd::DefaultInImpl<rstd::clone::Clone, veccss::GridTrack> {
+    auto clone() const -> veccss::GridTrack { return this->self().clone(); }
+};

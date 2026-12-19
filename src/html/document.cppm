@@ -60,6 +60,7 @@ struct HtmlDocument {
                         NodeId context_id = no_node, bool declarative_shadow_roots = false) -> Result<empty, Error>;
     auto inner_html(NodeId id, bool serializable_roots = false, slice<NodeId> shadow_roots = {}) const -> String;
     auto outer_html(NodeId id) const -> String;
+    auto svg_markup(NodeId id, slice<ComputedStyle> styles) const -> String;
 
   private:
     auto inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previous) -> Result<StyleSheet, Error>;

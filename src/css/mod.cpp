@@ -8,6 +8,57 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
+struct Length::Expression {
+    enum class Operation { Sum, Minimum, Maximum };
+    Operation operation;
+    Vec<Length> operands;
+
+    static auto combine(Operation op, Scalar left, Scalar right) -> Scalar {
+        if (op == Operation::Minimum)
+            return rstd::cmp::min(left, right);
+        if (op == Operation::Maximum)
+            return rstd::cmp::max(left, right);
+        return left + right;
+    }
+    static auto make(Operation op, Vec<Length> operands) -> Length {
+        if (operands.len() == usize(1))
+            return operands.pop().unwrap();
+        return Length(SharedExpression::make(Expression { op, rstd::move(operands) }));
+    }
+    static auto compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length;
+};
+
+Length::Length(SharedExpression expression)
+    : value(1), unit(LengthUnit::Percent), calculated_(true), expression_(rstd::move(expression)) {}
+
+void Length::copy_expression(const Length &other) {
+    rstd::construct_at(&expression_, other.expression_.clone());
+}
+
+void Length::drop_expression() {
+    expression_.~SharedExpression();
+}
+
+auto Length::same_expression(const Length &other) const -> bool {
+    if (SharedExpression::ptr_eq(expression_, other.expression_))
+        return true;
+    const auto &a = *expression_, &b = *other.expression_;
+    if (a.operation != b.operation || a.operands.len() != b.operands.len())
+        return false;
+    for (usize i {}; i < a.operands.len(); ++i)
+        if (a.operands[i] != b.operands[i])
+            return false;
+    return true;
+}
+
+auto Length::evaluate(Scalar basis, Scalar font) const -> Scalar {
+    const auto &terms = expression_->operands;
+    Scalar result = terms[usize()].used(basis, font);
+    for (usize i(1); i < terms.len(); ++i)
+        result = Expression::combine(expression_->operation, result, terms[i].used(basis, font));
+    return value * result;
+}
+
 namespace {
 using Position = usize;
 
@@ -228,7 +279,8 @@ auto combinator(Tokenizer &cursor) -> Option<Relation> {
     return None();
 }
 
-auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = false, bool relative = false) -> Option<Selector> {
+auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = false, bool relative = false,
+                    bool strict = false) -> Option<Selector> {
     if (depth > 16)
         return None();
     Selector selector;
@@ -314,7 +366,7 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                         return None();
                     const bool nth = predicate.kind == Function::Nth;
                     const bool has = predicate.kind == Function::Has;
-                    const bool forgiving = predicate.kind == Function::Is || predicate.kind == Function::Where;
+                    const bool forgiving = !strict && (predicate.kind == Function::Is || predicate.kind == Function::Where);
                     if (nth) {
                         if (!parse_anb(arguments, predicate))
                             return None();
@@ -324,7 +376,7 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     if (!(nth && arguments.end())) {
                         do {
                             Tokenizer branch { trim(arguments.read_components(","_str)) };
-                            auto item = parse_selector(branch, depth + 1, inside_has || has, has);
+                            auto item = parse_selector(branch, depth + 1, inside_has || has, has, strict);
                             if (!item || !branch.end() || item->pseudo != PseudoElement::None) {
                                 if (forgiving)
                                     continue;
@@ -808,7 +860,9 @@ enum class Property {
     ZIndex,
     OverflowX,
     OverflowY,
+    TextOverflow,
     Transform,
+    TransformOrigin,
     Opacity,
     FlexDirection,
     FlexWrap,
@@ -828,6 +882,8 @@ enum class Property {
     RowGap,
     ColumnGap,
     Color,
+    Fill,
+    Stroke,
     Background,
     BorderTopColor,
     BorderRightColor,
@@ -915,7 +971,9 @@ constexpr Keyword<Property> properties[] {
     { "z-index"_str, P::ZIndex },
     { "overflow-x"_str, P::OverflowX },
     { "overflow-y"_str, P::OverflowY },
+    { "text-overflow"_str, P::TextOverflow },
     { "transform"_str, P::Transform },
+    { "transform-origin"_str, P::TransformOrigin },
     { "opacity"_str, P::Opacity },
     { "flex-direction"_str, P::FlexDirection },
     { "flex-wrap"_str, P::FlexWrap },
@@ -938,6 +996,8 @@ constexpr Keyword<Property> properties[] {
     { "grid-row-gap"_str, P::RowGap },
     { "grid-column-gap"_str, P::ColumnGap },
     { "color"_str, P::Color },
+    { "fill"_str, P::Fill },
+    { "stroke"_str, P::Stroke },
     { "background-color"_str, P::Background },
     { "border-top-color"_str, P::BorderTopColor },
     { "border-right-color"_str, P::BorderRightColor },
@@ -1051,6 +1111,10 @@ constexpr Keyword<Overflow> overflows[] {
     { "hidden"_str, Overflow::Hidden },
     { "scroll"_str, Overflow::Scroll },
     { "auto"_str, Overflow::Auto },
+};
+constexpr Keyword<TextOverflow> text_overflows[] {
+    { "clip"_str, TextOverflow::Clip },
+    { "ellipsis"_str, TextOverflow::Ellipsis },
 };
 constexpr Keyword<FlexDirection> flex_directions[] {
     { "row"_str, FlexDirection::Row },
@@ -1184,7 +1248,8 @@ constexpr Keyword<Scalar> physical_units[] {
 };
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::ImageRendering || property == P::PointerEvents ||
+    return property == P::Color || property == P::Fill || property == P::Stroke ||
+           property == P::ImageRendering || property == P::PointerEvents ||
            property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
 }
@@ -1207,6 +1272,9 @@ struct Decimal {
     Scalar number {};
     Position length {};
 };
+auto valid_number(Scalar number) -> bool {
+    return __builtin_isfinite(number) && __builtin_fabs(number) <= 16'777'216;
+}
 auto numeric(ref<str> value) -> Option<Decimal> {
     Tokenizer cursor { value };
     cursor.take('+') || cursor.take('-');
@@ -1238,32 +1306,32 @@ auto numeric(ref<str> value) -> Option<Decimal> {
     if (scalar.is_err())
         return None();
     const auto length = scalar.unwrap().to_primitive();
-    if (!__builtin_isfinite(length) || __builtin_fabs(length) > 16'777'216)
+    if (!valid_number(length))
         return None();
     return Some(Decimal { length, cursor.position() });
+}
+auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
+    if (unit->is_empty())
+        return number == 0 ? Some(Length {}) : None<Length>();
+    if (same_keyword(unit, "%"_str))
+        return Some(Length { number, LengthUnit::Percent });
+    if (same_keyword(unit, "em"_str))
+        return Some(Length { number, LengthUnit::Em });
+    if (same_keyword(unit, "rem"_str))
+        return Some(Length { number, LengthUnit::Rem });
+    if (same_keyword(unit, "vh"_str))
+        return Some(Length { number, LengthUnit::Vh });
+    if (same_keyword(unit, "vw"_str))
+        return Some(Length { number, LengthUnit::Vw });
+    if (auto ratio = lookup(unit, physical_units))
+        return Some(Length { number * *ratio });
+    return None();
 }
 auto length(ref<str> value, bool allow_auto = false) -> Option<Length> {
     if (allow_auto && same_keyword(value, "auto"_str))
         return Some(Length { 0, LengthUnit::Auto });
-    auto number = numeric(value);
-    if (!number)
-        return None();
-    const auto unit = part(value, number->length, value->len());
-    if (unit->is_empty())
-        return number->number == 0 ? Some(Length {}) : None<Length>();
-    if (same_keyword(unit, "%"_str))
-        return Some(Length { number->number, LengthUnit::Percent });
-    if (same_keyword(unit, "em"_str))
-        return Some(Length { number->number, LengthUnit::Em });
-    if (same_keyword(unit, "rem"_str))
-        return Some(Length { number->number, LengthUnit::Rem });
-    if (same_keyword(unit, "vh"_str))
-        return Some(Length { number->number, LengthUnit::Vh });
-    if (same_keyword(unit, "vw"_str))
-        return Some(Length { number->number, LengthUnit::Vw });
-    if (auto ratio = lookup(unit, physical_units))
-        return Some(Length { number->number * *ratio });
-    return None();
+    const auto number = numeric(value);
+    return number ? dimension(number->number, part(value, number->length, value->len())) : None<Length>();
 }
 auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport = {}) -> Length {
     if (input.unit == LengthUnit::Vw)
@@ -1276,10 +1344,8 @@ auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport
         return { input.value * root_em, LengthUnit::Px };
     return input;
 }
-auto relative_length(Length input, Scalar em_size, Scalar root_em, Size viewport) -> Scalar {
-    if (input.unit == LengthUnit::Percent)
-        return input.value * em_size / 100;
-    return computed_length(input, em_size, root_em, viewport).value;
+auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+    return Length::Expression::compute(Length::Expression::Operation::Sum, terms, em_size, root_em, viewport);
 }
 auto as_border_width(ref<str> value) -> Option<Length> {
     if (auto width = lookup(value, border_widths))
@@ -1332,7 +1398,7 @@ auto aspect_ratio(ref<str> value) -> Option<AspectRatio> {
         return None();
     return Some(AspectRatio { ratio, automatic });
 }
-auto object_position(ref<str> value, bool allow_three = false) -> Option<ObjectPosition> {
+auto object_position(ref<str> value, Property property = P::ObjectPosition) -> Option<ObjectPosition> {
     Tokenizer cursor { value };
     ref<str> words[] { ""_str, ""_str, ""_str, ""_str };
     unsigned count {};
@@ -1344,7 +1410,7 @@ auto object_position(ref<str> value, bool allow_three = false) -> Option<ObjectP
             return None();
         words[count++] = cursor.read_components(""_str, true);
     }
-    if (count == 0 || (count == 3 && !allow_three))
+    if (count == 0 || (count == 3 && property != P::BackgroundPosition) || (count > 2 && property == P::TransformOrigin))
         return None();
     auto horizontal = [](ref<str> word) {
         return same_keyword(word, "left"_str) || same_keyword(word, "right"_str);
@@ -1363,7 +1429,7 @@ auto object_position(ref<str> value, bool allow_three = false) -> Option<ObjectP
         const auto word = words[i];
         if (x ? horizontal(word) : vertical(word)) {
             axis.from_end = same_keyword(word, x ? "right"_str : "bottom"_str);
-            axis.offset = {};
+            axis.offset = property == P::TransformOrigin ? Length { 0, LengthUnit::Percent } : Length {};
             if (count >= 3 && i + 1 < count)
                 if (const auto offset = length(words[i + 1])) {
                     axis.offset = *offset;
@@ -1376,13 +1442,13 @@ auto object_position(ref<str> value, bool allow_three = false) -> Option<ObjectP
             axis.offset = *offset;
         }
     }
-    return Some(position);
+    return Some(rstd::move(position));
 }
 auto background_size(ref<str> value) -> Option<BackgroundSize> {
     BackgroundSize size;
     if (auto fit = lookup(value, object_fits); fit && (*fit == ObjectFit::Cover || *fit == ObjectFit::Contain)) {
         size.fit = *fit;
-        return Some(size);
+        return Some(rstd::move(size));
     }
     Tokenizer cursor { value };
     auto width = length(cursor.read_components(""_str, true), true);
@@ -1395,7 +1461,7 @@ auto background_size(ref<str> value) -> Option<BackgroundSize> {
             return None();
         size.height = *height;
     }
-    return Some(size);
+    return Some(rstd::move(size));
 }
 auto url(Tokenizer &cursor) -> Option<String> {
     auto name = cursor.identifier();
@@ -1624,7 +1690,10 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::OverflowX:
     case P::OverflowY:
         return lookup(value, overflows).is_some();
+    case P::TextOverflow:
+        return lookup(value, text_overflows).is_some();
     case P::Transform:
+    case P::TransformOrigin:
     case P::BorderSpacing:
     case P::Opacity:
         return false;
@@ -1656,6 +1725,11 @@ auto valid(Property property, ref<str> value) -> bool {
         [[fallthrough]];
     case P::AlignItems:
         return lookup(value, align_items).is_some();
+    case P::Fill:
+    case P::Stroke:
+        if (same_keyword(value, "none"_str))
+            return true;
+        [[fallthrough]];
     case P::Color:
     case P::Background:
     case P::BorderTopColor:
@@ -1707,7 +1781,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::BackgroundRepeat:
         return lookup(value, background_repeats).is_some();
     case P::BackgroundPosition:
-        return object_position(value, true).is_some();
+        return object_position(value, P::BackgroundPosition).is_some();
     case P::BackgroundSize:
         return background_size(value).is_some();
     case P::MaxWidth:
@@ -1782,6 +1856,11 @@ auto valid(Property property, ref<str> value) -> bool {
     return false;
 }
 
+struct Transform {
+    Scalar scale { 1 };
+    Vec<Length> x, y;
+};
+
 struct Declaration {
     Property property;
     String value;
@@ -1792,7 +1871,8 @@ struct Declaration {
     GridRepeat grid_repeat;
     Vec<GridTrack> tracks;
     Vec<Length> terms;
-    Scalar opacity {};
+    Option<Scalar> number;
+    Option<Box<Transform>> transform;
     AspectRatio ratio;
     bool quoted {};
     String name;
@@ -1803,36 +1883,11 @@ struct Declaration {
     }
 };
 
-auto translation(ref<str> value, Vec<Length> &terms) -> bool {
-    if (same_keyword(value, "none"_str))
-        return true;
-    Tokenizer cursor(value);
-    auto name = cursor.identifier();
-    if (!name || !cursor.take('('))
-        return false;
-    const bool horizontal = same_keyword(name->as_str(), "translatex"_str);
-    const bool vertical = same_keyword(name->as_str(), "translatey"_str);
-    if (!horizontal && !vertical && !same_keyword(name->as_str(), "translate"_str))
-        return false;
-    const auto first = length(trim(cursor.read_components(",)"_str)));
-    if (!first)
-        return false;
-    Length x, y;
-    (vertical ? y : x) = *first;
-    if (!horizontal && !vertical && cursor.take(',')) {
-        const auto second = length(trim(cursor.read_components(")"_str)));
-        if (!second)
-            return false;
-        y = *second;
-    }
-    if (!cursor.take(')') || !cursor.end())
-        return false;
-    terms.push(Length(x));
-    terms.push(Length(y));
-    return true;
-}
-
 auto grid_breadth(ref<str> word) -> Option<GridTrack> {
+    if (same_keyword(word, "min-content"_str))
+        return Some(GridTrack { .intrinsic = Some(GridTrack::Intrinsic::MinContent) });
+    if (same_keyword(word, "max-content"_str))
+        return Some(GridTrack { .intrinsic = Some(GridTrack::Intrinsic::MaxContent) });
     if (auto size = length(word, true); size && size->value >= 0)
         return Some(GridTrack { *size, 0, {}, size->unit != LengthUnit::Auto });
     const auto factor = numeric(word);
@@ -1898,7 +1953,7 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> 
             return false;
         for (Index i {}; i < count; ++i)
             for (const auto &track : pattern)
-                tracks.push(GridTrack(track));
+                tracks.push(track.clone());
     }
     if (repeat && repeat->count)
         for (const auto &track : tracks)
@@ -1907,29 +1962,222 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> 
     return !tracks.is_empty();
 }
 
-auto size_sum(ref<str> value, Vec<Length> &terms) -> bool {
-    Tokenizer cursor(value);
-    const auto name = cursor.identifier();
-    if (!name || !same_keyword(name->as_str(), "calc"_str) || !cursor.take('('))
-        return false;
-    cursor.skip_space();
-    Scalar sign = 1;
-    for (;;) {
-        auto term = length(cursor.read_components(")"_str, true));
-        if (!term)
-            return false;
-        term->value *= sign;
-        terms.push(Length(*term));
-        const auto separated = cursor.skip_space();
-        if (cursor.take(')'))
-            return cursor.end();
-        if (!separated || (cursor.peek() != '+' && cursor.peek() != '-'))
-            return false;
-        sign = cursor.peek() == '+' ? 1 : -1;
-        cursor.advance();
-        if (!cursor.skip_space())
-            return false;
+auto add_term(Vec<Length> &terms, Length term, Scalar factor) -> bool {
+    term.value *= factor;
+    if (term.is_simple()) {
+        for (auto &existing : terms) {
+            if (existing.unit == term.unit && existing.is_simple()) {
+                existing.value += term.value;
+                return valid_number(existing.value);
+            }
+        }
     }
+    if (!valid_number(term.value))
+        return false;
+    terms.push(rstd::move(term));
+    return true;
+}
+
+struct Calculation {
+    // Preserve the type and percentage basis even when a coefficient becomes zero.
+    Vec<Length> terms;
+    Scalar number {};
+    auto is_number() const -> bool { return terms.is_empty(); }
+
+    auto multiply(Scalar factor) -> bool {
+        if (is_number()) {
+            number *= factor;
+            return valid_number(number);
+        }
+        for (auto &term : terms) {
+            term.value *= factor;
+            if (!valid_number(term.value))
+                return false;
+        }
+        return true;
+    }
+
+    auto add(const Calculation &other, Scalar sign) -> bool {
+        if (is_number() != other.is_number())
+            return false;
+        if (is_number()) {
+            number += sign * other.number;
+            return valid_number(number);
+        }
+        for (const auto &term : other.terms)
+            if (!add_term(terms, term, sign))
+                return false;
+        return true;
+    }
+};
+
+struct CalculationParser {
+    Tokenizer cursor;
+
+    auto function(unsigned depth, bool parentheses = false) -> Option<Calculation> {
+        using Operation = Length::Expression::Operation;
+        Operation op = Operation::Sum;
+        if (!parentheses) {
+            const auto name = cursor.identifier();
+            if (!name)
+                return None();
+            if (same_keyword(name->as_str(), "min"_str))
+                op = Operation::Minimum;
+            else if (same_keyword(name->as_str(), "max"_str))
+                op = Operation::Maximum;
+            else if (!same_keyword(name->as_str(), "calc"_str))
+                return None();
+        }
+        if (depth > 64 || !cursor.take('('))
+            return None();
+        auto result = sum(depth);
+        if (!result || cursor.take(')'))
+            return result;
+        if (op == Operation::Sum)
+            return None();
+        const bool numeric = result->is_number();
+        Vec<Length> choices;
+        if (!numeric)
+            choices.push(Length::Expression::make(Operation::Sum, rstd::move(result->terms)));
+        while (cursor.take(',')) {
+            auto next = sum(depth);
+            if (!next || numeric != next->is_number())
+                return None();
+            if (numeric)
+                result->number = Length::Expression::combine(op, result->number, next->number);
+            else
+                choices.push(Length::Expression::make(Operation::Sum, rstd::move(next->terms)));
+        }
+        if (!cursor.take(')'))
+            return None();
+        if (!numeric)
+            result->terms.push(Length::Expression::make(op, rstd::move(choices)));
+        return result;
+    }
+    auto operand(unsigned depth) -> Option<Calculation> {
+        cursor.skip_space();
+        if (cursor.peek() == '(' || cursor.starts_identifier())
+            return function(depth + 1, cursor.peek() == '(');
+        const auto token = cursor.read_components("*/,)"_str, true);
+        const auto amount = numeric(token);
+        if (!amount)
+            return None();
+        if (amount->length == token->len())
+            return Some(Calculation { .number = amount->number });
+        const auto term = dimension(amount->number, part(token, amount->length, token->len()));
+        if (!term)
+            return None();
+        Calculation result;
+        result.terms.push(Length(*term));
+        return Some(rstd::move(result));
+    }
+    auto product(unsigned depth) -> Option<Calculation> {
+        auto result = operand(depth);
+        if (!result)
+            return None();
+        for (;;) {
+            const auto end = cursor.checkpoint();
+            cursor.skip_space();
+            const bool divide = cursor.take('/');
+            if (!divide && !cursor.take('*')) {
+                cursor.rewind(end);
+                return result;
+            }
+            auto rhs = operand(depth);
+            if (!rhs)
+                return None();
+            if (rhs->is_number()) {
+                if ((divide && rhs->number == 0) || !result->multiply(divide ? 1 / rhs->number : rhs->number))
+                    return None();
+            } else {
+                if (divide || !result->is_number() || !rhs->multiply(result->number))
+                    return None();
+                result = rstd::move(rhs);
+            }
+        }
+    }
+    auto sum(unsigned depth) -> Option<Calculation> {
+        auto result = product(depth);
+        if (!result)
+            return None();
+        for (;;) {
+            const bool separated = cursor.skip_space();
+            if (cursor.peek() == ')' || cursor.peek() == ',')
+                return result;
+            const bool subtract = cursor.take('-');
+            if (!separated || (!subtract && !cursor.take('+')) || !cursor.skip_space())
+                return None();
+            const auto rhs = product(depth);
+            if (!rhs || !result->add(*rhs, subtract ? -1 : 1))
+                return None();
+        }
+    }
+};
+
+auto calculation(ref<str> value) -> Option<Calculation> {
+    CalculationParser parser { Tokenizer(value) };
+    auto result = parser.function(1);
+    if (!parser.cursor.end())
+        return None();
+    return result;
+}
+
+auto number_or_percent(ref<str> value) -> Option<Scalar> {
+    const auto number = numeric(value);
+    if (!number)
+        return None();
+    const auto suffix = part(value, number->length, value->len());
+    if (suffix->is_empty())
+        return Some(Scalar(number->number));
+    return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
+}
+
+auto transform_list(ref<str> value) -> Option<Transform> {
+    Tokenizer cursor(value);
+    Transform result;
+    auto translate = [&](Vec<Length> &axis) {
+        const auto token = trim(cursor.read_components(",)"_str));
+        if (const auto offset = length(token))
+            return add_term(axis, *offset, result.scale);
+        const auto offset = calculation(token);
+        if (!offset || offset->is_number())
+            return false;
+        for (const auto &term : offset->terms)
+            if (!add_term(axis, term, result.scale))
+                return false;
+        return true;
+    };
+    do {
+        const auto name = cursor.identifier();
+        if (!name || !cursor.take('('))
+            return None();
+        if (same_keyword(name->as_str(), "scale"_str)) {
+            const auto factor = number_or_percent(trim(cursor.read_components(",)"_str)));
+            if (!factor || *factor <= 0)
+                return None();
+            if (cursor.take(',')) {
+                const auto y = number_or_percent(trim(cursor.read_components(")"_str)));
+                if (!y || *factor != *y)
+                    return None();
+            }
+            result.scale *= *factor;
+            if (!valid_number(result.scale) || result.scale <= 0)
+                return None();
+        } else {
+            const bool horizontal = same_keyword(name->as_str(), "translatex"_str);
+            const bool vertical = same_keyword(name->as_str(), "translatey"_str);
+            if (!horizontal && !vertical && !same_keyword(name->as_str(), "translate"_str))
+                return None();
+            if (!translate(vertical ? result.y : result.x))
+                return None();
+            if (!horizontal && !vertical && cursor.take(',') && !translate(result.y))
+                return None();
+        }
+        if (!cursor.take(')'))
+            return None();
+        cursor.skip_space();
+    } while (!cursor.end());
+    return Some(rstd::move(result));
 }
 
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
@@ -1951,13 +2199,26 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
             output.push(rstd::move(result));
     } else if (property == P::Transform) {
         Declaration result { property, String::make(value), important };
-        if (translation(value, result.terms))
-            output.push(rstd::move(result));
+        if (!same_keyword(value, "none"_str)) {
+            auto transform = transform_list(value);
+            if (!transform)
+                return;
+            result.transform = Some(Box<Transform>::make(rstd::move(*transform)));
+        }
+        output.push(rstd::move(result));
+    } else if (property == P::TransformOrigin) {
+        const auto origin = object_position(value, property);
+        if (!origin)
+            return;
+        Declaration result { property, String::make(value), important };
+        for (const auto &axis : { origin->x, origin->y })
+            result.terms.push(axis.from_end ? Length { 100, LengthUnit::Percent } : Length(axis.offset));
+        output.push(rstd::move(result));
     } else if (property == P::Opacity) {
         const auto opacity = parse_opacity(value);
         if (!opacity)
             return;
-        output.push({ .property = property, .value = String::make(value), .important = important, .opacity = rstd::cmp::min(1., rstd::cmp::max(0., *opacity)) });
+        output.push({ .property = property, .value = String::make(value), .important = important, .number = Some(rstd::cmp::min(1., rstd::cmp::max(0., *opacity))) });
     } else if (property == P::GridRow || property == P::GridColumn || property == P::GridColumnEnd) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "auto"_str)) {
@@ -1990,12 +2251,19 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
             output.push(rstd::move(result));
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
-                property == P::RowGap || property == P::ColumnGap ||
-                (property >= P::MarginTop && property <= P::MarginLeft)) &&
+                property == P::RowGap || property == P::ColumnGap || property == P::FlexBasis ||
+                property == P::Size || property == P::LineHeight || property == P::BorderRadius || property == P::Indent ||
+                (property >= P::Top && property <= P::Left) || (property >= P::MarginTop && property <= P::PaddingLeft)) &&
                value->contains("("_str)) {
+        auto sum = calculation(value);
+        if (!sum || (sum->is_number() && property != P::LineHeight))
+            return;
         Declaration result { property, String::make(value), important };
-        if (size_sum(value, result.terms))
-            output.push(rstd::move(result));
+        if (sum->is_number())
+            result.number = Some(rstd::cmp::max(0., sum->number));
+        else
+            result.terms = rstd::move(sum->terms);
+        output.push(rstd::move(result));
     } else if (property == P::BackgroundImage) {
         Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
         Tokenizer cursor { value };
@@ -2032,11 +2300,11 @@ void edges(Vec<Declaration> &output, Property top, ref<str> value, bool importan
         return;
     const usize positions[] { usize(0), usize(count == 1 ? 0 : 1), usize(count >= 3 ? 2 : 0), usize(count == 4 ? 3 : count == 1 ? 0
                                                                                                                                 : 1) };
+    const auto before = output.len();
     for (unsigned i {}; i < 4; ++i)
-        if (!valid(Property(static_cast<unsigned>(top) + i), list[positions[i]]))
-            return;
-    for (unsigned i {}; i < 4; ++i)
-        output.push({ Property(static_cast<unsigned>(top) + i), String::make(list[positions[i]]), important });
+        declare(output, Property(static_cast<unsigned>(top) + i), list[positions[i]], important);
+    if (output.len() != before + usize(4))
+        output.truncate(before);
 }
 
 void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned first, unsigned count) {
@@ -2091,11 +2359,9 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
         } else if (!weight_set && valid(P::Weight, word)) {
             weight = word;
             weight_set = true;
-        } else if (valid(P::Size, word)) {
+        } else {
             size = word;
             break;
-        } else {
-            return;
         }
     }
     if (size->is_empty())
@@ -2104,16 +2370,19 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
     if (cursor.take('/')) {
         cursor.skip_space();
         height = cursor.read_components(""_str, true);
-        if (!valid(P::LineHeight, height))
+        if (resolution(height) != Resolution::Specified)
             return;
     }
     cursor.skip_space();
     auto families = cursor.view(cursor.position(), value->len());
-    if (!family(families))
+    if (resolution(families) != Resolution::Specified)
         return;
     const ref<str> values[] { italic, weight, size, height, families };
+    const auto before = output.len();
     for (unsigned i {}; i < sizeof(fields) / sizeof(*fields); ++i)
         declare(output, fields[i], values[i], important);
+    if (output.len() != before + usize(sizeof(fields) / sizeof(*fields)))
+        output.truncate(before);
 }
 
 void flex_shorthand(Vec<Declaration> &output, ref<str> value, bool important) {
@@ -2132,7 +2401,7 @@ void flex_shorthand(Vec<Declaration> &output, ref<str> value, bool important) {
             } else if (nonnegative_number(token) && !have_shrink) {
                 shrink = token;
                 have_shrink = true;
-            } else if (!have_basis && valid(P::FlexBasis, token) && resolution(token) == Resolution::Specified) {
+            } else if (!have_basis && resolution(token) == Resolution::Specified) {
                 basis = token;
                 have_basis = true;
             } else {
@@ -2142,9 +2411,12 @@ void flex_shorthand(Vec<Declaration> &output, ref<str> value, bool important) {
         if (!have_grow && !have_basis)
             return;
     }
+    const auto before = output.len();
     declare(output, P::FlexGrow, grow, important);
     declare(output, P::FlexShrink, shrink, important);
     declare(output, P::FlexBasis, basis, important);
+    if (output.len() != before + usize(3))
+        output.truncate(before);
 }
 
 void flex_flow(Vec<Declaration> &output, ref<str> value, bool important) {
@@ -2213,7 +2485,7 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
             field.push_str(word);
         }
     }
-    if ((!position.is_empty() && !object_position(position.as_str(), true)) ||
+    if ((!position.is_empty() && !object_position(position.as_str(), P::BackgroundPosition)) ||
         (after_slash && !background_size(size.as_str())) ||
         (!repeat && !image && !origin && !color && position.is_empty()))
         return;
@@ -2354,6 +2626,59 @@ void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool import
         output[i].name = String::make(name);
         output[i].value = String::make(value);
         output[i].resolved = Resolution::Specified;
+    }
+}
+
+auto property_declarations(ref<str> name, ref<str> value, bool important) -> Vec<Declaration> {
+    Vec<Declaration> result;
+    const auto normalized = css::without_comments(value);
+    Tokenizer cursor { normalized ? normalized->as_str() : value };
+    const auto specified = trim(cursor.read_components(";!{}"_str));
+    if (cursor.end() && (!specified->is_empty() || custom_name(name)))
+        assign(result, name, specified, important);
+    return result;
+}
+
+auto feature_condition(Tokenizer &cursor, unsigned depth, bool allow_declaration) -> Option<bool> {
+    if (depth > 32)
+        return None();
+    cursor.skip_space();
+    const auto start = cursor.checkpoint();
+    auto name = cursor.identifier();
+    const bool spaced = cursor.skip_space();
+    if (allow_declaration && name && cursor.take(':'))
+        return Some(!property_declarations(name->as_str(), cursor.read_components(""_str), false).is_empty());
+    const bool negate = name && same_keyword(name->as_str(), "not"_str) && spaced;
+    if (!negate)
+        cursor.rewind(start);
+    Option<bool> result, conjunction;
+    for (;;) {
+        cursor.skip_space();
+        const auto fn = cursor.identifier();
+        if (!cursor.take('('))
+            return None();
+        Tokenizer contents { trim(cursor.read_components(")"_str)) };
+        if (!cursor.take(')'))
+            return None();
+        bool supported {};
+        if (!fn)
+            supported = feature_condition(contents, depth + 1, true).unwrap_or(false);
+        else if (same_keyword(fn->as_str(), "selector"_str))
+            supported = parse_selector(contents, 0, false, false, true).is_some() && contents.end();
+        if (!result)
+            result = Some(negate ? !supported : supported);
+        else
+            *result = *conjunction ? *result && supported : *result || supported;
+        cursor.skip_space();
+        if (cursor.end())
+            return result;
+        const auto op = cursor.identifier();
+        if (negate || !op || !cursor.skip_space())
+            return None();
+        const bool and_op = same_keyword(op->as_str(), "and"_str);
+        if ((!and_op && !same_keyword(op->as_str(), "or"_str)) || (conjunction && *conjunction != and_op))
+            return None();
+        conjunction = Some(bool(and_op));
     }
 }
 
@@ -2620,6 +2945,14 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
                     if (order)
                         order->push({ StyleSheet::RuleType::Media, first, rules.len() - first });
                 }
+            } else if (depth < 16 && name && same_keyword(name->as_str(), "supports"_str)) {
+                if (auto supported = feature_condition(condition, 0, false)) {
+                    const auto first = rules.len();
+                    if (*supported)
+                        read_rules(rules, faces, content, query, depth + 1);
+                    if (order)
+                        order->push({ StyleSheet::RuleType::Supports, first, rules.len() - first });
+                }
             } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
                 condition.skip_space();
                 if (condition.end())
@@ -2790,10 +3123,18 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::OverflowY:
         style.overflow_y = other.overflow_y;
         break;
+    case P::TextOverflow:
+        style.text_overflow = other.text_overflow;
+        break;
     case P::Transform:
         style.transformed = other.transformed;
         style.translate_x = other.translate_x;
         style.translate_y = other.translate_y;
+        style.scale = other.scale;
+        break;
+    case P::TransformOrigin:
+        style.transform_origin_x = other.transform_origin_x;
+        style.transform_origin_y = other.transform_origin_y;
         break;
     case P::Opacity:
         style.opacity = other.opacity;
@@ -2827,7 +3168,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.grid.column_end_span = other.grid.column_end_span;
         break;
     case P::GridAutoRows:
-        style.grid.auto_rows = other.grid.auto_rows;
+        style.grid.auto_rows = other.grid.auto_rows.clone();
         break;
     case P::GridTemplateRows:
         style.grid.rows = other.grid.rows.clone();
@@ -2858,6 +3199,12 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Color:
         style.color = other.color;
         break;
+    case P::Fill:
+        style.fill = other.fill;
+        break;
+    case P::Stroke:
+        style.stroke = other.stroke;
+        break;
     case P::Background:
         style.background = other.background;
         break;
@@ -2879,10 +3226,10 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.height = other.height;
         break;
     case P::MaxWidth:
-        style.max_width = other.max_width;
+        style.max_width = other.max_width.clone();
         break;
     case P::MaxHeight:
-        style.max_height = other.max_height;
+        style.max_height = other.max_height.clone();
         break;
     case P::AspectRatio:
         style.aspect_ratio = other.aspect_ratio;
@@ -3012,22 +3359,20 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
 void set_property(Property property, ComputedStyle &style, LineHeight &metadata, const Declaration &declaration,
                   const ComputedStyle &parent, Scalar root_em, Size viewport = {}) {
     const auto value = declaration.value.as_str();
+    const auto em_size = property == P::Size ? parent.font_size : style.font_size;
     auto dimension = [&] {
         if (!declaration.terms.is_empty()) {
-            Scalar pixels {}, percent {};
-            bool relative {};
-            for (const auto &term : declaration.terms) {
-                if (term.unit == LengthUnit::Percent) {
-                    relative = true;
-                    percent += term.value;
-                } else {
-                    pixels += computed_length(term, style.font_size, root_em, viewport).value;
-                }
-            }
-            const auto margin = property >= P::MarginTop && property <= P::MarginLeft;
-            return relative ? Length { percent, LengthUnit::Percent, pixels } : Length { margin ? pixels : rstd::cmp::max(0., pixels) };
+            auto result = computed_sum(declaration.terms.as_slice(), em_size, root_em, viewport);
+            const bool signed_length = (property >= P::MarginTop && property <= P::MarginLeft) ||
+                                       (property >= P::Top && property <= P::Left) || property == P::Indent;
+            if (!signed_length && result.unit == LengthUnit::Px)
+                result.value = rstd::cmp::max(0., result.value);
+            return result;
         }
-        return computed_length(length(value, true).unwrap(), style.font_size, root_em, viewport);
+        return computed_length(length(value, true).unwrap(), em_size, root_em, viewport);
+    };
+    auto font_length = [&] {
+        return rstd::cmp::max(0., dimension().used(em_size, em_size));
     };
     auto border_width = [&] {
         return computed_length(as_border_width(value).unwrap(), style.font_size, root_em, viewport);
@@ -3090,15 +3435,24 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::OverflowY:
         style.overflow_y = lookup(value, overflows).unwrap();
         break;
+    case P::TextOverflow:
+        style.text_overflow = lookup(value, text_overflows).unwrap();
+        break;
     case P::Transform:
-        style.transformed = !declaration.terms.is_empty();
-        if (style.transformed) {
-            style.translate_x = computed_length(declaration.terms[usize()], style.font_size, root_em, viewport);
-            style.translate_y = computed_length(declaration.terms[usize(1)], style.font_size, root_em, viewport);
+        style.transformed = declaration.transform.is_some();
+        if (declaration.transform) {
+            const auto &transform = **declaration.transform;
+            style.scale = transform.scale;
+            style.translate_x = computed_sum(transform.x.as_slice(), em_size, root_em, viewport);
+            style.translate_y = computed_sum(transform.y.as_slice(), em_size, root_em, viewport);
         }
         break;
+    case P::TransformOrigin:
+        style.transform_origin_x = computed_length(declaration.terms[usize()], em_size, root_em, viewport);
+        style.transform_origin_y = computed_length(declaration.terms[usize(1)], em_size, root_em, viewport);
+        break;
     case P::Opacity:
-        style.opacity = declaration.opacity;
+        style.opacity = *declaration.number;
         break;
     case P::FlexDirection:
         style.flex.direction = lookup(value, flex_directions).unwrap();
@@ -3139,7 +3493,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                 *track.maximum = computed_length(*track.maximum, style.font_size, root_em, viewport);
         };
         if (property == P::GridAutoRows) {
-            style.grid.auto_rows = declaration.tracks[usize()];
+            style.grid.auto_rows = declaration.tracks[usize()].clone();
             resolve_track(style.grid.auto_rows);
             break;
         }
@@ -3171,6 +3525,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Color:
         style.color = resolved_color(value, parent.color, style.color, true).unwrap_or(style.color);
         break;
+    case P::Fill:
+    case P::Stroke: {
+        auto &paint = property == P::Fill ? style.fill : style.stroke;
+        if (same_keyword(value, "none"_str))
+            paint = {};
+        else if (same_keyword(value, "currentcolor"_str))
+            paint = { SvgPaint::Kind::CurrentColor };
+        else if (auto color = resolved_color(value, parent.color, style.color))
+            paint = { SvgPaint::Kind::Solid, *color };
+        break;
+    }
     case P::Background:
         style.background = resolved_color(value, parent.color, style.color).unwrap_or(style.color);
         break;
@@ -3206,7 +3571,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::ObjectPosition:
     case P::BackgroundPosition: {
         auto &position = property == P::ObjectPosition ? style.object_position : style.background_position;
-        position = object_position(value, property == P::BackgroundPosition).unwrap();
+        position = object_position(value, property).unwrap();
         position.x.offset = computed_length(position.x.offset, style.font_size, root_em, viewport);
         position.y.offset = computed_length(position.y.offset, style.font_size, root_em, viewport);
         break;
@@ -3290,7 +3655,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         else if (same_keyword(value, "smaller"_str))
             style.font_size = parent.font_size / 1.2;
         else
-            style.font_size = relative_length(length(value).unwrap(), parent.font_size, root_em, viewport);
+            style.font_size = font_length();
         style.font_size = rstd::cmp::min(style.font_size, Scalar(16384));
         break;
     case P::Weight:
@@ -3318,11 +3683,11 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.normal_line_height = same_keyword(value, "normal"_str);
         if (style.normal_line_height)
             style.line_height = 0;
-        else if (auto factor = nonnegative_number(value)) {
+        else if (auto factor = declaration.number ? declaration.number : nonnegative_number(value)) {
             metadata.line_factor = *factor;
             style.line_height = style.font_size * *factor;
         } else
-            style.line_height = relative_length(length(value).unwrap(), style.font_size, root_em, viewport);
+            style.line_height = font_length();
         break;
     case P::WhiteSpace:
         style.white_space = lookup(value, whitespace_modes).unwrap();
@@ -3356,15 +3721,52 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
 }
 } // namespace
 
+auto Length::Expression::compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+    Vec<Length> pending;
+    Scalar pixels {}, percent {};
+    bool fixed {}, relative {};
+    for (const auto &term : operands) {
+        auto part = term.calculated_ ? compute(term.expression_->operation, term.expression_->operands.as_slice(), em_size, root_em, viewport)
+                                     : computed_length(term, em_size, root_em, viewport);
+        if (term.calculated_) {
+            part.value *= term.value;
+            if (!part.calculated_)
+                part.offset_ *= term.value;
+        }
+        if (part.unit == LengthUnit::Px) {
+            pixels = fixed ? combine(op, pixels, part.value) : part.value;
+            fixed = true;
+        } else if (op == Operation::Sum && !part.calculated_) {
+            percent += part.value;
+            pixels += part.offset_;
+            relative = fixed = true;
+        } else {
+            pending.push(rstd::move(part));
+        }
+    }
+    Length linear { relative ? percent : pixels, relative ? LengthUnit::Percent : LengthUnit::Px, relative ? pixels : 0 };
+    if (pending.is_empty())
+        return linear;
+    if (fixed)
+        pending.push(rstd::move(linear));
+    return make(op, rstd::move(pending));
+}
+
+auto supports_declaration(ref<str> property, ref<str> value) -> bool {
+    Tokenizer name { property };
+    if (!name.identifier() || !name.end())
+        return false;
+    return !property_declarations(property, value, false).is_empty();
+}
+
+auto supports_condition(ref<str> condition) -> bool {
+    const auto normalized = css::without_comments(condition);
+    Tokenizer cursor { normalized ? normalized->as_str() : condition };
+    return feature_condition(cursor, 0, true).unwrap_or(false);
+}
+
 auto parse_opacity(ref<str> value) -> Option<Scalar> {
-    value = trim(value);
-    const auto number = numeric(value);
-    if (!number)
-        return None();
-    const auto suffix = part(value, number->length, value->len());
-    if (suffix->is_empty())
-        return Some(Scalar(number->number));
-    return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
+    return number_or_percent(trim(value));
 }
 
 auto parse_font_sources(ref<str> value) -> Option<Vec<String>> { return font_sources(value); }
@@ -3724,12 +4126,7 @@ struct StyleDeclaration::State {
             });
             return entries.len() != before;
         }
-        const auto normalized = css::without_comments(value);
-        Tokenizer cursor { normalized ? normalized->as_str() : value };
-        const auto specified = trim(cursor.read_components(";!{}"_str));
-        if (!cursor.end() || specified->is_empty())
-            return false;
-        assign(changes, name, specified, important);
+        changes = property_declarations(name, value, important);
         bool changed {};
         for (auto &entry : changes)
             changed |= put(rstd::move(entry), true);
@@ -4213,6 +4610,9 @@ struct StyleCache::State {
             }
         }
         style = ComputedStyle {};
+        style.explicit_fill = cascade.element[unsigned(P::Fill)].declaration != nullptr;
+        style.explicit_stroke = cascade.element[unsigned(P::Stroke)].declaration != nullptr;
+        style.explicit_color = cascade.element[unsigned(P::Color)].declaration != nullptr;
         metadata = LineHeight {};
         auto apply = [&](Property property) {
             const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
@@ -4293,16 +4693,20 @@ struct StyleCache::State {
             }
             if (!node.hint.is_empty())
                 hints = inline_declarations(node.hint.as_str());
+            if (node.ns == Namespace::Svg) {
+                for (const auto name : { "color"_str, "fill"_str, "stroke"_str }) {
+                    if (auto value = document.unqualified_attribute(id, name))
+                        assign(hints, name, trim(*value), false);
+                }
+            }
             if (node.is_svg_viewport()) {
-                for (const auto name : { "width"_str, "height"_str, "color"_str }) {
+                for (const auto name : { "width"_str, "height"_str }) {
                     const auto value = trim(document.unqualified_attribute(id, name).unwrap_or(""_str));
                     if (value->is_empty())
                         continue;
-                    if (name != "color"_str) {
-                        if (auto number = numeric(value); number && number->length == value->len()) {
-                            assign(hints, name, rstd::format("{}px", value).as_str(), false);
-                            continue;
-                        }
+                    if (auto number = numeric(value); number && number->length == value->len()) {
+                        assign(hints, name, rstd::format("{}px", value).as_str(), false);
+                        continue;
                     }
                     assign(hints, name, value, false);
                 }
@@ -4762,7 +5166,27 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<S
     return Ok(rstd::move(state.styles));
 }
 
-auto ComputedStyle::property_value(ref<str> name) const -> String {
+auto ComputedStyle::svg_presentation(bool root) const -> String {
+    String declarations;
+    const auto append = [&](ref<str> name, const SvgPaint &paint) {
+        declarations.push_str(name);
+        declarations.push_ascii(':');
+        if (paint.kind == SvgPaint::Kind::CurrentColor)
+            declarations.push_str("currentColor"_str);
+        else
+            declarations.push_str(property_value(name).as_str());
+        declarations.push_ascii(';');
+    };
+    if (explicit_color)
+        declarations = rstd::format("color:{};", property_value("color"_str));
+    if (explicit_fill || (root && (fill.kind != SvgPaint::Kind::Solid || fill.color != Color { 0, 0, 0, 255 })))
+        append("fill"_str, fill);
+    if (explicit_stroke || (root && stroke.kind != SvgPaint::Kind::None))
+        append("stroke"_str, stroke);
+    return declarations;
+}
+
+auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) const -> String {
     if (name->starts_with("border-inline-start-"_str) || name->starts_with("border-inline-end-"_str)) {
         const bool start = name->starts_with("border-inline-start-"_str);
         const auto prefix = start ? "border-inline-start-"_str : "border-inline-end-"_str;
@@ -4793,7 +5217,7 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     auto dimension = [](Length value) -> String {
         if (value.unit == LengthUnit::Px)
             return rstd::format("{}px", value.value);
-        if (value.unit == LengthUnit::Percent && value.pixel_offset == 0)
+        if (value.unit == LengthUnit::Percent && value.is_simple())
             return rstd::format("{}%", value.value);
         if (value.unit == LengthUnit::Auto)
             return String::make("auto"_str);
@@ -4801,6 +5225,19 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     };
     if (name == "text-indent"_str)
         return dimension(text_indent);
+    if (name == "transform"_str) {
+        if (!transformed || !reference_box)
+            return String::make("none"_str);
+        const auto offset = translation(*reference_box);
+        return rstd::format("matrix({}, 0, 0, {}, {}, {})", scale, scale, offset.x, offset.y);
+    }
+    if (name == "transform-origin"_str) {
+        if (reference_box) {
+            const auto origin = transform_origin(*reference_box);
+            return rstd::format("{}px {}px", origin.x, origin.y);
+        }
+        return rstd::format("{} {}", dimension(transform_origin_x).as_str(), dimension(transform_origin_y).as_str());
+    }
     auto sides = [&](const auto &values, auto serialize) -> String {
         const auto count = shorthand_count(usize(4), [&](unsigned i, unsigned j) {
             return values[i] == values[j];
@@ -4837,6 +5274,8 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     }
     if (name == "overflow-x"_str || name == "overflow-y"_str)
         return keyword(overflows, name == "overflow-x"_str ? overflow_x : overflow_y);
+    if (name == "text-overflow"_str)
+        return keyword(text_overflows, text_overflow);
     if (name == "visibility"_str)
         return keyword(visibilities, visibility);
     if (name == "pointer-events"_str)
@@ -4885,6 +5324,12 @@ auto ComputedStyle::property_value(ref<str> name) const -> String {
     };
     if (name == "color"_str || name == "background-color"_str)
         return serialize_color(name == "color"_str ? color : background);
+    if (name == "fill"_str || name == "stroke"_str) {
+        const auto &paint = name == "fill"_str ? fill : stroke;
+        if (paint.kind == SvgPaint::Kind::None)
+            return String::make("none"_str);
+        return serialize_color(paint.kind == SvgPaint::Kind::CurrentColor ? color : paint.color);
+    }
     if (p && *p >= P::BorderTopColor && *p <= P::BorderLeftColor)
         return serialize_color(border_color_at(unsigned(*p) - unsigned(P::BorderTopColor)));
     if (name == "border-color"_str) {

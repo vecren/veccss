@@ -2638,7 +2638,7 @@ auto serialized_element_name(const Node &node) -> ref<str> {
 }
 
 auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
-               bool serializable_roots = false, slice<NodeId> shadow_roots = {}) -> String {
+               bool serializable_roots = false, slice<NodeId> shadow_roots = {}, slice<ComputedStyle> svg_styles = {}) -> String {
     String out;
     struct Frame {
         NodeId id;
@@ -2695,11 +2695,24 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
         } else if (item.kind == NodeKind::Element) {
             out.push_ascii('<');
             out.push_str(serialized_element_name(item));
+            String presentation;
+            if (item.ns == Namespace::Svg && usize(child) < svg_styles.len())
+                presentation = svg_styles[usize(child)].svg_presentation(child == id);
             for (const auto &attr : item.attributes) {
                 out.push_ascii(' ');
                 out.push_str(attr.name.as_str());
                 out.push_str("=\""_str);
                 escape_markup(out, attr.value.as_str(), true);
+                if (!presentation.is_empty() && attr.name.as_str() == "style"_str) {
+                    out.push_ascii(';');
+                    escape_markup(out, presentation.as_str(), true);
+                    presentation.clear();
+                }
+                out.push_ascii('"');
+            }
+            if (!presentation.is_empty()) {
+                out.push_str(" style=\""_str);
+                escape_markup(out, presentation.as_str(), true);
                 out.push_ascii('"');
             }
             out.push_ascii('>');
@@ -2734,6 +2747,9 @@ auto HtmlDocument::inner_html(NodeId id, bool serializable_roots, slice<NodeId> 
     return serialize(tree, id, scripting, false, serializable_roots, shadow_roots);
 }
 auto HtmlDocument::outer_html(NodeId id) const -> String { return serialize(tree, id, scripting, true); }
+auto HtmlDocument::svg_markup(NodeId id, slice<ComputedStyle> styles) const -> String {
+    return serialize(tree, id, scripting, true, false, {}, styles);
+}
 
 auto parse(ref<str> input, ParseOptions options) -> Result<HtmlDocument, Error> {
     return parse_html(input, None(), options);
