@@ -351,6 +351,13 @@ class StyleDeclaration {
     auto property_important(ref<str> name) const -> bool;
 };
 
+// Missing keyframes contribute a fraction of the underlying cascaded value.
+struct OpacitySample {
+    Scalar underlying {}, value {};
+    auto operator==(const OpacitySample &) const -> bool = default;
+};
+auto parse_opacity(ref<str> value) -> Option<Scalar>;
+
 class StyleCache {
     struct State;
     Box<State> state_;
@@ -370,6 +377,8 @@ class StyleCache {
     auto inline_style(const Document &, NodeId) -> const StyleDeclaration &;
     void set_inline_text(Document &, NodeId, ref<str> text);
     auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
+    auto set_animated_opacity(const Document &, NodeId, Option<OpacitySample>) -> bool;
+    auto underlying_opacity(NodeId) const -> Scalar;
     void clear();
     // Returns the number of nodes whose styles were recomputed.
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},

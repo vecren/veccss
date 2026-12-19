@@ -1896,14 +1896,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (translation(value, result.terms))
             output.push(rstd::move(result));
     } else if (property == P::Opacity) {
-        const auto number = numeric(value);
-        if (!number)
+        const auto opacity = parse_opacity(value);
+        if (!opacity)
             return;
-        const auto suffix = part(value, number->length, value->len());
-        if (!suffix->is_empty() && suffix != "%"_str)
-            return;
-        const auto opacity = suffix->is_empty() ? number->number : number->number / 100;
-        output.push({ .property = property, .value = String::make(value), .important = important, .opacity = rstd::cmp::min(1., rstd::cmp::max(0., opacity)) });
+        output.push({ .property = property, .value = String::make(value), .important = important, .opacity = rstd::cmp::min(1., rstd::cmp::max(0., *opacity)) });
     } else if (property == P::GridRow || property == P::GridColumn) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "auto"_str)) {
@@ -3285,6 +3281,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
 }
 } // namespace
 
+auto parse_opacity(ref<str> value) -> Option<Scalar> {
+    value = trim(value);
+    const auto number = numeric(value);
+    if (!number)
+        return None();
+    const auto suffix = part(value, number->length, value->len());
+    if (suffix->is_empty())
+        return Some(Scalar(number->number));
+    return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
+}
+
 auto parse_font_sources(ref<str> value) -> Option<Vec<String>> { return font_sources(value); }
 
 auto parse_font(ref<str> value) -> Option<Font> {
@@ -3782,6 +3789,13 @@ struct StyleCache::State {
     Vec<const Compound *> descendant_anchors, sibling_anchors, filtered_siblings;
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
+    struct OpacityEffect {
+        const Document *owner;
+        NodeHandle target;
+        OpacitySample sample;
+        Scalar base { 1 };
+    };
+    rstd::collections::HashMap<NodeId, OpacityEffect> opacity_effects;
     Vec<Flags> flags;
     Vec<NodeId> pending, groups_changed;
     ComputedStyle defaults;
@@ -4142,6 +4156,17 @@ struct StyleCache::State {
             const auto property = Property(p);
             if (property != P::Size && property != P::Color)
                 apply(property);
+        }
+        if (!opacity_effects.is_empty()) {
+            auto effect = opacity_effects.get_mut(id);
+            if (effect && (*effect)->owner == &document && (*effect)->target == document.handle(id)) {
+                (*effect)->base = style.opacity;
+                if (cascade.element[unsigned(P::Opacity)].rank < 4) {
+                    const auto sample = (*effect)->sample;
+                    const auto value = sample.underlying * style.opacity + sample.value;
+                    style.opacity = rstd::cmp::min(1., rstd::cmp::max(0., value));
+                }
+            }
         }
         if (style.overflow_x != Overflow::Visible && style.overflow_y == Overflow::Visible)
             style.overflow_y = Overflow::Auto;
@@ -4531,6 +4556,28 @@ auto StyleCache::set_inline_property(Document &document, NodeId id, ref<str> nam
         return false;
     state_->commit_style(document, id, style);
     return true;
+}
+auto StyleCache::set_animated_opacity(const Document &document, NodeId id, Option<OpacitySample> sample) -> bool {
+    if (!document.contains(id))
+        return false;
+    auto &effects = state_->opacity_effects;
+    const auto handle = document.handle(id);
+    if (sample) {
+        auto old = effects.get(id);
+        if (old && (*old)->owner == &document && (*old)->target == handle && (*old)->sample == *sample)
+            return false;
+        effects.insert(NodeId(id), State::OpacityEffect { &document, handle, *sample });
+    } else if (!effects.remove(id)) {
+        return false;
+    }
+    invalidate(id);
+    return true;
+}
+auto StyleCache::underlying_opacity(NodeId id) const -> Scalar {
+    if (auto effect = state_->opacity_effects.get(id);
+        effect && state_->owner == (*effect)->owner && state_->owner->handle(id) == (*effect)->target)
+        return (*effect)->base;
+    return state_->styles[usize(id)].opacity;
 }
 auto StyleCache::styles() const -> slice<ComputedStyle> { return state_->styles.as_slice(); }
 auto StyleCache::subtree_revision(NodeId id) const -> rstd::uint64_t {
