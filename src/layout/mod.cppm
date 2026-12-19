@@ -46,7 +46,9 @@ struct InlineImage {
     auto ascent() const -> Scalar { return baseline ? *baseline : size.height; }
     auto operator==(const InlineImage &) const -> bool = default;
 };
-enum class LineAlignment { Left, Right, Center };
+enum class LineAlignment { Left,
+                           Right,
+                           Center };
 inline constexpr auto line_alignment(TextAlign align, Direction direction, bool overflow) -> LineAlignment {
     const bool rtl = direction == Direction::Rtl;
     if (overflow || align == TextAlign::Start || align == TextAlign::Justify)
@@ -57,7 +59,8 @@ inline constexpr auto line_alignment(TextAlign align, Direction direction, bool 
         return LineAlignment::Center;
     return align == TextAlign::Right ? LineAlignment::Right : LineAlignment::Left;
 }
-enum class IntrinsicWidth { MinContent, MaxContent };
+enum class IntrinsicWidth { MinContent,
+                            MaxContent };
 struct TextRequest {
     ref<str> text;
     TextStyle style;
@@ -210,9 +213,12 @@ class Layout {
         Option<Rect> clip;
         bool pointer_events { true };
         bool shared_borders {};
+        bool viewport_fixed {};
         Option<Scalar> last_baseline;
         Option<Scalar> first_baseline;
-        enum class HitPart { Background, Foreground, Frame };
+        enum class HitPart { Background,
+                             Foreground,
+                             Frame };
         HitPart hit_part { HitPart::Background };
         NodeId hit_group { no_node };
         auto visual_bounds() const -> Rect { return transform.map_rect(bounds); }
@@ -249,8 +255,7 @@ class Layout {
         Index rounded_clip { no_node };
         auto transform() const -> BoxTransform { return { { bounds.x, bounds.y }, scale }; }
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity,
-                     local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip };
         }
     };
     Size size_;
@@ -269,6 +274,24 @@ class Layout {
     };
     Vec<ClipNode> rounded_clips_;
     auto inside_clips(Index clip, Point point) const -> bool;
+    // Only viewport-fixed fragments need their document coordinates updated on root scroll.
+    struct FixedPosition {
+        usize index;
+        Point origin, clip;
+        FixedPosition(usize index, const auto &position, const Option<Rect> &rect)
+            : index(index), origin { position.x, position.y }, clip(rect ? Point { rect->x, rect->y } : Point {}) {}
+        void apply(auto &position, Option<Rect> &rect, Point scroll) const {
+            position.x = origin.x + scroll.x;
+            position.y = origin.y + scroll.y;
+            if (rect) {
+                rect->x = clip.x + scroll.x;
+                rect->y = clip.y + scroll.y;
+            }
+        }
+    };
+    Vec<FixedPosition> fixed_boxes_, fixed_draws_, fixed_links_;
+    Point root_scroll_ {};
+    bool layout_on_scroll_ {};
     bool has_fixed_ {};
     Point scroll_extent_ {};
     NodeId modal_ { no_node };
@@ -291,6 +314,8 @@ class Layout {
     auto scroll_width() const -> Scalar { return scroll_extent_.x; }
     auto scroll_height() const -> Scalar { return scroll_extent_.y; }
     auto has_fixed() const -> bool { return has_fixed_; }
+    // Takes the clamped absolute root offset. False leaves the layout unchanged and requires relayout.
+    auto set_root_scroll(Point offset) -> bool;
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
     auto paragraph_cache_hits() const -> usize { return paragraph_cache_hits_; }

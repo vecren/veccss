@@ -9,7 +9,9 @@ using namespace rstd::literals;
 
 namespace veccss {
 struct Length::Expression {
-    enum class Operation { Sum, Minimum, Maximum };
+    enum class Operation { Sum,
+                           Minimum,
+                           Maximum };
     Operation operation;
     Vec<Length> operands;
 
@@ -235,7 +237,8 @@ auto parse_anb(Tokenizer &cursor, Predicate &predicate) -> bool {
         if (!minus)
             cursor.take('+');
         const bool coefficient = digit(cursor.peek());
-        const auto value = coefficient ? integer_digits(cursor, minus) : minus ? -1 : 1;
+        const auto value = coefficient ? integer_digits(cursor, minus) : minus ? -1
+                                                                               : 1;
         if (lower(cursor.peek()) == 'n') {
             cursor.advance();
             predicate.a = value;
@@ -644,7 +647,45 @@ struct RelativeMatch {
     NodeId anchor, shadow;
     bool result;
 };
-using RelativeMatches = rstd::collections::HashMap<const Selector *, RelativeMatch>;
+struct RelativeAnchors {
+    struct Test {
+        const Selector *selector;
+        NodeId shadow;
+        bool result;
+    };
+    struct Dependency {
+        Vec<Test> tests;
+        rstd::uint64_t checked {};
+        bool descendants {}, siblings {}, exhausted {};
+    };
+    rstd::collections::HashMap<NodeId, Dependency> nodes;
+    bool siblings {};
+
+    void observe(NodeId id, const Selector &selector, NodeId shadow, bool result, bool exhausted) {
+        auto entry = nodes.get_mut(id);
+        if (!entry) {
+            nodes.insert(NodeId(id), Dependency {});
+            entry = nodes.get_mut(id);
+        }
+        auto &node = **entry;
+        node.exhausted |= exhausted;
+        for (auto &test : node.tests)
+            if (test.selector == &selector && test.shadow == shadow) {
+                test.result = result;
+                return;
+            }
+        const auto relation = selector.compounds[usize()].relation;
+        if (relation == Relation::Adjacent || relation == Relation::Subsequent)
+            node.siblings = siblings = true;
+        else
+            node.descendants = true;
+        node.tests.push({ &selector, shadow, result });
+    }
+};
+struct RelativeMatches {
+    RelativeAnchors &anchors;
+    rstd::collections::HashMap<const Selector *, RelativeMatch> cache;
+};
 
 struct MatchingContext {
     const Document &doc;
@@ -721,12 +762,14 @@ struct MatchingContext {
         if (!relative)
             return search(selector, anchor);
         // Consecutive descendants frequently test the same :has() on a common ancestor.
-        if (auto cached = relative->get(&selector);
+        if (auto cached = relative->cache.get(&selector);
             cached && (*cached)->anchor == anchor && (*cached)->shadow == shadow)
             return (*cached)->result;
         const bool result = search(selector, anchor);
+        // A failed :has() test also depends on future mutations at this anchor.
+        relative->anchors.observe(anchor, selector, shadow, result, !remaining);
         if (remaining)
-            relative->insert(&selector, RelativeMatch { anchor, shadow, result });
+            relative->cache.insert(&selector, RelativeMatch { anchor, shadow, result });
         return result;
     }
 
@@ -2505,8 +2548,9 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
     } else if (same_keyword(name, "grid-column"_str)) {
         Tokenizer cursor(value);
         const auto start = trim(cursor.read_components("/"_str));
-        const auto end = cursor.take('/') ? trim(cursor.read_components(""_str))
-                                          : resolution(value) == Resolution::Specified ? "auto"_str : value;
+        const auto end = cursor.take('/')                             ? trim(cursor.read_components(""_str))
+                         : resolution(value) == Resolution::Specified ? "auto"_str
+                                                                      : value;
         const auto before = output.len();
         declare(output, P::GridColumn, start, important);
         declare(output, P::GridColumnEnd, end, important);
@@ -3022,9 +3066,9 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
         auto *target = winners->target(declaration);
         auto &winner = *target;
         const unsigned rank = origin == 0 && declaration.important ? 6
-                              : origin == 2   ? (declaration.important ? 4 : 3)
-                              : origin == 3 ? (declaration.important ? 5 : 2)
-                                            : origin;
+                              : origin == 2                        ? (declaration.important ? 4 : 3)
+                              : origin == 3                        ? (declaration.important ? 5 : 2)
+                                                                   : origin;
         if (winner.declaration) {
             if (winner.rank != rank ? winner.rank > rank : winner.in_line != in_line ? winner.in_line
                                                        : winner.weight != weight     ? winner.weight > weight
@@ -3821,6 +3865,31 @@ struct StyleSheet::State {
     };
     rstd::sync::Arc<Contents> contents;
     Vec<SheetRule> order;
+
+    auto collect_insertions(const State &before, Vec<const Selector *> &added) const -> bool {
+        if (!rstd::sync::Arc<Contents>::ptr_eq(contents, before.contents) || order.len() < before.order.len())
+            return false;
+        const auto same = [](const auto &a, const auto &b) {
+            return a && b ? &**a == &**b : !a && !b;
+        };
+        // CSSOM keeps existing rules in order, including when inserting between them.
+        usize previous {};
+        for (const auto &entry : order) {
+            if (previous < before.order.len()) {
+                const auto &old = before.order[previous];
+                if (entry.type == old.type && entry.style_index == old.style_index && entry.count == old.count &&
+                    same(entry.inserted, old.inserted) && same(entry.edited, old.edited)) {
+                    ++previous;
+                    continue;
+                }
+            }
+            if (!entry.inserted)
+                return false;
+            for (const auto &selector : entry.prelude(**entry.inserted).selectors)
+                added.push(&selector);
+        }
+        return previous == before.order.len();
+    }
 };
 
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
@@ -3871,8 +3940,7 @@ auto StyleSheet::insert_rule(usize index, ref<str> text) -> Result<empty, RuleEr
     if (index < rule_count() && state_->order[index].type == RuleType::Import)
         return Err(RuleError::Hierarchy);
     detach_rules();
-    state_.get_mut().unwrap()->order.insert(index, { RuleType::Style, {}, usize(1),
-        Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
+    state_.get_mut().unwrap()->order.insert(index, { RuleType::Style, {}, usize(1), Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
     return Ok(empty {});
 }
 
@@ -4292,7 +4360,8 @@ struct StyleCache::State {
     bool validity_selector {};
     bool focus_selector {}, within_selector {}, hover_selector {}, focus_visible {};
     Vec<NodeHandle> focus_chain, within_chain, hover_chain;
-    Vec<const Compound *> descendant_anchors, sibling_anchors, filtered_siblings;
+    Vec<const Compound *> filtered_siblings;
+    RelativeAnchors anchors;
     Vec<ComputedStyle> styles;
     Vec<Option<StyleDeclaration>> inline_styles;
     struct OpacityEffect {
@@ -4360,21 +4429,8 @@ struct StyleCache::State {
                     if (!predicate.arguments.is_empty())
                         filtered_siblings.push(&part);
                 }
-                bool descendants {}, siblings {};
-                for (const auto &argument : predicate.arguments) {
-                    if (predicate.kind == Function::Has) {
-                        const auto edge = argument.compounds[usize()].relation;
-                        if (edge == Relation::Adjacent || edge == Relation::Subsequent)
-                            siblings = true;
-                        else
-                            descendants = true;
-                    }
+                for (const auto &argument : predicate.arguments)
                     dependencies(argument, true);
-                }
-                if (descendants)
-                    descendant_anchors.push(&part);
-                if (siblings)
-                    sibling_anchors.push(&part);
             }
         }
     }
@@ -4407,7 +4463,22 @@ struct StyleCache::State {
         }
     }
 
-    void prepare(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width) {
+    auto collect_insertions(slice<StyleSheet> sheets, Vec<const Selector *> &added) const -> bool {
+        if (sheets.len() != sources.len())
+            return false;
+        for (usize i {}; i < sheets.len(); ++i) {
+            const auto &sheet = sheets[i];
+            if (scopes[i] != sheet.scope() || applicability[i] != sheet.applies())
+                return false;
+            if (!sheet.applies() || Sheet::ptr_eq(sources[i], sheet.state_))
+                continue;
+            if (sheet.scope().id != no_node || !sheet.state_->collect_insertions(*sources[i], added))
+                return false;
+        }
+        return true;
+    }
+
+    void prepare(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width, bool incremental) {
         owner = &document;
         width = viewport_width;
         tags.clear();
@@ -4420,11 +4491,11 @@ struct StyleCache::State {
         adjacent = 0;
         first_child = last_child = empty_selector = indexed_children = false;
         validity_selector = focus_selector = within_selector = hover_selector = false;
-        focus_chain.clear();
-        within_chain.clear();
-        hover_chain.clear();
-        descendant_anchors.clear();
-        sibling_anchors.clear();
+        if (!incremental) {
+            focus_chain.clear();
+            within_chain.clear();
+            hover_chain.clear();
+        }
         filtered_siblings.clear();
         usize order {};
         for (const auto &sheet : sheets) {
@@ -4656,12 +4727,16 @@ struct StyleCache::State {
         if (box.floating != FloatSide::None) {
             if (content->is_empty())
                 (after ? parent.after_float : parent.before_float) = Some(Box<GeneratedFloat>::make(GeneratedFloat {
-                    box.floating, box.width, box.height, box.padding, box.margin, box.border_box }));
+                    box.floating,
+                    box.width,
+                    box.height,
+                    box.padding,
+                    box.margin,
+                    box.border_box }));
             return None();
         }
         if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both &&
-            trim(content->as_str())->is_empty() && (content->is_empty() || box.white_space == WhiteSpace::Normal ||
-                                                   box.white_space == WhiteSpace::NoWrap))
+            trim(content->as_str())->is_empty() && (content->is_empty() || box.white_space == WhiteSpace::Normal || box.white_space == WhiteSpace::NoWrap))
             parent.clears_floats_after = true;
         if (content->is_empty() || box.display != Display::Inline)
             return None();
@@ -4725,8 +4800,7 @@ struct StyleCache::State {
                                    ? flags[usize(parent_id)].variable_parent
                                    : parent_id;
         auto &metadata = info.line;
-        compute(cascade, style, metadata, parent, parent_flags, info.variable_parent, info.variables,
-                !has_root && node.kind == NodeKind::Element && node.parent == document.root());
+        compute(cascade, style, metadata, parent, parent_flags, info.variable_parent, info.variables, !has_root && node.kind == NodeKind::Element && node.parent == document.root());
         if (!opacity_effects.is_empty()) {
             auto effect = opacity_effects.get_mut(id);
             if (effect && (*effect)->owner == &document && (*effect)->target == document.handle(id)) {
@@ -4866,20 +4940,38 @@ struct StyleCache::State {
         }
     }
 
+    void check_relative(const Document &document, NodeId id, bool sibling) {
+        if (flags[usize(id)].dirty)
+            return;
+        auto entry = anchors.nodes.get_mut(id);
+        if (!entry)
+            return;
+        auto &node = **entry;
+        if (node.checked == revision || !(sibling ? node.siblings : node.descendants))
+            return;
+        node.checked = revision;
+        for (const auto &test : node.tests) {
+            MatchingContext matcher { document, no_node, test.shadow };
+            if (node.exhausted || matcher.search(*test.selector, id) != test.result || !matcher.remaining) {
+                invalidate(id);
+                return;
+            }
+        }
+    }
+
     // A relative selector can change on ancestors or on preceding siblings of the changed branch.
     void invalidate_relatives(const Document &document, NodeId changed, bool structure) {
-        if ((descendant_anchors.is_empty() && sibling_anchors.is_empty()) || !document.contains(changed))
+        if (anchors.nodes.is_empty() || !document.contains(changed))
             return;
         auto child = structure ? no_node : changed;
         auto parent = structure ? changed : document.node(changed).parent;
         while (parent != no_node) {
-            if (!descendant_anchors.is_empty())
-                invalidate_anchor(document, parent, descendant_anchors);
-            if (!sibling_anchors.is_empty()) {
+            check_relative(document, parent, false);
+            if (anchors.siblings) {
                 for (auto sibling : document.node(parent).children) {
                     if (sibling == child)
                         break;
-                    invalidate_anchor(document, sibling, sibling_anchors);
+                    check_relative(document, sibling, true);
                 }
             }
             child = parent;
@@ -5019,9 +5111,27 @@ struct StyleCache::State {
             return Flags {};
         });
         if (owner != &document || !current(sheets, viewport_width) || height != viewport_height) {
+            Vec<const Selector *> added;
+            const bool incremental = owner == &document && width == viewport_width && height == viewport_height &&
+                                     !flags[usize(document.root())].dirty && collect_insertions(sheets, added);
+            const bool tracked_last = last_child;
             height = viewport_height;
-            prepare(document, sheets, viewport_width);
-            invalidate(document.root());
+            prepare(document, sheets, viewport_width, incremental);
+            if (!incremental || (last_child && !tracked_last)) {
+                invalidate(document.root());
+            } else if (!added.is_empty()) {
+                RelativeMatches relative { anchors };
+                auto cursor = document.subtree(document.root());
+                while (auto id = cursor.next()) {
+                    if (document.node(*id).kind != NodeKind::Element)
+                        continue;
+                    for (const auto *selector : added)
+                        if (matches_subject(*selector, document, *id, no_node, relative)) {
+                            invalidate(*id);
+                            break;
+                        }
+                }
+            }
         }
         // A form and its radio groups can span otherwise unrelated branches.
         if (validity_selector && !flags[usize(document.root())].dirty && (!pending.is_empty() || !groups_changed.is_empty())) {
@@ -5054,7 +5164,9 @@ struct StyleCache::State {
         if (!flags[usize(document.root())].dirty)
             expand(document);
         usize computed {};
-        RelativeMatches relative;
+        if (flags[usize(document.root())].dirty)
+            anchors = {};
+        RelativeMatches relative { anchors };
         HintCache shared_hints;
         auto resolve_subtree = [&](NodeId start) {
             auto cursor = document.shadow_including_subtree(start);
