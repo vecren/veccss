@@ -817,6 +817,8 @@ enum class Property {
     FlexBasis,
     GridRow,
     GridColumn,
+    GridColumnEnd,
+    GridAutoRows,
     GridTemplateRows,
     GridTemplateColumns,
     JustifyContent,
@@ -922,8 +924,9 @@ constexpr Keyword<Property> properties[] {
     { "flex-basis"_str, P::FlexBasis },
     { "grid-row"_str, P::GridRow },
     { "grid-row-start"_str, P::GridRow },
-    { "grid-column"_str, P::GridColumn },
     { "grid-column-start"_str, P::GridColumn },
+    { "grid-column-end"_str, P::GridColumnEnd },
+    { "grid-auto-rows"_str, P::GridAutoRows },
     { "grid-template-rows"_str, P::GridTemplateRows },
     { "grid-template-columns"_str, P::GridTemplateColumns },
     { "justify-content"_str, P::JustifyContent },
@@ -1639,6 +1642,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return nonnegative_number(value).is_some();
     case P::GridRow:
     case P::GridColumn:
+    case P::GridColumnEnd:
+    case P::GridAutoRows:
     case P::GridTemplateRows:
     case P::GridTemplateColumns:
         return false;
@@ -1782,7 +1787,9 @@ struct Declaration {
     String value;
     bool important {};
     Resolution resolved { resolution(value.as_str()) };
-    Index grid_line {};
+    int grid_line {};
+    Index grid_span {};
+    GridRepeat grid_repeat;
     Vec<GridTrack> tracks;
     Vec<Length> terms;
     Scalar opacity {};
@@ -1825,39 +1832,78 @@ auto translation(ref<str> value, Vec<Length> &terms) -> bool {
     return true;
 }
 
-auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, bool allow_repeat = true) -> bool {
-    if (allow_repeat && same_keyword(value, "none"_str))
+auto grid_breadth(ref<str> word) -> Option<GridTrack> {
+    if (auto size = length(word, true); size && size->value >= 0)
+        return Some(GridTrack { *size, 0, {}, size->unit != LengthUnit::Auto });
+    const auto factor = numeric(word);
+    if (!factor || factor->number < 0 || !same_keyword(part(word, factor->length, word->len()), "fr"_str))
+        return None();
+    return Some(GridTrack { {}, factor->number });
+}
+
+auto grid_track(ref<str> word) -> Option<GridTrack> {
+    if (!word->contains("("_str))
+        return grid_breadth(word);
+    Tokenizer function(word);
+    const auto name = function.identifier();
+    if (!name || !same_keyword(name->as_str(), "minmax"_str) || !function.take('('))
+        return None();
+    const auto minimum = length(trim(function.read_components(","_str)));
+    if (!minimum || minimum->value < 0 || !function.take(','))
+        return None();
+    const auto maximum = grid_breadth(trim(function.read_components(")"_str)));
+    if (!maximum || !function.take(')') || !function.end() || maximum->size.unit == LengthUnit::Auto)
+        return None();
+    GridTrack track { *minimum, maximum->fraction, {}, true };
+    if (maximum->fixed_minimum)
+        track.maximum = Some(Length(maximum->size));
+    return Some(rstd::move(track));
+}
+
+auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> bool {
+    if (repeat && same_keyword(value, "none"_str))
         return true;
     Tokenizer cursor(value);
     while (cursor.skip_space(), !cursor.end()) {
         const auto word = cursor.read_components(""_str, true);
         if (tracks.len() == usize(GridStyle::track_limit))
             return false;
-        if (auto size = length(word, true); size && size->value >= 0) {
-            tracks.push({ *size });
-        } else if (allow_repeat && word->contains("("_str)) {
-            Tokenizer function(word);
-            const auto name = function.identifier();
-            if (!name || !same_keyword(name->as_str(), "repeat"_str) || !function.take('('))
-                return false;
-            const auto count = rstd::from_str<u32>(trim(function.read_components(","_str)));
-            if (!count || *count == u32() || !function.take(','))
-                return false;
-            Vec<GridTrack> pattern;
-            if (!grid_tracks(trim(function.read_components(")"_str)), pattern, false) || !function.take(')') || !function.end())
-                return false;
-            if (usize(count->to_primitive()) > (usize(GridStyle::track_limit) - tracks.len()) / pattern.len())
-                return false;
-            for (Index i {}; i < count->to_primitive(); ++i)
-                for (const auto &track : pattern)
-                    tracks.push(GridTrack(track));
-        } else {
-            const auto factor = numeric(word);
-            if (!factor || factor->number < 0 || !same_keyword(part(word, factor->length, word->len()), "fr"_str))
-                return false;
-            tracks.push({ {}, factor->number });
+        if (auto track = grid_track(word)) {
+            tracks.push(rstd::move(*track));
+            continue;
         }
+        Tokenizer function(word);
+        const auto name = function.identifier();
+        if (!repeat || !name || !same_keyword(name->as_str(), "repeat"_str) || !function.take('('))
+            return false;
+        const auto repetitions = trim(function.read_components(","_str));
+        if (!function.take(','))
+            return false;
+        Vec<GridTrack> pattern;
+        if (!grid_tracks(trim(function.read_components(")"_str)), pattern, nullptr) || !function.take(')') || !function.end())
+            return false;
+        const bool fit = same_keyword(repetitions, "auto-fit"_str);
+        Index count = 1;
+        if (fit || same_keyword(repetitions, "auto-fill"_str)) {
+            if (repeat->count)
+                return false;
+            *repeat = { Index(tracks.len().to_primitive()), Index(pattern.len().to_primitive()), fit };
+        } else {
+            const auto number = rstd::from_str<u32>(repetitions);
+            if (!number || *number == u32())
+                return false;
+            count = number->to_primitive();
+        }
+        if (usize(count) > (usize(GridStyle::track_limit) - tracks.len()) / pattern.len())
+            return false;
+        for (Index i {}; i < count; ++i)
+            for (const auto &track : pattern)
+                tracks.push(GridTrack(track));
     }
+    if (repeat && repeat->count)
+        for (const auto &track : tracks)
+            if (!track.fixed_minimum)
+                return false;
     return !tracks.is_empty();
 }
 
@@ -1912,18 +1958,35 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (!opacity)
             return;
         output.push({ .property = property, .value = String::make(value), .important = important, .opacity = rstd::cmp::min(1., rstd::cmp::max(0., *opacity)) });
-    } else if (property == P::GridRow || property == P::GridColumn) {
+    } else if (property == P::GridRow || property == P::GridColumn || property == P::GridColumnEnd) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "auto"_str)) {
-            const auto line = rstd::from_str<u32>(value);
-            if (!line || *line == u32())
+            Tokenizer cursor(value);
+            const auto first = cursor.read_components(""_str, true);
+            const bool span = same_keyword(first, "span"_str);
+            cursor.skip_space();
+            if (span && property == P::GridRow)
                 return;
-            result.grid_line = rstd::cmp::min(GridStyle::track_limit, line->to_primitive());
+            const auto line = rstd::from_str<i32>(span ? (cursor.end() ? "1"_str : cursor.read_components(""_str, true)) : first);
+            if (!line || *line == i32() || !cursor.end() || ((span || property == P::GridRow) && *line < i32()))
+                return;
+            const int limit = int(GridStyle::track_limit);
+            const auto number = rstd::cmp::max(-limit, rstd::cmp::min(limit, line->to_primitive()));
+            if (span)
+                result.grid_span = Index(number);
+            else
+                result.grid_line = number;
         }
         output.push(rstd::move(result));
+    } else if (property == P::GridAutoRows) {
+        if (auto track = grid_track(value)) {
+            Declaration result { property, String::make(value), important };
+            result.tracks.push(rstd::move(*track));
+            output.push(rstd::move(result));
+        }
     } else if (property == P::GridTemplateRows || property == P::GridTemplateColumns) {
         Declaration result { property, String::make(value), important };
-        if (grid_tracks(value, result.tracks))
+        if (grid_tracks(value, result.tracks, &result.grid_repeat))
             output.push(rstd::move(result));
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
@@ -2167,6 +2230,16 @@ void background(Vec<Declaration> &output, ref<str> value, bool important) {
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (auto property = lookup(name, properties)) {
         declare(output, *property, value, important);
+    } else if (same_keyword(name, "grid-column"_str)) {
+        Tokenizer cursor(value);
+        const auto start = trim(cursor.read_components("/"_str));
+        const auto end = cursor.take('/') ? trim(cursor.read_components(""_str))
+                                          : resolution(value) == Resolution::Specified ? "auto"_str : value;
+        const auto before = output.len();
+        declare(output, P::GridColumn, start, important);
+        declare(output, P::GridColumnEnd, end, important);
+        if (output.len() != before + usize(2))
+            output.truncate(before);
     } else if (same_keyword(name, "flex"_str)) {
         flex_shorthand(output, value, important);
     } else if (same_keyword(name, "flex-flow"_str)) {
@@ -2584,68 +2657,8 @@ struct Winner {
     auto value() const -> ref<str> { return specified() ? declaration->value.as_str() : ""_str; }
 };
 
-struct GeneratedCascade {
-    Winner content, display, clear, white_space, position, floating, color;
-
-    auto target(Property property) -> Winner * {
-        switch (property) {
-        case P::Content:
-            return &content;
-        case P::Color:
-            return &color;
-        case P::Display:
-            return &display;
-        case P::Clear:
-            return &clear;
-        case P::WhiteSpace:
-            return &white_space;
-        case P::Position:
-            return &position;
-        case P::Float:
-            return &floating;
-        default:
-            return nullptr;
-        }
-    }
-
-    auto box_type(const ComputedStyle &host) const -> Display {
-        auto box = lookup(display.value(), displays).unwrap_or(Display::Inline);
-        if (display.declaration && display.declaration->resolved == Resolution::Inherit)
-            box = host.display;
-        if (out_of_flow(lookup(position.value(), positions).unwrap_or(BoxPosition::Static)) ||
-            lookup(floating.value(), float_sides).unwrap_or(FloatSide::None) != FloatSide::None)
-            return Display::None;
-        return box;
-    }
-
-    auto spaces(const ComputedStyle &host) const -> WhiteSpace {
-        return lookup(white_space.value(), whitespace_modes).unwrap_or(white_space.declaration && white_space.declaration->resolved == Resolution::Initial ? WhiteSpace::Normal : host.white_space);
-    }
-
-    auto clears(const ComputedStyle &host) const -> bool {
-        if (!content.specified() || !same_keyword(clear.value(), "both"_str) || !trim(content.value())->is_empty())
-            return false;
-        const auto box = box_type(host);
-        if (box != Display::Block && box != Display::Table)
-            return false;
-        const auto mode = spaces(host);
-        return content.value()->is_empty() || mode == WhiteSpace::Normal || mode == WhiteSpace::NoWrap;
-    }
-
-    auto inline_text(const ComputedStyle &host) const -> Option<Box<GeneratedText>> {
-        if (!content.specified() || !content.declaration->quoted || content.value()->is_empty() ||
-            box_type(host) != Display::Inline)
-            return None();
-        auto ink = host.color;
-        if (color.specified())
-            ink = parse_color(color.value(), host.color).unwrap_or(Color(host.color));
-        return Some(Box<GeneratedText>::make(GeneratedText { String::make(content.value()), ink, spaces(host) }));
-    }
-};
-
-struct Cascade {
+struct Winners {
     Winner element[property_count];
-    GeneratedCascade before, after;
     Vec<Winner> variables;
 
     auto target(const Declaration &declaration) -> Winner * {
@@ -2659,14 +2672,21 @@ struct Cascade {
     }
 };
 
+struct Cascade : Winners {
+    Option<Box<Winners>> before, after;
+};
+
 void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
            bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
+    Winners *winners = &cascade;
+    if (pseudo != PseudoElement::None) {
+        auto &slot = pseudo == PseudoElement::Before ? cascade.before : cascade.after;
+        if (!slot)
+            slot = Some(Box<Winners>::make());
+        winners = &**slot;
+    }
     for (const auto &declaration : declarations) {
-        auto *target = pseudo == PseudoElement::After    ? cascade.after.target(declaration.property)
-                       : pseudo == PseudoElement::Before ? cascade.before.target(declaration.property)
-                                                         : cascade.target(declaration);
-        if (!target)
-            continue;
+        auto *target = winners->target(declaration);
         auto &winner = *target;
         const unsigned rank = origin == 0 && declaration.important ? 6
                               : origin == 2   ? (declaration.important ? 4 : 3)
@@ -2800,12 +2820,22 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::GridColumn:
         style.grid.column = other.grid.column;
+        style.grid.column_start_span = other.grid.column_start_span;
+        break;
+    case P::GridColumnEnd:
+        style.grid.column_end = other.grid.column_end;
+        style.grid.column_end_span = other.grid.column_end_span;
+        break;
+    case P::GridAutoRows:
+        style.grid.auto_rows = other.grid.auto_rows;
         break;
     case P::GridTemplateRows:
         style.grid.rows = other.grid.rows.clone();
+        style.grid.row_repeat = other.grid.row_repeat;
         break;
     case P::GridTemplateColumns:
         style.grid.columns = other.grid.columns.clone();
+        style.grid.column_repeat = other.grid.column_repeat;
         break;
     case P::AlignContent:
         style.flex.align_content = other.flex.align_content;
@@ -3090,17 +3120,34 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.flex.basis = style.flex.content_basis ? Length { 0, LengthUnit::Auto } : dimension();
         break;
     case P::GridRow:
-        style.grid.row = declaration.grid_line;
+        style.grid.row = Index(declaration.grid_line);
         break;
     case P::GridColumn:
         style.grid.column = declaration.grid_line;
+        style.grid.column_start_span = declaration.grid_span;
         break;
+    case P::GridColumnEnd:
+        style.grid.column_end = declaration.grid_line;
+        style.grid.column_end_span = declaration.grid_span;
+        break;
+    case P::GridAutoRows:
     case P::GridTemplateRows:
     case P::GridTemplateColumns: {
+        auto resolve_track = [&](GridTrack &track) {
+            track.size = computed_length(track.size, style.font_size, root_em, viewport);
+            if (track.maximum)
+                *track.maximum = computed_length(*track.maximum, style.font_size, root_em, viewport);
+        };
+        if (property == P::GridAutoRows) {
+            style.grid.auto_rows = declaration.tracks[usize()];
+            resolve_track(style.grid.auto_rows);
+            break;
+        }
+        (property == P::GridTemplateRows ? style.grid.row_repeat : style.grid.column_repeat) = declaration.grid_repeat;
         auto &tracks = property == P::GridTemplateRows ? style.grid.rows : style.grid.columns;
         tracks = declaration.tracks.clone();
         for (auto &track : tracks)
-            track.size = computed_length(track.size, style.font_size, root_em, viewport);
+            resolve_track(track);
         break;
     }
     case P::AlignContent:
@@ -4059,7 +4106,7 @@ struct StyleCache::State {
     struct Substitution {
         const State &styles;
         NodeId parent;
-        const Cascade &cascade;
+        const Winners &cascade;
         Vec<Variable> &locals;
         Vec<usize> active;
 
@@ -4133,6 +4180,94 @@ struct StyleCache::State {
         }
     };
 
+    auto compute(Winners &cascade, ComputedStyle &style, LineHeight &metadata,
+                 const ComputedStyle &parent, const LineHeight &parent_flags, NodeId variable_parent,
+                 Vec<Variable> &variables, bool root = false) -> Option<String> {
+        const LineHeight default_flags;
+        variables.clear();
+        Substitution substitution { *this, variable_parent, cascade, variables };
+        for (const auto &winner : cascade.variables)
+            variables.push({ winner.declaration->name.clone() });
+        for (usize i {}; i < variables.len(); ++i)
+            substitution.evaluate(i, 0);
+        Vec<Declaration> expanded;
+        for (auto &winner : cascade.element) {
+            const auto *source = winner.declaration;
+            if (!source || source->name.is_empty())
+                continue;
+            // Invalid at computed-value time behaves as unset, not as a lower-priority declaration.
+            winner.declaration = nullptr;
+            auto value = substitution.expand(source->value.as_str());
+            if (!value)
+                continue;
+            Vec<Declaration> parsed;
+            assign_fixed(parsed, source->name.as_str(), trim(value->as_str()), source->important);
+            for (auto &entry : parsed) {
+                if (entry.property == source->property) {
+                    if (expanded.is_empty())
+                        expanded.reserve(usize(property_count));
+                    expanded.push(rstd::move(entry));
+                    winner.declaration = &expanded[expanded.len() - usize(1)];
+                    break;
+                }
+            }
+        }
+        style = ComputedStyle {};
+        metadata = LineHeight {};
+        auto apply = [&](Property property) {
+            const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
+            const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
+            if (resolved == Resolution::Specified)
+                set_property(property, style, metadata, *declaration, parent, root_em, { width.unwrap_or(0.), height.unwrap_or(0.) });
+            else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
+                copy_property(property, style, metadata, parent, parent_flags);
+            else if (property >= P::BorderTopColor && property <= P::BorderLeftColor)
+                style.border_side_colors[unsigned(property) - unsigned(P::BorderTopColor)] = None();
+            else
+                copy_property(property, style, metadata, defaults, default_flags);
+        };
+        apply(P::Size);
+        if (root) {
+            root_em = style.font_size;
+            has_root = true;
+        }
+        apply(P::Color);
+        for (unsigned p {}; p < property_count; ++p) {
+            const auto property = Property(p);
+            if (property != P::Size && property != P::Color)
+                apply(property);
+        }
+        const auto &content = cascade.element[unsigned(P::Content)];
+        if (content.specified() && content.declaration->quoted)
+            return Some(String::make(content.value()));
+        return None();
+    }
+
+    auto generated(Option<Box<Winners>> &winners, NodeId host, bool after) -> Option<Box<GeneratedText>> {
+        if (!winners || !(**winners).element[unsigned(P::Content)].declaration)
+            return None();
+        auto &parent = styles[usize(host)];
+        ComputedStyle box;
+        LineHeight metadata;
+        Vec<Variable> variables;
+        auto content = compute(**winners, box, metadata, parent, flags[usize(host)].line, host, variables);
+        if (!content || box.display == Display::None || out_of_flow(box.position))
+            return None();
+        if (box.floating != FloatSide::None) {
+            if (content->is_empty())
+                (after ? parent.after_float : parent.before_float) = Some(Box<GeneratedFloat>::make(GeneratedFloat {
+                    box.floating, box.width, box.height, box.padding, box.margin, box.border_box }));
+            return None();
+        }
+        if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both &&
+            trim(content->as_str())->is_empty() && (content->is_empty() || box.white_space == WhiteSpace::Normal ||
+                                                   box.white_space == WhiteSpace::NoWrap))
+            parent.clears_floats_after = true;
+        if (content->is_empty() || box.display != Display::Inline)
+            return None();
+        return Some(Box<GeneratedText>::make(GeneratedText { rstd::move(*content), box.color, box.white_space }));
+    }
+
     using HintCache = rstd::collections::HashMap<String, Vec<Declaration>>;
 
     void resolve(const Document &document, NodeId id, RelativeMatches &relative, HintCache &shared_hints) {
@@ -4185,60 +4320,9 @@ struct StyleCache::State {
         info.variable_parent = parent_id != no_node && flags[usize(parent_id)].variables.is_empty()
                                    ? flags[usize(parent_id)].variable_parent
                                    : parent_id;
-        info.variables.clear();
-        Substitution substitution { *this, info.variable_parent, cascade, info.variables };
-        for (const auto &winner : cascade.variables)
-            info.variables.push({ winner.declaration->name.clone() });
-        for (usize i {}; i < info.variables.len(); ++i)
-            substitution.evaluate(i, 0);
-        Vec<Declaration> expanded;
-        for (auto &winner : cascade.element) {
-            const auto *source = winner.declaration;
-            if (!source || source->name.is_empty())
-                continue;
-            // Invalid at computed-value time behaves as unset, not as a lower-priority declaration.
-            winner.declaration = nullptr;
-            auto value = substitution.expand(source->value.as_str());
-            if (!value)
-                continue;
-            Vec<Declaration> parsed;
-            assign_fixed(parsed, source->name.as_str(), trim(value->as_str()), source->important);
-            for (auto &entry : parsed) {
-                if (entry.property == source->property) {
-                    if (expanded.is_empty())
-                        expanded.reserve(usize(property_count));
-                    expanded.push(rstd::move(entry));
-                    winner.declaration = &expanded[expanded.len() - usize(1)];
-                    break;
-                }
-            }
-        }
-        auto &metadata = flags[usize(id)].line;
-        style = ComputedStyle {};
-        metadata = LineHeight {};
-        auto apply = [&](Property property) {
-            const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
-            const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
-            if (resolved == Resolution::Specified)
-                set_property(property, style, metadata, *declaration, parent, root_em, { width.unwrap_or(0.), height.unwrap_or(0.) });
-            else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
-                copy_property(property, style, metadata, parent, parent_flags);
-            else if (property >= P::BorderTopColor && property <= P::BorderLeftColor)
-                style.border_side_colors[unsigned(property) - unsigned(P::BorderTopColor)] = None();
-            else
-                copy_property(property, style, metadata, defaults, default_flags);
-        };
-        apply(P::Size);
-        if (!has_root && node.kind == NodeKind::Element && node.parent == document.root()) {
-            root_em = style.font_size;
-            has_root = true;
-        }
-        apply(P::Color);
-        for (unsigned p {}; p < property_count; ++p) {
-            const auto property = Property(p);
-            if (property != P::Size && property != P::Color)
-                apply(property);
-        }
+        auto &metadata = info.line;
+        compute(cascade, style, metadata, parent, parent_flags, info.variable_parent, info.variables,
+                !has_root && node.kind == NodeKind::Element && node.parent == document.root());
         if (!opacity_effects.is_empty()) {
             auto effect = opacity_effects.get_mut(id);
             if (effect && (*effect)->owner == &document && (*effect)->target == document.handle(id)) {
@@ -4291,9 +4375,8 @@ struct StyleCache::State {
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;
-        style.clears_floats_after = cascade.after.clears(style);
-        style.before = cascade.before.inline_text(style);
-        style.after = cascade.after.inline_text(style);
+        style.before = generated(cascade.before, id, false);
+        style.after = generated(cascade.after, id, true);
     }
 
     void invalidate(NodeId id) {

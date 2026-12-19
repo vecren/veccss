@@ -175,17 +175,33 @@ struct FlexStyle : BoxAlignment {
 struct GridTrack {
     Length size { 0, LengthUnit::Auto };
     Scalar fraction {};
+    Option<Length> maximum;
+    bool fixed_minimum {};
+};
+struct GridRepeat {
+    Index first {}, count {};
+    bool fit {};
 };
 struct GridStyle {
     static constexpr Index track_limit = 16384;
-    // Positive line numbers are one-based. Zero leaves the position automatic.
-    Index row {}, column {};
+    // Negative lines count from the end of the explicit tracks.
+    Index row {};
+    int column {}, column_end {};
+    Index column_start_span {}, column_end_span {};
     Vec<GridTrack> rows, columns;
+    GridRepeat row_repeat, column_repeat;
+    GridTrack auto_rows;
 };
 struct GeneratedText {
     String text;
     Color color;
     WhiteSpace white_space;
+};
+struct GeneratedFloat {
+    FloatSide side;
+    Length width, height;
+    Edges padding, margin;
+    bool border_box;
 };
 struct ComputedStyle {
     auto property_value(ref<str> name) const -> String;
@@ -267,6 +283,7 @@ struct ComputedStyle {
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     ListStyle list_style { ListStyle::Disc };
     Option<Box<GeneratedText>> before, after;
+    Option<Box<GeneratedFloat>> before_float, after_float;
 };
 
 struct Font {

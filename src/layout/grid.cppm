@@ -9,34 +9,111 @@ using rstd::cmp::min;
 namespace veccss::grid {
 struct Cell {
     NodeId id;
-    Index row, column;
+    Index row, column, span;
+};
+
+class TrackList {
+    slice<GridTrack> tracks_;
+    GridRepeat repeat_;
+    Index additional_ {};
+
+  public:
+    TrackList(slice<GridTrack> tracks, GridRepeat repeat, Scalar gap, Option<Scalar> available, auto resolve)
+        : tracks_(tracks), repeat_(repeat) {
+        if (!repeat.count || !available)
+            return;
+        Scalar fixed {}, pattern {};
+        for (Index i {}; i < tracks.len().to_primitive(); ++i) {
+            const auto &track = tracks[usize(i)];
+            auto size = resolve(track.size, *available);
+            if (track.maximum)
+                size = max(size, resolve(*track.maximum, *available));
+            if (i >= repeat.first && i < repeat.first + repeat.count)
+                pattern += max(1., size) + gap;
+            else
+                fixed += size + gap;
+        }
+        const auto limit = (GridStyle::track_limit - count()) / repeat.count;
+        const auto repetitions = min(Scalar(limit + 1), max(1., (*available + gap - fixed) / pattern));
+        additional_ = (Index(repetitions) - 1) * repeat.count;
+    }
+
+    auto count() const -> Index { return Index(tracks_.len().to_primitive()) + additional_; }
+    auto collapsible(Index i) const -> bool {
+        return repeat_.fit && i >= repeat_.first && i < repeat_.first + repeat_.count + additional_;
+    }
+    auto operator[](Index i) const -> const GridTrack & {
+        if (i >= repeat_.first + repeat_.count + additional_)
+            i -= additional_;
+        else if (i >= repeat_.first)
+            i = repeat_.first + (i - repeat_.first) % repeat_.count;
+        return tracks_[usize(i)];
+    }
 };
 
 class Placement {
-    rstd::collections::HashSet<usize> occupied_;
+    struct Interval {
+        Index start, end;
+    };
+    Vec<Vec<Interval>> occupied_;
+    Index explicit_columns_;
 
-    auto occupy(Index row, Index column) -> bool {
-        return occupied_.insert(usize(row - 1) * usize(GridStyle::track_limit) + usize(column - 1));
+    auto next_free(Index row, Index start, Index span) const -> Index {
+        if (usize(row) > occupied_.len())
+            return start;
+        for (const auto &range : occupied_[usize(row - 1)]) {
+            if (start + span <= range.start)
+                break;
+            start = max(start, range.end);
+        }
+        return start;
+    }
+
+    void occupy(Index row, Index column, Index span) {
+        while (occupied_.len() < usize(row))
+            occupied_.push(Vec<Interval> {});
+        auto &ranges = occupied_[usize(row - 1)];
+        Interval range { column, column + span };
+        usize i {};
+        while (i < ranges.len() && ranges[i].end < range.start)
+            ++i;
+        while (i < ranges.len() && ranges[i].start <= range.end) {
+            const auto old = ranges.remove(i);
+            range.start = min(range.start, old.start);
+            range.end = max(range.end, old.end);
+        }
+        ranges.insert(i, rstd::move(range));
     }
 
   public:
     Vec<Cell> cells;
     Index rows, columns;
 
-    explicit Placement(const GridStyle &grid)
-        : rows(Index(grid.rows.len().to_primitive())), columns(Index(grid.columns.len().to_primitive())) {}
+    Placement(Index row_count, Index column_count)
+        : explicit_columns_(column_count), rows(row_count), columns(column_count) {}
 
     void add(NodeId id, const GridStyle &position) {
+        auto line = [&](int n) -> Index {
+            return n < 0 ? Index(max(1, int(explicit_columns_) + 2 + n)) : Index(n);
+        };
         const auto row = min(position.row, GridStyle::track_limit);
-        const auto column = min(position.column, GridStyle::track_limit);
-        cells.push({ id, row, column });
+        auto column = line(position.column);
+        const auto end = line(position.column_end);
+        auto span = max(1u, position.column_start_span ? position.column_start_span : position.column_end_span);
+        if (column && end) {
+            span = max(1u, max(column, end) - min(column, end));
+            column = min(column, end);
+        } else if (end) {
+            column = end > span ? end - span : 1u;
+        }
+        cells.push({ id, row, column, span });
         rows = max(rows, row);
-        columns = max(columns, column);
+        columns = max(columns, (column ? column - 1 : 0) + span);
         if (row && column)
-            occupy(row, column);
+            occupy(row, column, span);
     }
 
-    // Reserve definite cells before flowing items into holes, preserving paint order.
+    // Definite items reserve their full spans before auto-placement.
     auto resolve() -> bool {
         if (columns > GridStyle::track_limit || rows > GridStyle::track_limit)
             return false;
@@ -48,14 +125,13 @@ class Placement {
             if (!cell.row || cell.column)
                 continue;
             auto &cursor = cursors[usize(cell.row - 1)];
-            while (cursor <= GridStyle::track_limit && !occupy(cell.row, cursor))
-                ++cursor;
-            if (cursor > GridStyle::track_limit)
+            cell.column = next_free(cell.row, cursor, cell.span);
+            cursor = cell.column + cell.span;
+            if (cursor - 1 > GridStyle::track_limit)
                 return false;
-            cell.column = cursor++;
-            columns = max(columns, cell.column);
+            occupy(cell.row, cell.column, cell.span);
+            columns = max(columns, cursor - 1);
         }
-        columns = max(1u, columns);
         Index row = 1, column = 1;
         for (auto &cell : cells) {
             if (cell.row)
@@ -64,24 +140,22 @@ class Placement {
                 if (cell.column < column)
                     ++row;
                 column = cell.column;
-                while (row <= GridStyle::track_limit && !occupy(row, column))
+                while (row <= GridStyle::track_limit && next_free(row, column, cell.span) != column)
                     ++row;
             } else {
                 while (row <= GridStyle::track_limit) {
-                    if (column > columns) {
-                        column = 1;
-                        ++row;
-                    } else if (occupy(row, column)) {
+                    column = next_free(row, column, cell.span);
+                    if (column + cell.span - 1 <= columns)
                         break;
-                    } else {
-                        ++column;
-                    }
+                    column = 1;
+                    ++row;
                 }
             }
             if (row > GridStyle::track_limit)
                 return false;
             cell.row = row;
             cell.column = column;
+            occupy(row, column, cell.span);
             rows = max(rows, row);
         }
         return true;
@@ -90,62 +164,125 @@ class Placement {
 
 struct Track {
     Scalar size {}, offset {}, fraction {};
-    bool automatic { true };
+    Option<Scalar> maximum;
+    Index preceding {};
+    bool automatic { true }, collapsed {};
 };
 
 class Axis {
     Vec<Track> tracks_;
     Scalar gap_;
+    Index visible_ {};
 
   public:
-    Axis(Index count, slice<GridTrack> specified, Scalar gap, Option<Scalar> available, auto resolve)
+    Axis(Index count, const TrackList &specified, Scalar gap, Option<Scalar> available, auto resolve,
+         slice<Cell> cells, bool columns, GridTrack implicit = {})
         : gap_(gap) {
         tracks_.resize(usize(count), Track {});
-        for (usize i {}; i < specified.len(); ++i) {
-            auto &track = tracks_[i];
-            const auto &rule = specified[i];
+        for (Index i {}; i < count; ++i) {
+            auto &track = tracks_[usize(i)];
+            const auto &rule = i < specified.count() ? specified[i] : implicit;
+            track.collapsed = specified.collapsible(i);
             if (rule.size.unit == LengthUnit::Auto || (!available && rule.size.unit == LengthUnit::Percent))
                 continue;
             track.automatic = false;
             track.fraction = rule.fraction;
             track.size = resolve(rule.size, available.unwrap_or(0.));
+            if (rule.maximum)
+                track.maximum = Some(max(track.size, resolve(*rule.maximum, available.unwrap_or(0.))));
+        }
+        for (const auto &cell : cells) {
+            const auto line = columns ? cell.column : cell.row;
+            const auto span = columns ? cell.span : 1u;
+            for (Index i {}; i < span; ++i)
+                (*this)[line + i].collapsed = false;
+        }
+        for (auto &track : tracks_) {
+            track.preceding = visible_;
+            if (!track.collapsed)
+                ++visible_;
         }
     }
 
     auto operator[](Index line) -> Track & { return tracks_[usize(line - 1)]; }
+    auto count() const -> Index { return visible_; }
+    auto extent(Index line, Index span, Scalar extra) -> Scalar {
+        const auto &last = (*this)[line + span - 1];
+        return last.offset + last.size - (*this)[line].offset + extra * (span - 1);
+    }
 
     auto distribute(Option<Scalar> available, bool stretch, bool shrink) -> Scalar {
-        if (tracks_.is_empty())
+        if (!visible_)
             return 0;
-        Scalar fixed = gap_ * Scalar(tracks_.len().to_primitive() - 1);
-        Scalar intrinsic {}, count {}, factors {}, fraction {};
+        Scalar fixed = gap_ * Scalar(visible_ - 1);
+        Scalar intrinsic {}, count {}, factors {}, fraction {}, minimum {}, growable {};
         for (const auto &track : tracks_) {
+            if (track.collapsed)
+                continue;
             if (track.automatic) {
                 ++count;
                 intrinsic += track.size;
             } else if (track.fraction > 0) {
                 factors += track.fraction;
+                minimum += track.size;
                 fraction = max(fraction, track.size / max(1., track.fraction));
             } else {
                 fixed += track.size;
+                if (track.maximum && *track.maximum > track.size)
+                    ++growable;
             }
         }
         Scalar scale = 1, extra {};
         if (available) {
-            const auto free = *available - fixed - intrinsic;
-            if (shrink && free < 0 && intrinsic > 0)
-                scale = max(0., *available - fixed) / intrinsic;
-            fraction = max(0., free) / max(1., factors);
+            auto free = *available - fixed - intrinsic;
+            if (shrink && free < minimum && intrinsic > 0)
+                scale = max(0., *available - fixed - minimum) / intrinsic;
+            while (growable > 0 && free > minimum) {
+                const auto share = (free - minimum) / growable;
+                bool limited {};
+                for (auto &track : tracks_) {
+                    if (!track.collapsed && track.maximum && track.size < *track.maximum) {
+                        const auto growth = min(share, *track.maximum - track.size);
+                        track.size += growth;
+                        free -= growth;
+                        if (track.size >= *track.maximum) {
+                            --growable;
+                            limited = true;
+                        }
+                    }
+                }
+                if (!limited)
+                    break;
+            }
+            // A flexible track below its minimum is fixed before sharing the remaining space.
+            for (;;) {
+                fraction = max(0., free) / max(1., factors);
+                bool limited {};
+                for (auto &track : tracks_) {
+                    if (!track.collapsed && track.fraction > 0 && track.size > fraction * track.fraction) {
+                        free -= track.size;
+                        factors -= track.fraction;
+                        track.fraction = 0;
+                        limited = true;
+                    }
+                }
+                if (!limited)
+                    break;
+            }
             if (stretch && count > 0)
                 extra = max(0., free - factors * fraction) / count;
         }
         Scalar offset {};
         for (auto &track : tracks_) {
+            track.offset = offset;
+            if (track.collapsed) {
+                track.size = 0;
+                continue;
+            }
             if (track.automatic)
                 track.size = track.size * scale + extra;
             else if (track.fraction > 0)
                 track.size = max(track.size, fraction * track.fraction);
-            track.offset = offset;
             offset += track.size + gap_;
         }
         return offset - gap_;

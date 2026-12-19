@@ -41,6 +41,17 @@ struct InlineImage {
     Option<Scalar> baseline;
     auto ascent() const -> Scalar { return baseline ? *baseline : size.height; }
 };
+enum class LineAlignment { Left, Right, Center };
+inline constexpr auto line_alignment(TextAlign align, Direction direction, bool overflow) -> LineAlignment {
+    const bool rtl = direction == Direction::Rtl;
+    if (overflow || align == TextAlign::Start || align == TextAlign::Justify)
+        return rtl ? LineAlignment::Right : LineAlignment::Left;
+    if (align == TextAlign::End)
+        return rtl ? LineAlignment::Left : LineAlignment::Right;
+    if (align == TextAlign::Center)
+        return LineAlignment::Center;
+    return align == TextAlign::Right ? LineAlignment::Right : LineAlignment::Left;
+}
 struct TextRequest {
     ref<str> text;
     TextStyle style;
