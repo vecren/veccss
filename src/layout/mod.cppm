@@ -101,6 +101,13 @@ struct ImagePaint {
     Option<LinearGradientPaint> gradient;
 };
 
+struct RoundedBorder {
+    Rect bounds;
+    Option<Rect> clip;
+    Color color;
+    Scalar width, radius;
+    unsigned sides; // Clockwise bits starting at the top.
+};
 struct PaintSink {
     template <class Self, class Delegate = void>
     struct Api {
@@ -158,6 +165,7 @@ class Layout {
         auto geometry() const -> BoxGeometry;
     };
     enum class Kind { Fill,
+                      Border,
                       Dashed,
                       Dotted,
                       Text,
@@ -179,8 +187,11 @@ class Layout {
         Option<NodeHandle> local;
         Option<rstd::sync::Arc<LinearGradient>> gradient;
         bool foreground {};
+        unsigned border_sides {};
+        Scalar border_width {};
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity,
+                     local, gradient.clone(), foreground, border_sides, border_width };
         }
     };
     Size size_;
@@ -232,7 +243,9 @@ class Layout {
     auto caret() const -> Option<Rect>;
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
-    void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {}) const;
+    using BorderPaint = dyn<rstd::Fn<void(const RoundedBorder &)>>;
+    void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
+               Option<ref<BorderPaint>> borders = {}) const;
 };
 
 // Retains plain paragraphs from the last layout. Clear when fonts or the text backend change.
@@ -286,6 +299,8 @@ class TableCache {
         Option<Scalar> containing_height;
         Index depth;
         bool inline_boxes, used;
+        Scalar natural_height;
+        usize decoration_count;
         Vec<Layout::Box> boxes;
         Vec<Layout::Draw> draws;
     };
