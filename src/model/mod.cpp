@@ -1131,9 +1131,9 @@ void Document::set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace
     for (auto &attribute : attributes) {
         if (!names_equal(id, attribute.name.as_str(), name))
             continue;
-        attribute.value = String::make(value);
+        auto previous = rstd::exchange(attribute.value, String::make(value));
         if (attribute.namespace_uri()->is_empty())
-            attribute_changed(id, name);
+            attribute_changed(id, name, previous.as_str());
         return;
     }
     attributes.push({ String::make(name), String::make(value) });
@@ -1149,9 +1149,9 @@ void Document::set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str>
     for (auto &attribute : attributes) {
         if (attribute.namespace_uri() != uri || attribute.local_name() != incoming.local_name())
             continue;
-        attribute = rstd::move(incoming);
+        auto previous = rstd::exchange(attribute, rstd::move(incoming));
         if (attribute.namespace_uri()->is_empty())
-            attribute_changed(id, attribute.name.as_str());
+            attribute_changed(id, attribute.name.as_str(), previous.value.as_str());
         return;
     }
     attributes.push(rstd::move(incoming));
@@ -1168,7 +1168,7 @@ void Document::erase_attribute(NodeId id, usize index) {
     if ((role == TopLayerKind::Modal && names_equal(id, name, "open"_str)) ||
         (role == TopLayerKind::Popover && names_equal(id, name, "popover"_str)))
         set_top_layer(id, TopLayerKind::None);
-    attribute_changed(id, name);
+    attribute_changed(id, name, removed.value.as_str());
 }
 
 auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {
@@ -1215,6 +1215,16 @@ auto normalized_lines(ref<str> value, bool multiline) -> String {
 
 auto html_space(u8 c) -> bool {
     return c == u8(' ') || c == u8('\t') || c == u8('\n') || c == u8('\r') || c == u8('\f');
+}
+
+auto strip_html_space(ref<str> value) -> ref<str> {
+    const auto bytes = value->as_bytes();
+    usize start {}, end = bytes.len();
+    while (start < end && html_space(bytes[start]))
+        ++start;
+    while (end > start && html_space(bytes[end - usize(1)]))
+        --end;
+    return value[Range<usize> { start, end }];
 }
 
 auto listed_control(const Node &node) -> bool {
@@ -1266,6 +1276,25 @@ auto Document::control_kind(NodeId id) const -> ControlKind {
     return target.is_html() && target.name.as_str() == "button"_str ? ControlKind::Button : ControlKind::None;
 }
 
+auto Document::is_password(NodeId id) const -> bool {
+    return node(id).role == ContentRole::TextInput &&
+           names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "password"_str);
+}
+
+auto Document::supports_selection_type(ref<str> type) const -> bool {
+    for (auto excluded : { "hidden"_str, "email"_str, "date"_str, "month"_str, "week"_str, "time"_str,
+                           "datetime-local"_str, "number"_str, "range"_str, "color"_str, "checkbox"_str,
+                           "radio"_str, "file"_str, "submit"_str, "image"_str, "reset"_str, "button"_str })
+        if (names_equal(type, excluded))
+            return false;
+    return true;
+}
+
+auto Document::supports_text_selection(NodeId id) const -> bool {
+    return node(id).role == ContentRole::TextArea ||
+           (node(id).role == ContentRole::TextInput && supports_selection_type(unqualified_attribute(id, "type"_str).unwrap_or(""_str)));
+}
+
 auto Document::control_disabled(NodeId id) const -> bool {
     if (usize(id) >= nodes_.len())
         return false;
@@ -1314,7 +1343,10 @@ void Document::update_text_controls(NodeId id) {
     for (auto child : node(id).children)
         if (node(child).is_text())
             text.push_str(node(child).text.as_str());
-    nodes_[usize(id)].text = normalized_lines(text.as_str(), true);
+    auto &field = nodes_[usize(id)];
+    field.text = normalized_lines(text.as_str(), true);
+    if (!field.control_value)
+        set_text_selection(id, field.text_selection.directed(), field.text_selection.backward);
 }
 
 void Document::set_form_associated(NodeId id, bool associated) {
@@ -1562,6 +1594,8 @@ auto Document::form_entries(NodeId form, NodeId submitter) const -> Result<Vec<F
 void Document::reset_control(NodeId id) {
     auto &item = nodes_[usize(id)];
     item.control_value = None();
+    if (control_kind(id) == ControlKind::Text)
+        set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
     item.control_checked = None();
     item.dirty_checked = false;
     item.control_selection = None();
@@ -1587,7 +1621,7 @@ auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
     return result;
 }
 
-void Document::attribute_changed(NodeId id, ref<str> name) {
+void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
     hover_path_.clear();
     if (!slots_.is_empty() && (names_equal(id, name, "slot"_str) ||
                                (slots_.contains_key(id) && names_equal(id, name, "name"_str))))
@@ -1608,6 +1642,17 @@ void Document::attribute_changed(NodeId id, ref<str> name) {
     }
     if (item.role != ContentRole::TextInput)
         return;
+    if (names_equal(name, "type"_str)) {
+        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
+        if (names_equal(type, "url"_str) && !names_equal(previous, type) && item.control_value)
+            item.control_value = Some(String::make(strip_html_space(item.control_value->as_str())));
+        if (!supports_selection_type(previous) && supports_selection_type(type))
+            item.text_selection = {};
+        else
+            set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
+    } else if (names_equal(name, "value"_str) && !item.control_value) {
+        set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
+    }
     if (names_equal(name, "checked"_str)) {
         if (item.dirty_checked)
             return;
@@ -1928,8 +1973,11 @@ auto Document::control_value(NodeId id) const -> ref<str> {
         return target.control_value->as_str();
     if (target.role == ContentRole::TextArea)
         return target.text.as_str();
-    if (auto value = unqualified_attribute(id, "value"_str))
+    if (auto value = unqualified_attribute(id, "value"_str)) {
+        if (target.role == ContentRole::TextInput && names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "url"_str))
+            return strip_html_space(*value);
         return *value;
+    }
     if (is_option(target))
         return option_text(id);
     const auto kind = control_kind(id);
@@ -1948,21 +1996,55 @@ auto Document::control_text(NodeId id) const -> ref<str> {
     return value->is_empty() ? attribute(id, "placeholder"_str).unwrap_or(""_str) : value;
 }
 
-void Document::set_control_value(NodeId id, ref<str> value) {
+auto Document::normalize_control_input(NodeId id, ref<str> value) const -> String {
+    return control_kind(id) == ControlKind::Text ? normalized_lines(value, node(id).role == ContentRole::TextArea)
+                                                 : String::make(value);
+}
+
+auto Document::set_control_value(NodeId id, ref<str> value, ControlValueSource source) -> bool {
     if (node(id).role == ContentRole::Select) {
+        const auto previous = selected_option(id);
         for (auto option : select_options(id)) {
             if (control_value(option) == value) {
                 set_selected_option(id, option);
-                return;
+                return previous != option;
             }
         }
         set_selected_option(id, no_node);
-        return;
+        return previous != no_node;
     }
-    auto text = control_kind(id) == ControlKind::Text
-                    ? normalized_lines(value, node(id).role == ContentRole::TextArea)
-                    : String::make(value);
-    nodes_[usize(id)].control_value = Some(rstd::move(text));
+    if (source == ControlValueSource::Script && node(id).role == ContentRole::TextInput &&
+        names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "url"_str))
+        value = strip_html_space(value);
+    auto next = normalize_control_input(id, value);
+    const bool changed = next.as_str() != control_value(id);
+    auto &field = nodes_[usize(id)];
+    if (changed && control_kind(id) == ControlKind::Text) {
+        const auto end = unsigned(next.len().to_primitive());
+        field.text_selection = {end, end};
+    }
+    field.control_value = Some(rstd::move(next));
+    return changed;
+}
+
+auto Document::set_text_selection(NodeId id, TextRange range, bool backward) -> bool {
+    if (control_kind(id) != ControlKind::Text)
+        return false;
+    const auto value = control_value(id);
+    auto clamp = [&](unsigned at) {
+        auto pos = rstd::cmp::min(usize(at), value->len());
+        while (!value->is_char_boundary(pos))
+            --pos;
+        return unsigned(pos.to_primitive());
+    };
+    auto &selection = nodes_[usize(id)].text_selection;
+    const auto start = clamp(rstd::cmp::min(range.begin, range.end));
+    const auto end = clamp(rstd::cmp::max(range.begin, range.end));
+    const TextControlSelection next { start, end, backward || range.begin > range.end };
+    if (selection == next)
+        return false;
+    selection = next;
+    return true;
 }
 
 void Document::set_hint(NodeId node, ref<str> css) { nodes_[usize(node)].hint = String::make(css); }

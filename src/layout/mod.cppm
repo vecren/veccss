@@ -68,6 +68,7 @@ struct ParagraphLayout {
     Vec<TextBox> images, links, inlines;
     // Paragraph-local coordinates. The backend returns a UTF-8 grapheme boundary.
     auto (*hit)(const ParagraphLayout &, Point) -> Option<Index> {};
+    auto (*word)(const ParagraphLayout &, Index) -> Option<TextRange> {};
     Option<Rect> caret;
     Vec<Rect> selection;
     Option<Rect> clip;
@@ -175,6 +176,13 @@ class Layout {
         }
     };
     Size size_;
+    struct PasswordMap {
+        NodeId editor;
+        Vec<usize> offsets;
+        auto display_index(Index source, bool after) const -> Index;
+        auto source_index(Index display) const -> Option<Index>;
+    };
+    Vec<PasswordMap> passwords_;
     Vec<Draw> draws_;
     Vec<Box> boxes_;
     bool has_fixed_ {};
@@ -212,6 +220,7 @@ class Layout {
     auto hit_test(Point point) const -> Option<NodeId>;
     auto hit_test_all(Point point) const -> Vec<NodeId>;
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
+    auto text_range(NodeId id, Point point, bool word) const -> Option<TextRange>;
     auto caret() const -> Option<Rect>;
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}) const;
 };
@@ -240,9 +249,11 @@ class ParagraphCache {
 
 struct LayoutOptions {
     using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
+    using SvgSize = dyn<rstd::Fn<Option<Size>(NodeId)>>;
     using ImageWithoutNaturalSize = dyn<rstd::Fn<bool(ref<str>)>>;
     Option<ref<ImageSize>> image_size;
     Option<ref<ImageWithoutNaturalSize>> image_without_natural_size;
+    Option<ref<SvgSize>> svg_size;
     bool inline_boxes { true };
     Scalar viewport_height {};
     NodeId canvas_background { no_node };

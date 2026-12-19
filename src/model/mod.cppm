@@ -49,6 +49,14 @@ struct TextRange {
     auto operator==(const TextRange &) const -> bool = default;
 };
 
+struct TextControlSelection {
+    Index start {}, end {};
+    bool backward {};
+    auto directed() const -> TextRange { return backward ? TextRange { end, start } : TextRange { start, end }; }
+    auto operator==(const TextControlSelection &) const -> bool = default;
+};
+enum class ControlValueSource { Script, User };
+
 enum class NodeKind { Document,
                       DocumentType,
                       Element,
@@ -152,6 +160,7 @@ struct Node {
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
     Option<String> control_value;
+    TextControlSelection text_selection;
     Option<Box<String>> custom_validity;
     Option<bool> control_checked;
     bool dirty_checked {};
@@ -164,6 +173,7 @@ struct Node {
     rstd::uint64_t generation {};
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
+    auto is_svg_viewport() const -> bool { return ns == Namespace::Svg && name.as_str() == "svg"_str; }
     auto is_text() const -> bool { return kind == NodeKind::Text || kind == NodeKind::CDataSection; }
     auto is_slottable() const -> bool { return kind == NodeKind::Element || is_text(); }
     auto is_character_data() const -> bool {
@@ -178,6 +188,8 @@ struct Node {
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool {
+        if (is_svg_viewport())
+            return true;
         return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
                                                               (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
     }
@@ -244,7 +256,8 @@ class Document {
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
     void options_removed(NodeId parent, NodeId child);
-    void attribute_changed(NodeId id, ref<str> name);
+    void attribute_changed(NodeId id, ref<str> name, ref<str> previous = ""_str);
+    auto supports_selection_type(ref<str> type) const -> bool;
     void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
     void reconcile_inserted(NodeId id);
@@ -351,6 +364,7 @@ class Document {
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
+    auto is_password(NodeId id) const -> bool;
     auto label_control(NodeId id) const -> NodeId;
     auto form_owner(NodeId id) const -> NodeId;
     void set_form_associated(NodeId id, bool associated);
@@ -390,7 +404,10 @@ class Document {
     auto option_text(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto control_value(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
-    void set_control_value(NodeId id, ref<str> value);
+    auto normalize_control_input(NodeId id, ref<str> value) const -> String;
+    auto set_control_value(NodeId id, ref<str> value, ControlValueSource source = ControlValueSource::Script) -> bool;
+    auto supports_text_selection(NodeId id) const -> bool;
+    auto set_text_selection(NodeId id, TextRange range, bool backward = false) -> bool;
     void set_hint(NodeId node, ref<str> css);
     void set_table_hints(NodeId table, TableHints hints);
     auto table_hint(NodeId id) const -> Option<ref<str>>;

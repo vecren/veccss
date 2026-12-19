@@ -1,6 +1,7 @@
 module veccss;
 import :layout;
 import :layout.grid;
+import liunicode;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -9,6 +10,8 @@ using rstd::cmp::min;
 
 namespace veccss {
 namespace {
+constexpr auto password_mark = "\u2022"_str;
+constexpr auto mark_bytes = Index(password_mark->len().to_primitive());
 constexpr Scalar max_extent = 16777216;
 constexpr Index max_depth = 256, max_table_columns = 4096;
 
@@ -322,6 +325,12 @@ struct Paragraph {
     struct AtomicBox {
         FragmentMark begin, end;
     };
+    struct PositionedInline {
+        PositionedChild child;
+        usize marker;
+        Option<usize> container;
+    };
+    Vec<PositionedInline> positioned;
     String text;
     Vec<TextSpan> spans;
     Vec<InlineImage> images;
@@ -524,7 +533,7 @@ class DocumentLayout {
         const bool root = node.parent == document_.root() || node.top_layer != TopLayerKind::None;
         const bool positioned = format.position != BoxPosition::Static;
         const bool indexed = !format.z_auto && (positioned || (node.parent != no_node &&
-            (style(node.parent).display == Display::Flex || style(node.parent).display == Display::Grid)));
+            (style(node.parent).is_flex() || style(node.parent).is_grid())));
         const bool isolated = root || indexed || format.position == BoxPosition::Fixed ||
                               format.transformed || format.opacity < 1;
         if (!isolated && !positioned)
@@ -674,30 +683,41 @@ class DocumentLayout {
         return size;
     }
 
-    auto intrinsic_size(const Node &node) -> Option<Size> {
+    auto intrinsic_size(NodeId id) -> Option<Size> {
+        const auto &node = document_.node(id);
+        if (node.is_svg_viewport()) {
+            if (options_.svg_size) {
+                auto lookup = *options_.svg_size;
+                auto size = (*lookup)(id);
+                if (size && valid_extent(size->width) && valid_extent(size->height) && size->width > 0 && size->height > 0)
+                    return size;
+            }
+            return None();
+        }
         if (node.image_broken && node.attribute("alt"_str))
             return Some(Size {});
         return node.local_image ? node.local_image : intrinsic_size(node.resource.as_str());
     }
 
-    auto inline_replaced_size(const Node &node, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis) -> Size {
+    auto inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis) -> Size {
+        const auto &node = document_.node(id);
         const auto border = border_edges(format, width);
         const auto padding = padding_edges(format, width);
         const auto margin = resolve_edges(format.margin, width, format.font_size);
         const auto horizontal = border.horizontal() + padding.horizontal();
         const auto vertical = border.vertical() + padding.vertical();
-        const ImageSize image { node.has_image() ? intrinsic_size(node) : None<Size>(), format };
+        const ImageSize image { node.has_image() ? intrinsic_size(id) : None<Size>(), format };
         Option<Scalar> definite;
         if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
             definite = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, vertical, format.border_box));
-        const bool frame = node.role == ContentRole::Frame;
+        const bool embedded = node.role == ContentRole::Frame || node.is_svg_viewport();
         const auto fallback = definite ? *definite : format.font_size;
         const auto vertical_limits = height_limits(format, height_basis, vertical);
         const auto desired = format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent
-                                 ? image.automatic_width(definite, vertical_limits, frame ? 300.0 : fallback)
+                                 ? image.automatic_width(definite, vertical_limits, embedded ? 300.0 : fallback)
                                  : content_size(format.width, width, format.font_size, horizontal, format.border_box);
         const auto advance = width_limits(format, width, horizontal).clamp(desired);
-        const auto height = vertical_limits.clamp(definite.unwrap_or(image.automatic_height(advance, frame ? 150.0 : fallback)));
+        const auto height = vertical_limits.clamp(definite.unwrap_or(image.automatic_height(advance, embedded ? 150.0 : fallback)));
         return { max(0.0, advance + horizontal + margin.horizontal()), max(0.0, height + vertical + margin.vertical()) };
     }
 
@@ -734,7 +754,7 @@ class DocumentLayout {
             return;
         const auto &node = document_.node(id);
         const auto tile = image_tile(box, natural, format.object_fit, format.object_position, format.font_size);
-        result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = box, .source = node.resource.clone(), .tile = tile, .rendering = format.image_rendering, .local = node.local_image ? Some(document_.handle(id)) : None<NodeHandle>() });
+        result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = box, .source = node.resource.clone(), .tile = tile, .rendering = format.image_rendering, .local = (node.local_image || node.is_svg_viewport()) ? Some(document_.handle(id)) : None<NodeHandle>() });
     }
 
     template <class F>
@@ -967,12 +987,56 @@ class DocumentLayout {
         return Ok(Scalar(height));
     }
 
+    struct InlineGeometry {
+        Option<Rect> first;
+        Rect last {};
+        void add(Rect rect) {
+            if (!first)
+                first = Some(Rect(rect));
+            last = rect;
+        }
+    };
+
+    auto position_inlines(const Paragraph &source, slice<InlineGeometry> geometry, Point origin) -> Result<empty, Error> {
+        for (const auto &entry : source.positioned) {
+            auto child = entry.child;
+            child.anchor = origin;
+            if (!geometry.is_empty()) {
+                if (const auto &marker = geometry[entry.marker].first)
+                    child.anchor = { marker->x, marker->y };
+            }
+            const auto index = positioned_.len();
+            defer_positioned(rstd::move(child));
+            if (!entry.container)
+                continue;
+            Rect bounds { origin.x, origin.y };
+            if (!geometry.is_empty()) {
+                const auto &fragments = geometry[*entry.container];
+                if (fragments.first) {
+                    const bool rtl = style(source.inlines[*entry.container].id).direction == Direction::Rtl;
+                    const auto &start = *fragments.first;
+                    const auto &end = fragments.last;
+                    const auto x = rtl ? end.x : start.x;
+                    const auto right = rtl ? start.x + start.width : end.x + end.width;
+                    bounds = { x, start.y, max(0., right - x), max(0., end.y + end.height - start.y) };
+                }
+            }
+            auto placed = place_positioned(index, bounds, ContainingBlock::Positioned);
+            if (!placed)
+                return Err(placed.unwrap_err());
+        }
+        return Ok(empty {});
+    }
+
     auto paragraph(Paragraph &source, const ComputedStyle &style, Point origin, Scalar width, NodeId owner = no_node,
                    Option<Scalar> *last_baseline = nullptr)
         -> Result<Scalar, Error> {
         if (source.text.is_empty()) {
             for (const auto &item : source.inlines)
-                result_.boxes_.push({ item.id, { origin.x, origin.y, 0, 0 } });
+                if (item.id != no_node)
+                    result_.boxes_.push({ item.id, { origin.x, origin.y, 0, 0 } });
+            if (auto placed = position_inlines(source, {}, origin); !placed)
+                return Err(placed.unwrap_err());
             return Ok(Scalar {});
         }
         if (source.atomic_only && source.links.is_empty() && source.inlines.is_empty())
@@ -1001,18 +1065,29 @@ class DocumentLayout {
                 return Err(Error::Limit);
         }
         const auto first_draw = result_.draws_.len();
+        Vec<InlineGeometry> geometry;
+        if (!source.positioned.is_empty())
+            geometry.resize_with(source.inlines.len(), [] { return InlineGeometry {}; });
         for (const auto &fragment : paragraph.inlines) {
             if (usize(fragment.index) >= source.inlines.len() || !valid_extent(fragment.bounds.width) ||
                 !valid_extent(fragment.bounds.height) || !rstd::f64(fragment.bounds.x).is_finite() || !rstd::f64(fragment.bounds.y).is_finite())
                 return Err(Error::Backend);
-            const auto id = source.inlines[usize(fragment.index)].id;
+            const auto index = usize(fragment.index);
+            const auto id = source.inlines[index].id;
+            auto bounds = fragment.bounds;
+            bounds.x += origin.x;
+            bounds.y += origin.y;
+            if (id == no_node) {
+                geometry[index].add(bounds);
+                continue;
+            }
             const auto &format = this->style(id);
             const auto border = border_edges(format, width);
             const auto padding = padding_edges(format, width);
-            auto bounds = fragment.bounds;
-            bounds.x += origin.x;
-            bounds.y += origin.y - border.top - padding.top;
+            bounds.y -= border.top + padding.top;
             bounds.height += border.vertical() + padding.vertical();
+            if (!geometry.is_empty())
+                geometry[index].add(inset(bounds, border));
             result_.boxes_.push({ id, bounds, { border.left, border.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
         }
@@ -1045,7 +1120,7 @@ class DocumentLayout {
             result_.boxes_.push({ placed.id, bounds, { border.left, border.top }, { border.right, border.bottom }, {}, { content.width, content.height }, { padding.left, padding.top } });
             update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
             if (node.has_image())
-                draw_image(placed.id, format, content, intrinsic_size(node));
+                draw_image(placed.id, format, content, intrinsic_size(placed.id));
             else if (node.role != ContentRole::Frame) {
                 auto rendered = control(placed.id, { content.x, content.y }, content.width, Some(Scalar(content.height)));
                 if (!rendered)
@@ -1053,6 +1128,8 @@ class DocumentLayout {
             }
         }
         foreground(first_draw);
+        if (auto placed = position_inlines(source, geometry.as_slice(), origin); !placed)
+            return Err(placed.unwrap_err());
         return Ok(Scalar(size.height));
     }
 
@@ -1060,8 +1137,28 @@ class DocumentLayout {
         result_.draws_.push({ .kind = Layout::Kind::Fill, .bounds = bounds, .color = color, .radius = radius });
     }
 
-    auto control_line(const TextRequest &request, Point origin, Option<Scalar> height, NodeId editor = no_node, bool visible = true)
+    auto control_line(TextRequest request, Point origin, Option<Scalar> height, NodeId editor = no_node, bool visible = true)
         -> Result<Scalar, Error> {
+        String masked;
+        if (request.editable && document_.is_password(editor)) {
+            auto boundaries = liunicode::segment_utf8(request.text, { .words = false });
+            if (!boundaries || boundaries->graphemes.is_empty())
+                return Err(Error::Backend);
+            const auto count = boundaries->graphemes.len() - usize(1);
+            if (count > usize(~Index {} / mark_bytes))
+                return Err(Error::Limit);
+            masked = String::with_capacity(count * usize(mark_bytes));
+            for (usize i {}; i < count; ++i)
+                masked.push_str(password_mark);
+            Layout::PasswordMap map { editor, rstd::move(boundaries->graphemes) };
+            request.text = masked.as_str();
+            request.cursor = map.display_index(request.cursor, true);
+            request.selection = request.selection.begin == request.selection.end
+                                    ? TextRange { request.cursor, request.cursor }
+                                    : TextRange { map.display_index(request.selection.begin, false),
+                                                  map.display_index(request.selection.end, true) };
+            result_.passwords_.push(rstd::move(map));
+        }
         ParagraphLayout line;
         if (!request.text->is_empty()) {
             ++result_.text_layouts_;
@@ -1233,7 +1330,7 @@ class DocumentLayout {
     }
 
     auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth,
-                        Option<Scalar> height, bool intrinsic = false)
+                        Option<Scalar> height, bool intrinsic = false, Option<usize> container = {})
         -> Result<empty, Error> {
         if (depth > max_depth)
             return Err(Error::Limit);
@@ -1248,7 +1345,7 @@ class DocumentLayout {
             paragraph.line_break(format, link);
         else if (node.has_image() || node.role == ContentRole::Frame || node.role == ContentRole::TextInput || node.role == ContentRole::TextArea ||
                  node.role == ContentRole::Select) {
-            const auto size = inline_replaced_size(node, format, width, height);
+            const auto size = inline_replaced_size(id, format, width, height);
             if (!valid_extent(size.width) || !valid_extent(size.height))
                 return Err(Error::Limit);
             paragraph.object(id, node, format, size, link);
@@ -1256,7 +1353,7 @@ class DocumentLayout {
             paragraph.append(node.attribute("alt"_str).unwrap_or(""_str), format, link);
         else if (format.atomic_inline() && node.role == ContentRole::Normal) {
             Placement placement { .containing_height = height, .external_margins = true };
-            if (intrinsic || (format.display == Display::InlineBlock && format.width.unit == LengthUnit::Auto)) {
+            if (intrinsic || (!format.is_table() && format.width.unit == LengthUnit::Auto)) {
                 auto preferred = preferred_width(id, width, depth, height);
                 if (!preferred)
                     return Err(preferred.unwrap_err());
@@ -1284,7 +1381,10 @@ class DocumentLayout {
             const auto border = border_edges(format, width);
             const auto margin = resolve_edges(format.margin, width, format.font_size);
             const auto index = paragraph.inlines.len();
-            if (options_.inline_boxes) {
+            const bool track = options_.inline_boxes || format.position == BoxPosition::Relative;
+            if (format.position == BoxPosition::Relative)
+                container = Some(usize(index));
+            if (track) {
                 paragraph.spacing(margin.left, format, inherited_link);
                 const auto begin = byte_index(paragraph.text) + (paragraph.pending_space && !paragraph.line_start ? 1u : 0u);
                 paragraph.inlines.push({ { begin, begin }, id });
@@ -1292,12 +1392,22 @@ class DocumentLayout {
             }
             paragraph.generated(format.before, format, link);
             for (auto child : document_.layout_children(id)) {
-                auto visited = inline_content(paragraph, child, width, link, depth + 1, height, intrinsic);
+                const auto &child_style = style(child);
+                if (out_of_flow(child_style.position)) {
+                    if (!intrinsic && item_kind(document_.node(child), child_style) == ItemKind::Positioned) {
+                        // A zero-length range captures the static position without advancing the line.
+                        const auto offset = byte_index(paragraph.text);
+                        paragraph.positioned.push({ { child, {}, link, depth + 1 }, paragraph.inlines.len(), container });
+                        paragraph.inlines.push({ { offset, offset }, no_node });
+                    }
+                    continue;
+                }
+                auto visited = inline_content(paragraph, child, width, link, depth + 1, height, intrinsic, container);
                 if (visited.is_err())
                     return Err(visited.unwrap_err());
             }
             paragraph.generated(format.after, format, link);
-            if (options_.inline_boxes) {
+            if (track) {
                 paragraph.spacing(padding.right + border.right, format, link);
                 auto &range = paragraph.inlines[index].range;
                 range.end = byte_index(paragraph.text);
@@ -1384,7 +1494,7 @@ class DocumentLayout {
             return Ok(false);
         if (out_of_flow(format.position) || (!node.is_text() && format.display != Display::Inline)) {
             items.push(rstd::move(item));
-            return Ok(!format.atomic_inline());
+            return Ok(!out_of_flow(format.position) && !format.atomic_inline());
         }
         if (node.kind == NodeKind::Element && node.role == ContentRole::Normal) {
             const auto start = items.len();
@@ -1635,7 +1745,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     auto content_width = force_width ? available : content_size(format.width, width, format.font_size, horizontal, format.border_box, available);
     const bool image = node.has_image();
     const bool frame = node.role == ContentRole::Frame;
-    const ImageSize image_size { image ? intrinsic_size(node) : None<Size>(), format };
+    const bool embedded = frame || node.is_svg_viewport();
+    const ImageSize image_size { image ? intrinsic_size(id) : None<Size>(), format };
     const auto basis_height = placement.containing_height.unwrap_or(0.);
     Option<Scalar> definite_height;
     if (placement.outer_height)
@@ -1647,7 +1758,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (definite_height)
         *definite_height = vertical_limits.clamp(*definite_height);
     if (!force_width && (image || frame) && (format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::MaxContent))
-        content_width = image_size.automatic_width(definite_height, vertical_limits, frame ? 300.0 : format.font_size);
+        content_width = image_size.automatic_width(definite_height, vertical_limits, embedded ? 300.0 : format.font_size);
     else if (!force_width && format.width.unit == LengthUnit::MaxContent) {
         auto preferred = preferred_width(id, width, depth, placement.containing_height);
         if (!preferred)
@@ -1713,14 +1824,14 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     Option<Scalar> last_baseline;
     auto layout_content = [&]() -> Result<Scalar, Error> {
         if (image || frame)
-            return Ok(Scalar(frame ? 150.0 : format.font_size));
+            return Ok(Scalar(embedded ? 150.0 : format.font_size));
         if (node.role == ContentRole::TextInput || node.role == ContentRole::TextArea || node.role == ContentRole::Select)
             return control(id, content, content_width, definite_height);
         if (format.is_table())
             return table(id, content, content_width, definite_height, link, depth, table_data);
-        if (format.display == Display::Flex)
+        if (format.is_flex())
             return flex(id, content, content_width, definite_height, vertical_limits, link, depth);
-        if (format.display == Display::Grid)
+        if (format.is_grid())
             return grid(id, content, content_width, definite_height, link, depth);
         if (node.role != ContentRole::Normal || node.is_text()) {
             Paragraph inline_only;
@@ -1803,7 +1914,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     if (format.width.unit != LengthUnit::Auto && format.width.unit != LengthUnit::MaxContent)
         return Ok(content_size(format.width, width, format.font_size, extra, format.border_box) + outer);
     if (node.has_image() || node.role == ContentRole::Frame)
-        return Ok(Scalar(inline_replaced_size(node, format, width, height_basis).width));
+        return Ok(Scalar(inline_replaced_size(id, format, width, height_basis).width));
     Option<Scalar> height;
     if (format.height.unit != LengthUnit::Auto && (format.height.unit != LengthUnit::Percent || height_basis))
         height = Some(content_size(format.height, height_basis.unwrap_or(0.), format.font_size, border.vertical() + padding.vertical(), format.border_box));
@@ -1826,7 +1937,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
         auto added = inline_content(source, id, width, {}, depth, height, true);
         if (!added)
             return Err(added.unwrap_err());
-    } else if (format.display == Display::Flex) {
+    } else if (format.is_flex()) {
         const bool row = format.flex.row();
         // Percentage gutters have no definite basis during intrinsic sizing.
         const auto gap = used(format.flex.column_gap, 0, format.font_size);
@@ -2067,7 +2178,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
                 continue;
             const auto &child = style(*descendant);
             const bool column_basis = child.flex.basis.unit == LengthUnit::Percent &&
-                                      style(parent).display == Display::Flex && !style(parent).flex.row();
+                                      style(parent).is_flex() && !style(parent).flex.row();
             if (!column_basis && child.height.unit != LengthUnit::Percent && child.min_height.unit != LengthUnit::Percent &&
                 (!child.max_height || child.max_height->unit != LengthUnit::Percent))
                 continue;
@@ -2116,7 +2227,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             item.basis = content_size(basis, main, format.font_size, row ? horizontal : vertical, format.border_box);
         item.limits = row ? width_limits(format, width, horizontal) : height_limits(format, height, vertical);
         const bool fit_cross = !row && format.width.unit == LengthUnit::Auto && (item.align != FlexAlign::Stretch || flex.wrap);
-        const ImageSize image { row && node.has_image() ? measurement.intrinsic_size(node) : None<Size>(), format };
+        const ImageSize image { row && node.has_image() ? measurement.intrinsic_size(child) : None<Size>(), format };
         if (row && node.has_image() && image.ratio > 0) {
             Option<Scalar> cross;
             if (format.height.unit != LengthUnit::Auto && (height || format.height.unit != LengthUnit::Percent))
@@ -2309,10 +2420,14 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
     const auto &container = style(id);
     const auto &alignment = container.alignment();
     grid::Placement placement(container.grid);
+    Vec<NodeId> positioned;
+    auto align = [&](const ComputedStyle &item) {
+        return item.flex.align_self ? *item.flex.align_self : alignment.align;
+    };
     for (auto child : document_.layout_children(id)) {
         const auto kind = item_kind(document_.node(child), style(child));
         if (kind == ItemKind::Positioned)
-            defer_positioned({ child, origin, link, depth + 1 });
+            positioned.push(NodeId(child));
         else if (kind == ItemKind::Item)
             placement.add(child, style(child).grid);
     }
@@ -2351,7 +2466,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto &format = style(cell.id);
         if (!row.automatic && row.fraction == 0) {
             box.containing_height = Some(Scalar(row.size));
-            if (alignment.align == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
+            if (align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
                 !document_.node(cell.id).is_replaced())
                 box.outer_height = box.containing_height;
         }
@@ -2376,7 +2491,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto &row = rows[cell.row];
         const auto &format = style(cell.id);
         const auto free = row.size - fragment.height;
-        if (free > 0 && alignment.align == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
+        if (free > 0 && align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
             !document_.node(cell.id).is_replaced()) {
             auto &box = result_.boxes_[fragment.begin.boxes];
             auto &bounds = box.bounds;
@@ -2385,8 +2500,13 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         }
         const auto x = column.offset + gaps.offset + (cell.column - 1) * gaps.extra;
         const auto y = row.offset + vertical.offset + (cell.row - 1) * vertical.extra +
-                       spacing(alignment.align, free, usize(1)).offset;
+                       spacing(align(format), free, usize(1)).offset;
         translate(fragment.begin, fragment.end, { origin.x + x, origin.y + y });
+    }
+    for (auto child : positioned) {
+        const auto fraction = spacing(align(style(child)), 1, usize(1)).offset;
+        const Point anchor { origin.x, origin.y + height.unwrap_or(Scalar(extent)) * fraction };
+        defer_positioned({ child, anchor, link, depth + 1, { 0, fraction } });
     }
     return Ok(Scalar(extent));
 }
@@ -3127,15 +3247,57 @@ auto Layout::caret() const -> Option<Rect> {
     return None();
 }
 
+auto Layout::PasswordMap::display_index(Index source, bool after) const -> Index {
+    usize low {}, high = offsets.len() - usize(1);
+    while (low < high) {
+        const auto mid = (low + high) / usize(2);
+        if (offsets[mid] < usize(source))
+            low = mid + usize(1);
+        else
+            high = mid;
+    }
+    if (!after && offsets[low] > usize(source))
+        --low;
+    return Index(low.to_primitive()) * mark_bytes;
+}
+
+auto Layout::PasswordMap::source_index(Index display) const -> Option<Index> {
+    const auto at = usize(display / mark_bytes);
+    if (display % mark_bytes || at >= offsets.len())
+        return None();
+    return Some(Index(offsets[at].to_primitive()));
+}
+
 auto Layout::text_offset(NodeId id, Point point) const -> Option<Index> {
+    if (auto range = text_range(id, point, false))
+        return Some(Index(range->begin));
+    return None();
+}
+
+auto Layout::text_range(NodeId id, Point point, bool word) const -> Option<TextRange> {
     if (id == no_node)
         return None();
     for (const auto &draw : draws_) {
         if (draw.editor != id || !draw.paragraph)
             continue;
-        if (!(*draw.paragraph)->hit)
-            return Some(Index {});
-        return (*draw.paragraph)->hit(**draw.paragraph, { point.x - draw.bounds.x, point.y - draw.bounds.y });
+        const auto &line = **draw.paragraph;
+        if (!line.hit)
+            return Some(TextRange {});
+        auto offset = line.hit(line, { point.x - draw.bounds.x, point.y - draw.bounds.y });
+        if (!offset)
+            return None();
+        for (const auto &map : passwords_) {
+            if (map.editor != id)
+                continue;
+            auto source = map.source_index(*offset);
+            if (!source)
+                return None();
+            return Some(TextRange { *source, *source });
+        }
+        if (word && line.word)
+            if (auto range = line.word(line, *offset))
+                return range;
+        return Some(TextRange { *offset, *offset });
     }
     return None();
 }

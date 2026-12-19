@@ -996,7 +996,9 @@ constexpr Keyword<Display> displays[] {
     { "inline-block"_str, Display::InlineBlock },
     { "block"_str, Display::Block },
     { "flex"_str, Display::Flex },
+    { "inline-flex"_str, Display::InlineFlex },
     { "grid"_str, Display::Grid },
+    { "inline-grid"_str, Display::InlineGrid },
     { "list-item"_str, Display::ListItem },
     { "table"_str, Display::Table },
     { "inline-table"_str, Display::InlineTable },
@@ -4154,10 +4156,24 @@ struct StyleCache::State {
                     shared_hints.insert(String::make(*shared), inline_declarations(*shared));
                 offer(cascade, **shared_hints.get(*shared), 1);
             }
-            if (!node.hint.is_empty()) {
+            if (!node.hint.is_empty())
                 hints = inline_declarations(node.hint.as_str());
-                offer(cascade, hints, 1);
+            if (node.is_svg_viewport()) {
+                for (const auto name : { "width"_str, "height"_str, "color"_str }) {
+                    const auto value = trim(document.unqualified_attribute(id, name).unwrap_or(""_str));
+                    if (value->is_empty())
+                        continue;
+                    if (name != "color"_str) {
+                        if (auto number = numeric(value); number && number->length == value->len()) {
+                            assign(hints, name, rstd::format("{}px", value).as_str(), false);
+                            continue;
+                        }
+                    }
+                    assign(hints, name, value, false);
+                }
             }
+            if (!hints.is_empty())
+                offer(cascade, hints, 1);
             if (document.unqualified_attribute(id, "style"_str))
                 offer(cascade, inline_style(document, id).state_->entries, 2, {}, true);
             else if (usize(id) < inline_styles.len())
@@ -4270,9 +4286,8 @@ struct StyleCache::State {
             style.display = Display::None;
         else if (node.is_text())
             style.vertical_align = parent.vertical_align;
-        else if ((style.display == Display::Inline || style.atomic_inline()) && (out_of_flow(style.position) ||
-                                                                                 style.floating != FloatSide::None || parent.display == Display::Flex || parent.display == Display::Grid))
-            style.display = style.is_table() ? Display::Table : Display::Block;
+        else if (out_of_flow(style.position) || style.floating != FloatSide::None || parent.is_flex() || parent.is_grid())
+            style.display = style.blockified();
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;

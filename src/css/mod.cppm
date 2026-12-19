@@ -8,6 +8,8 @@ enum class StyleOrigin { UserAgent,
 enum class Display { None,
                      Inline,
                      InlineBlock,
+                     InlineFlex,
+                     InlineGrid,
                      Block,
                      Flex,
                      Grid,
@@ -188,7 +190,21 @@ struct GeneratedText {
 struct ComputedStyle {
     auto property_value(ref<str> name) const -> String;
     auto is_table() const -> bool { return display == Display::Table || display == Display::InlineTable; }
-    auto atomic_inline() const -> bool { return display == Display::InlineBlock || display == Display::InlineTable; }
+    auto is_flex() const -> bool { return display == Display::Flex || display == Display::InlineFlex; }
+    auto is_grid() const -> bool { return display == Display::Grid || display == Display::InlineGrid; }
+    auto atomic_inline() const -> bool {
+        return display == Display::InlineBlock || display == Display::InlineTable ||
+               display == Display::InlineFlex || display == Display::InlineGrid;
+    }
+    auto blockified() const -> Display {
+        if (is_table())
+            return Display::Table;
+        if (is_flex())
+            return Display::Flex;
+        if (is_grid())
+            return Display::Grid;
+        return display == Display::Inline || display == Display::InlineBlock ? Display::Block : display;
+    }
     Display display { Display::Inline };
     bool border_box {}, border_collapse {};
     Size border_spacing {};
