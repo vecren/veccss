@@ -12,6 +12,11 @@ struct LinkedStyle {
     usize before_sheet;
 };
 
+struct ViewportStyle {
+    NodeId background { no_node };
+    NodeId overflow { no_node };
+};
+
 struct HtmlDocument {
     // Optional last chance to release unreachable detached trees before a bulk insertion.
     using Reclaim = dyn<rstd::Fn<void()>>;
@@ -27,7 +32,8 @@ struct HtmlDocument {
                                  Cells };
     auto table_items(NodeId root, TableCollection collection) const -> Vec<NodeId>;
     auto tab_index(NodeId id) const -> Option<int>;
-    auto canvas_background(slice<ComputedStyle> styles) const -> NodeId;
+    auto viewport_style(slice<ComputedStyle> styles) const -> ViewportStyle;
+    auto canvas_background(slice<ComputedStyle> styles) const -> NodeId { return viewport_style(styles).background; }
     auto create_element(ref<str> name, NodeId document = 0, Namespace ns = Namespace::Html, bool preserve_case = false) -> NodeId;
     auto create_element_ns(QualifiedName name, NodeId document = 0) -> NodeId;
     auto parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim = {},
@@ -61,6 +67,7 @@ struct HtmlDocument {
                         NodeId context_id = no_node, bool declarative_shadow_roots = false) -> Result<empty, Error>;
     auto inner_html(NodeId id, bool serializable_roots = false, slice<NodeId> shadow_roots = {}) const -> String;
     auto outer_html(NodeId id) const -> String;
+    auto svg_revision(NodeId id, const StyleCache &styles) const -> rstd::uint64_t;
     auto svg_markup(NodeId id, slice<ComputedStyle> styles) const -> String;
 
   private:

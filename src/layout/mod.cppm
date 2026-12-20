@@ -348,6 +348,8 @@ class Layout {
     };
     Vec<ScrollPosition> scrolling_boxes_, scrolling_draws_, scrolling_links_;
     Point root_scroll_ {};
+    NodeId viewport_overflow_ { no_node };
+    Overflow viewport_overflow_y_ { Overflow::Auto };
     bool layout_on_scroll_ {};
     bool has_fixed_ {};
     Point scroll_extent_ {};
@@ -368,6 +370,10 @@ class Layout {
     friend class TableCache;
 
   public:
+    auto is_scroll_container(NodeId id, const ComputedStyle &style) const -> bool {
+        return id != viewport_overflow_ && (style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible);
+    }
+    auto allows_vertical_scroll() const -> bool { return viewport_overflow_y_ != Overflow::Hidden; }
     auto scroll_width() const -> Scalar { return scroll_extent_.x; }
     auto scroll_height() const -> Scalar { return scroll_extent_.y; }
     auto has_fixed() const -> bool { return has_fixed_; }
@@ -447,16 +453,23 @@ class ParagraphCache {
     }
 };
 
+enum class ImageSizing { Natural,
+                         DefaultObject,
+                         RatioOnly };
+
 struct LayoutOptions {
     using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
     using SvgSize = dyn<rstd::Fn<Option<Size>(NodeId)>>;
     using ImageWithoutNaturalSize = dyn<rstd::Fn<bool(ref<str>)>>;
+    using ImageSizingQuery = dyn<rstd::Fn<ImageSizing(ref<str>)>>;
     Option<ref<ImageSize>> image_size;
     Option<ref<ImageWithoutNaturalSize>> image_without_natural_size;
+    Option<ref<ImageSizingQuery>> image_sizing;
     Option<ref<SvgSize>> svg_size;
     bool inline_boxes { true };
     Scalar viewport_height {};
     NodeId canvas_background { no_node };
+    NodeId viewport_overflow { no_node };
     NodeId focus { no_node };
     TextRange selection;
     NodeId open_select { no_node };

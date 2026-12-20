@@ -314,6 +314,14 @@ auto combinator(Tokenizer &cursor) -> Option<Relation> {
     return None();
 }
 
+auto generated_pseudo(ref<str> word) -> Option<GeneratedPseudo> {
+    if (same_keyword(word, "before"_str))
+        return Some(GeneratedPseudo::Before);
+    if (same_keyword(word, "after"_str))
+        return Some(GeneratedPseudo::After);
+    return None();
+}
+
 auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = false, bool relative = false,
                     bool strict = false) -> Option<Selector> {
     if (depth > 16)
@@ -359,8 +367,8 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                 if (!name)
                     return None();
                 const auto word = name->as_str();
-                if (same_keyword(word, "after"_str) || same_keyword(word, "before"_str))
-                    selector.pseudo = same_keyword(word, "after"_str) ? PseudoElement::After : PseudoElement::Before;
+                if (auto side = generated_pseudo(word))
+                    selector.pseudo = *side == GeneratedPseudo::After ? PseudoElement::After : PseudoElement::Before;
                 else if (pseudo && same_keyword(word, "-webkit-progress-bar"_str))
                     selector.pseudo = PseudoElement::ProgressBar;
                 else if (pseudo && same_keyword(word, "-webkit-progress-value"_str))
@@ -941,6 +949,7 @@ enum class Property {
     Right,
     Bottom,
     Left,
+    Order,
     ZIndex,
     OverflowX,
     OverflowY,
@@ -1119,6 +1128,7 @@ constexpr Keyword<Property> properties[] {
     { "right"_str, P::Right },
     { "bottom"_str, P::Bottom },
     { "left"_str, P::Left },
+    { "order"_str, P::Order },
     { "z-index"_str, P::ZIndex },
     { "overflow-x"_str, P::OverflowX },
     { "overflow-y"_str, P::OverflowY },
@@ -1688,6 +1698,33 @@ auto url(Tokenizer &cursor) -> Option<String> {
         return None();
     return source;
 }
+void fixup_stops(LinearGradient &gradient) {
+    auto &stops = gradient.stops;
+    if (stops.is_empty())
+        return;
+    if (stops[usize()].offset < 0)
+        stops[usize()].offset = 0;
+    if (auto &last = stops[stops.len() - usize(1)]; last.offset < 0)
+        last.offset = 1;
+    usize previous {};
+    for (usize i { 1 }; i < stops.len(); ++i) {
+        if (stops[i].offset < 0)
+            continue;
+        const auto start = stops[previous].offset;
+        stops[i].offset = rstd::cmp::max(stops[i].offset, start);
+        const auto step = (stops[i].offset - start) / Scalar((i - previous).to_primitive());
+        for (auto j = previous + usize(1); j < i; ++j)
+            stops[j].offset = start + step * Scalar((j - previous).to_primitive());
+        previous = i;
+    }
+    const auto end = stops[stops.len() - usize(1)].offset;
+    if (end > 1) {
+        gradient.extent = end;
+        for (auto &stop : stops)
+            stop.offset /= end;
+    }
+}
+
 auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
     LinearGradient gradient;
     auto component = trim(cursor.read_components(",)"_str));
@@ -1719,34 +1756,24 @@ auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
         if (!color)
             return None();
         Scalar offset = -1;
+        bool pixels {};
         if (item.skip_space()) {
             auto position = length(trim(item.read_components(""_str)));
-            if (!position || position->unit != LengthUnit::Percent || position->value < 0 || position->value > 100)
+            if (!position || (position->unit != LengthUnit::Percent && position->unit != LengthUnit::Px) || position->value < 0)
                 return None();
-            offset = position->value / 100;
+            pixels = position->unit == LengthUnit::Px;
+            gradient.needs_size |= pixels;
+            offset = pixels ? position->value : position->value / 100;
         }
-        stops.push({ offset, *color, same_keyword(text, "currentcolor"_str) });
+        stops.push({ offset, *color, same_keyword(text, "currentcolor"_str), pixels });
         if (!cursor.take(','))
             break;
         component = trim(cursor.read_components(",)"_str));
     }
     if (stops.len() < usize(2) || !cursor.take(')') || !cursor.end())
         return None();
-    if (stops[usize()].offset < 0)
-        stops[usize()].offset = 0;
-    if (auto &last = stops[stops.len() - usize(1)]; last.offset < 0)
-        last.offset = 1;
-    usize previous {};
-    for (usize i { 1 }; i < stops.len(); ++i) {
-        if (stops[i].offset < 0)
-            continue;
-        const auto start = stops[previous].offset;
-        stops[i].offset = rstd::cmp::max(stops[i].offset, start);
-        const auto step = (stops[i].offset - start) / Scalar((i - previous).to_primitive());
-        for (auto j = previous + usize(1); j < i; ++j)
-            stops[j].offset = start + step * Scalar((j - previous).to_primitive());
-        previous = i;
-    }
+    if (!gradient.needs_size)
+        fixup_stops(gradient);
     return Some(rstd::move(gradient));
 }
 
@@ -1916,6 +1943,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, positions).is_some();
     case P::Float:
         return lookup(value, float_sides).is_some();
+    case P::Order:
+        return integer(value).is_some();
     case P::ZIndex:
         return same_keyword(value, "auto"_str) || integer(value).is_some();
     case P::OverflowX:
@@ -2482,12 +2511,24 @@ auto transform_list(ref<str> value) -> Option<Transform> {
         } else {
             const bool horizontal = same_keyword(name->as_str(), "translatex"_str);
             const bool vertical = same_keyword(name->as_str(), "translatey"_str);
-            if (!horizontal && !vertical && !same_keyword(name->as_str(), "translate"_str))
+            const bool spatial = same_keyword(name->as_str(), "translate3d"_str);
+            const bool depth = same_keyword(name->as_str(), "translatez"_str);
+            if (!horizontal && !vertical && !spatial && !depth && !same_keyword(name->as_str(), "translate"_str))
                 return None();
-            if (!translate(vertical ? result.y : result.x))
+            if (!depth && !translate(vertical ? result.y : result.x))
                 return None();
-            if (!horizontal && !vertical && cursor.take(',') && !translate(result.y))
+            if (spatial) {
+                if (!cursor.take(',') || !translate(result.y) || !cursor.take(','))
+                    return None();
+            } else if (!horizontal && !vertical && !depth && cursor.take(',') && !translate(result.y)) {
                 return None();
+            }
+            if (spatial || depth) {
+                // The two-dimensional transform can only represent a zero Z translation.
+                const auto z = length(trim(cursor.read_components(")"_str)));
+                if (!z || z->value != 0 || z->unit == LengthUnit::Percent || z->unit == LengthUnit::Auto || z->is_intrinsic())
+                    return None();
+            }
         }
         if (!cursor.take(')'))
             return None();
@@ -3303,10 +3344,95 @@ auto parse_selector_list(ref<str> source) -> Vec<Selector> {
     return {};
 }
 
+auto media_width(Tokenizer &cursor, MediaQuery &query, const Option<String> &feature) -> bool {
+    const auto dimension = [&]() -> Option<Scalar> {
+        const auto value = length(trim(cursor.read_components("<>=)"_str)));
+        if (!value || value->unit == LengthUnit::Percent || value->unit == LengthUnit::Vh ||
+            value->unit == LengthUnit::Vw || value->unit == LengthUnit::Auto || value->is_intrinsic())
+            return None();
+        return Some(Scalar(computed_length(*value, 16, 16).value));
+    };
+    const auto constrain = [&](Scalar value, bool lower, bool strict) {
+        auto &limit = lower ? query.minimum : query.maximum;
+        auto &excluded = lower ? query.exclude_minimum : query.exclude_maximum;
+        if (lower ? value > limit : value < limit) {
+            limit = value;
+            excluded = strict;
+        } else if (value == limit) {
+            excluded |= strict;
+        }
+        query.conditional = true;
+    };
+    const auto comparison = [&]() -> char {
+        for (auto op : { '<', '>', '=' })
+            if (cursor.take(op))
+                return op;
+        return 0;
+    };
+    const auto apply = [&](Scalar value, char op, bool inclusive, bool reversed) {
+        if (op == '=' || (op == '>') != reversed)
+            constrain(value, true, !inclusive);
+        if (op == '=' || (op == '<') != reversed)
+            constrain(value, false, !inclusive);
+    };
+    char left {};
+    if (!feature) {
+        auto value = dimension();
+        left = comparison();
+        if (!value || !left)
+            return false;
+        const bool inclusive = left == '=' || cursor.take('=');
+        cursor.skip_space();
+        auto name = cursor.identifier();
+        if (!name || !same_keyword(name->as_str(), "width"_str))
+            return false;
+        apply(*value, left, inclusive, true);
+        cursor.skip_space();
+        if (cursor.peek() == ')')
+            return true;
+    } else if (cursor.take(':')) {
+        const auto name = feature->as_str();
+        auto value = dimension();
+        if (!value)
+            return false;
+        if (same_keyword(name, "min-width"_str))
+            constrain(*value, true, false);
+        else if (same_keyword(name, "max-width"_str))
+            constrain(*value, false, false);
+        else if (same_keyword(name, "width"_str))
+            apply(*value, '=', true, false);
+        else
+            return false;
+        return true;
+    } else if (!same_keyword(feature->as_str(), "width"_str)) {
+        return false;
+    } else if (cursor.peek() == ')') {
+        constrain(0., true, true);
+        return true;
+    }
+    const auto op = comparison();
+    if (!op || (left && (left != op || left == '=')))
+        return false;
+    const bool inclusive = op == '=' || cursor.take('=');
+    auto value = dimension();
+    if (!value)
+        return false;
+    apply(*value, op, inclusive, false);
+    return true;
+}
+
 auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery> {
     cursor.skip_space();
     if (auto type = cursor.identifier()) {
-        if (!same_keyword(type->as_str(), "all"_str) && !same_keyword(type->as_str(), "screen"_str))
+        const bool negate = same_keyword(type->as_str(), "not"_str);
+        if (negate || same_keyword(type->as_str(), "only"_str)) {
+            cursor.skip_space();
+            type = cursor.identifier();
+            if (!type)
+                return None();
+        }
+        const bool screen = same_keyword(type->as_str(), "all"_str) || same_keyword(type->as_str(), "screen"_str);
+        if (screen == negate)
             return None();
         cursor.skip_space();
         if (cursor.end())
@@ -3322,9 +3448,7 @@ auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery>
         cursor.skip_space();
         const auto feature = cursor.identifier();
         cursor.skip_space();
-        if (!feature)
-            return None();
-        if (same_keyword(feature->as_str(), "prefers-color-scheme"_str)) {
+        if (feature && same_keyword(feature->as_str(), "prefers-color-scheme"_str)) {
             if (cursor.take(':')) {
                 cursor.skip_space();
                 const auto scheme = cursor.identifier();
@@ -3336,21 +3460,8 @@ auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery>
                     return None();
                 cursor.skip_space();
             }
-        } else {
-            if (!cursor.take(':'))
-                return None();
-            const auto dimension = length(trim(cursor.read_components(")"_str)));
-            if (!dimension || dimension->unit == LengthUnit::Percent || dimension->unit == LengthUnit::Vh ||
-                dimension->unit == LengthUnit::Vw)
-                return None();
-            const auto limit = computed_length(*dimension, 16, 16).value;
-            if (same_keyword(feature->as_str(), "max-width"_str))
-                query.maximum = rstd::cmp::min(query.maximum, limit);
-            else if (same_keyword(feature->as_str(), "min-width"_str))
-                query.minimum = rstd::cmp::max(query.minimum, limit);
-            else
-                return None();
-            query.conditional = true;
+        } else if (!media_width(cursor, query, feature)) {
+            return None();
         }
         if (!cursor.take(')'))
             return None();
@@ -3718,6 +3829,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::Left:
         style.inset.left = other.inset.left;
+        break;
+    case P::Order:
+        style.order = other.order;
         break;
     case P::ZIndex:
         style.z_index = other.z_index;
@@ -4108,6 +4222,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::Left:
         style.inset.left = dimension();
+        break;
+    case P::Order:
+        style.order = integer(value).unwrap();
         break;
     case P::ZIndex:
         style.z_auto = same_keyword(value, "auto"_str);
@@ -5487,16 +5604,16 @@ struct StyleCache::State {
     }
 
     auto generated(Option<Box<Winners>> &winners, NodeId host, bool after) -> Option<Box<GeneratedText>> {
-        if (!winners || !(**winners).element[unsigned(P::Content)].declaration)
+        if (!winners)
             return None();
         auto &parent = styles[usize(host)];
         ComputedStyle box;
         LineHeight metadata;
         Vec<Variable> variables;
         auto content = compute(**winners, box, metadata, parent, flags[usize(host)].line, host, variables);
-        if (!content || box.display == Display::None)
-            return None();
-        if (box.floating != FloatSide::None && !out_of_flow(box.position)) {
+        // CSSOM can read a pseudo-element even when it generates no layout fragments.
+        bool participates = content && box.display != Display::None;
+        if (participates && box.floating != FloatSide::None && !out_of_flow(box.position)) {
             if (content->is_empty())
                 (after ? parent.after_float : parent.before_float) = Some(Box<GeneratedFloat>::make(GeneratedFloat {
                     box.floating,
@@ -5505,18 +5622,21 @@ struct StyleCache::State {
                     box.padding,
                     box.margin,
                     box.border_box }));
-            return None();
+            participates = false;
+        } else if (participates && (box.atomic_inline() || out_of_flow(box.position))) {
+            participates = content->is_empty();
+        } else if (participates) {
+            if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both &&
+                trim(content->as_str())->is_empty() && (content->is_empty() || box.white_space == WhiteSpace::Normal || box.white_space == WhiteSpace::NoWrap))
+                parent.clears_floats_after = true;
+            participates = !content->is_empty() && box.display == Display::Inline;
         }
-        if (content->is_empty() && (box.atomic_inline() || out_of_flow(box.position)))
-            return Some(Box<GeneratedText>::make(GeneratedText { {}, rstd::move(box) }));
-        if (out_of_flow(box.position))
-            return None();
-        if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both &&
-            trim(content->as_str())->is_empty() && (content->is_empty() || box.white_space == WhiteSpace::Normal || box.white_space == WhiteSpace::NoWrap))
-            parent.clears_floats_after = true;
-        if (content->is_empty() || box.display != Display::Inline)
-            return None();
-        return Some(Box<GeneratedText>::make(GeneratedText { rstd::move(*content), rstd::move(box) }));
+        const bool specified = content.is_some();
+        return Some(Box<GeneratedText>::make(GeneratedText {
+            rstd::move(content).unwrap_or(String {}),
+            rstd::move(box),
+            specified,
+            participates }));
     }
 
     using HintCache = rstd::collections::HashMap<String, Vec<Declaration>>;
@@ -6072,7 +6192,74 @@ auto ComputedStyle::svg_presentation(bool root) const -> String {
     return declarations;
 }
 
+namespace {
+auto keyword(const auto &table, auto value) -> String {
+    for (const auto &entry : table)
+        if (entry.value == value)
+            return String::make(entry.name);
+    return {};
+}
+} // namespace
+
+auto LinearGradient::resolve(Size size) const -> LinearGradient {
+    const auto line = f64(direction.x).abs().to_primitive() * size.width + f64(direction.y).abs().to_primitive() * size.height;
+    LinearGradient result;
+    result.direction = direction;
+    result.stops.reserve(stops.len());
+    for (auto stop : stops) {
+        if (stop.pixels) {
+            stop.offset = line > 0 ? stop.offset / line : 0.;
+            stop.pixels = false;
+        }
+        result.stops.push(rstd::move(stop));
+    }
+    fixup_stops(result);
+    return result;
+}
+
+auto parse_generated_pseudo(ref<str> source) -> Option<GeneratedPseudo> {
+    Tokenizer cursor { source };
+    if (!cursor.take(':'))
+        return None();
+    cursor.take(':');
+    const auto name = cursor.identifier();
+    if (!name || !cursor.end())
+        return None();
+    return generated_pseudo(name->as_str());
+}
+
+auto ComputedStyle::pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing) const -> String {
+    const auto &pseudo = side == GeneratedPseudo::After ? after : before;
+    if (name == "content"_str) {
+        if (!pseudo || !(*pseudo)->has_content)
+            return String::make("none"_str);
+        String result;
+        serialize_quoted(result, (*pseudo)->text.as_str());
+        return result;
+    }
+    const auto *box = pseudo ? &(*pseudo)->style : nullptr;
+    if (!box) {
+        if (auto p = lookup(name, properties); p && inherited(*p))
+            return property_value(name);
+        if (name == "display"_str && (is_grid() || is_flex()))
+            return String::make("block"_str);
+        return ComputedStyle {}.property_value(name);
+    }
+    if (name == "display"_str && (is_flex() || is_grid() || out_of_flow(box->position) || box->floating != FloatSide::None))
+        return keyword(displays, box->blockified());
+    if (containing && (*pseudo)->has_content && box->display != Display::None &&
+        (name == "width"_str || name == "height"_str)) {
+        const bool horizontal = name == "width"_str;
+        const auto &size = horizontal ? box->width : box->height;
+        if (size.unit == LengthUnit::Percent)
+            return rstd::format("{}px", size.used(horizontal ? containing->width : containing->height, box->font_size));
+    }
+    return box->property_value(name);
+}
+
 auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) const -> String {
+    if (name == "content"_str)
+        return String::make("normal"_str);
     if (name->starts_with("grid-"_str)) {
         struct Edge {
             int number;
@@ -6104,12 +6291,6 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
                                        });
         }
     }
-    auto keyword = [](const auto &table, auto value) -> String {
-        for (const auto &entry : table)
-            if (entry.value == value)
-                return String::make(entry.name);
-        return {};
-    };
     const auto keywords = [&](const auto &table, const auto &values, auto initial) {
         if (values.is_empty())
             return keyword(table, initial);
@@ -6293,6 +6474,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return rstd::format("{}", font_weight);
     if (name == "opacity"_str)
         return rstd::format("{}", opacity);
+    if (name == "order"_str)
+        return rstd::format("{}", order);
     if (name == "z-index"_str)
         return z_auto ? String::make("auto"_str) : rstd::format("{}", z_index);
     auto serialize_color = [](Color c) -> String {

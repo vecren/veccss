@@ -217,9 +217,13 @@ struct LinearGradient {
         Scalar offset;
         Color color;
         bool current {};
+        bool pixels {};
     };
     Point direction { 0, 1 };
     Vec<Stop> stops;
+    bool needs_size {};
+    Scalar extent { 1 };
+    auto resolve(Size size) const -> LinearGradient;
 };
 enum class BackgroundOrigin { BorderBox,
                               PaddingBox,
@@ -295,6 +299,9 @@ struct GridStyle {
     GridLineList row_lines, column_lines;
     GridTrack auto_rows;
 };
+enum class GeneratedPseudo { Before,
+                             After };
+auto parse_generated_pseudo(ref<str> source) -> Option<GeneratedPseudo>;
 struct GeneratedText;
 struct GeneratedFloat {
     FloatSide side;
@@ -311,6 +318,7 @@ struct SvgPaint {
 };
 struct ComputedStyle {
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
+    auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
     auto translation(Size box) const -> Point {
         return { translate_x.used(box.width, font_size), translate_y.used(box.height, font_size) };
     }
@@ -343,6 +351,7 @@ struct ComputedStyle {
     ClearSide clear { ClearSide::None };
     bool clears_floats_after {};
     Edges inset { { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto } };
+    int order {};
     int z_index {};
     bool z_auto { true };
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
@@ -436,7 +445,8 @@ struct ComputedStyle {
 struct GeneratedText {
     String text;
     ComputedStyle style;
-    auto is_box() const -> bool { return style.atomic_inline() || out_of_flow(style.position); }
+    bool has_content { true }, participates { true };
+    auto is_box() const -> bool { return participates && (style.atomic_inline() || out_of_flow(style.position)); }
 };
 
 template <class F>
@@ -472,11 +482,13 @@ struct MediaQuery {
     Scalar minimum {}, maximum { 16'777'216 };
     bool conditional {};
     bool light { true }, dark { true };
+    bool exclude_minimum {}, exclude_maximum {};
 
     static auto parse(ref<str> source) -> Option<MediaQuery>;
     auto matches(Option<Scalar> width, PreferredColorScheme scheme = PreferredColorScheme::Light) const -> bool {
         return (scheme == PreferredColorScheme::Light ? light : dark) &&
-               (!conditional || (width && *width >= minimum && *width <= maximum));
+               (!conditional || (width && (exclude_minimum ? *width > minimum : *width >= minimum) &&
+                                 (exclude_maximum ? *width < maximum : *width <= maximum)));
     }
 };
 

@@ -623,7 +623,7 @@ struct Paragraph {
 
     void generated(const Option<Box<GeneratedText>> &content, Link link,
                    Scalar width, Option<Scalar> height, Option<usize> container = {}) {
-        if (!content)
+        if (!content || !(*content)->participates)
             return;
         const auto &style = (*content)->style;
         if ((*content)->is_box()) {
@@ -965,7 +965,8 @@ class DocumentLayout {
 
     void defer_positioned(PositionedChild child) {
         // The containing block resolves geometry later, but the stacking parent is known now.
-        child.paint_group = paint_group(child.id, child.generated);
+        if (!child.paint_group)
+            child.paint_group = paint_group(child.id, child.generated);
         positioned_.push(rstd::move(child));
     }
 
@@ -980,6 +981,8 @@ class DocumentLayout {
             area.width += parent.scroll_width - port.width;
             area.height += parent.scroll_height - port.height;
         }
+        if (scroller)
+            port = result_.boxes_[*scroller].geometry().content_box();
         const auto bounds = box.visual_bounds();
         const auto margin = resolve_edges(format.margin, parent.content_size.width, format.font_size);
         const auto &inset = format.inset;
@@ -1236,7 +1239,7 @@ class DocumentLayout {
     void finish_block(FragmentMark start, FragmentMark end, const BlockFlow &flow, BoxEdges border, BoxEdges padding) {
         const auto &box = result_.boxes_[start.boxes];
         const auto &format = style(box.id);
-        if (format.overflow_y != Overflow::Visible || format.overflow_x != Overflow::Visible)
+        if (result_.is_scroll_container(box.id, format))
             apply_overflow(box.id, inset(box.bounds, border), flow.begin, end, flow.height + padding.vertical());
         apply_transform(start, end, format, box.bounds);
     }
@@ -1334,7 +1337,7 @@ class DocumentLayout {
     void background_images(const ComputedStyle &style, F visit) const {
         for (auto i = style.background_images.len(); i != usize();) {
             const auto &image = style.background_images[--i];
-            if (image.gradient || (image.has_url() && (options_.image_size || options_.image_without_natural_size)))
+            if (image.gradient || (image.has_url() && (options_.image_size || options_.image_sizing || options_.image_without_natural_size)))
                 visit(i, image);
         }
     }
@@ -1351,13 +1354,27 @@ class DocumentLayout {
         });
     }
 
+    auto image_sizing(ref<str> source) -> ImageSizing {
+        if (options_.image_sizing)
+            return (**options_.image_sizing)(source);
+        if (options_.image_without_natural_size && (**options_.image_without_natural_size)(source))
+            return ImageSizing::DefaultObject;
+        return ImageSizing::Natural;
+    }
+
     void position_layer(Layout::Draw &draw, const BackgroundLayer &layer, ref<str> source, Rect area, Scalar font) {
         draw.tile = {};
-        const bool automatic = draw.gradient || (options_.image_without_natural_size &&
-                                                 (**options_.image_without_natural_size)(source));
-        const auto natural = automatic ? None<Size>() : intrinsic_size(source);
-        if (automatic || natural)
-            draw.tile = image_tile(area, natural, layer.size.fit, layer.position, font, layer.size);
+        const auto sizing = draw.gradient ? ImageSizing::DefaultObject : image_sizing(source);
+        const auto natural = sizing == ImageSizing::DefaultObject ? None<Size>() : intrinsic_size(source);
+        if (sizing == ImageSizing::DefaultObject || natural) {
+            auto fit = layer.size.fit;
+            if (sizing == ImageSizing::RatioOnly && fit == ObjectFit::None &&
+                layer.size.width.unit == LengthUnit::Auto && layer.size.height.unit == LengthUnit::Auto)
+                fit = ObjectFit::Contain;
+            draw.tile = image_tile(area, natural, fit, layer.position, font, layer.size);
+            if (draw.gradient && (*draw.gradient)->needs_size)
+                draw.gradient = Some(rstd::sync::Arc<LinearGradient>::make((*draw.gradient)->resolve({ draw.tile.width, draw.tile.height })));
+        }
         draw.tile.x += area.x - draw.bounds.x;
         draw.tile.y += area.y - draw.bounds.y;
     }
@@ -2260,6 +2277,23 @@ class DocumentLayout {
     auto block(NodeId id, Point origin, Scalar width, Link link, Index depth, int list_number = 1,
                Placement placement = {}, BlockFlow *deferred = nullptr) -> Result<Scalar, Error>;
 
+    auto ordered_children(NodeId id, Vec<NodeId> &buffer) const -> slice<NodeId> {
+        auto children = document_.layout_children(id);
+        const auto order = [&](NodeId child) {
+            const auto &format = style(child);
+            return i32(out_of_flow(format.position) ? 0 : format.order);
+        };
+        for (usize i { 1 }; i < children.len(); ++i) {
+            if (order(children[i]) >= order(children[i - usize(1)]))
+                continue;
+            buffer.reserve(children.len());
+            for (auto child : children)
+                buffer.push(NodeId(child));
+            rstd::slice_::sort_by_key(buffer.as_mut_slice().as_mut_ref(), order);
+            return buffer.as_slice();
+        }
+        return children;
+    }
     auto flex(NodeId id, Point origin, Scalar width, Option<Scalar> height, SizeLimits limits, Link link, Index depth) -> Result<Scalar, Error>;
     struct GridLayout {
         grid::Placement placement;
@@ -2539,6 +2573,8 @@ class DocumentLayout {
                 auto placed = block(child, origin, width, item.link, item.depth, list_number, placement);
                 if (!placed)
                     return Err(placed.unwrap_err());
+                if (!paint_start)
+                    paint_start = Some(FragmentMark(first));
                 const auto extent = result_.boxes_[first.boxes].bounds.width + margin.horizontal();
                 const auto position = floats.place(child_style.floating == FloatSide::Left, { origin.x, max(y, clearance) }, width, extent, *placed);
                 translate(first, mark(), { position.x - origin.x + item.shift.x, position.y - origin.y + item.shift.y });
@@ -2636,6 +2672,13 @@ class DocumentLayout {
     auto layout_document(Scalar width) -> Result<Layout, Error> {
         if (!valid_extent(width) || !valid_extent(options_.viewport_height) || styles_.len() != document_.nodes().len())
             return Err(Error::InvalidInput);
+        const auto overflow = options_.viewport_overflow;
+        if (overflow != no_node) {
+            if (usize(overflow) >= styles_.len())
+                return Err(Error::InvalidInput);
+            result_.viewport_overflow_ = overflow;
+            result_.viewport_overflow_y_ = style(overflow).overflow_y;
+        }
         const auto canvas = options_.canvas_background;
         if (canvas != no_node) {
             if (usize(canvas) >= styles_.len())
@@ -2803,7 +2846,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     content_width = horizontal_limits.clamp(content_width);
     if (format.is_table())
         content_width = table_data.assign_columns(max(content_width, table_data.minimum(horizontal)));
-    const bool isolated = format.overflow_x != Overflow::Visible || format.overflow_y != Overflow::Visible ||
+    const bool isolated = result_.is_scroll_container(id, format) ||
                           format.display == Display::TableCell || format.atomic_inline() || node.parent == document_.root();
     const bool avoid_floats = isolated || format.is_flex() || format.is_grid() || format.is_table() || node.is_replaced();
     Scalar alignment_width = available;
@@ -3191,19 +3234,21 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
         const bool has_top = offset.top.unit != LengthUnit::Auto;
         const bool has_bottom = offset.bottom.unit != LengthUnit::Auto;
         Placement placement { .containing_height = Some(Scalar(containing.height)), .external_margins = true, .paint_group = child.paint_group };
+        if (format.height.unit == LengthUnit::Auto && has_top && has_bottom && !format.is_table())
+            placement.outer_height = Some(max(0., containing.height - top - bottom));
+        const bool transfer = format.aspect_ratio && !format.is_table() &&
+                              (placement.outer_height || (format.height.unit != LengthUnit::Auto && !format.height.is_intrinsic()));
         if (format.width.unit == LengthUnit::Auto && (child.generated || !document_.node(child.id).is_replaced())) {
             const auto available = max(0., containing.width - left - right);
             if (has_left && has_right && !format.is_table())
                 placement.outer_width = Some(Scalar(available));
-            else if (!child.generated) {
+            else if (!child.generated && !transfer) {
                 auto preferred = fit_content_width(child.id, containing.width, child.depth, placement.containing_height, available);
                 if (!preferred)
                     return Err(preferred.unwrap_err());
                 placement.outer_width = Some(preferred.unwrap());
             }
         }
-        if (format.height.unit == LengthUnit::Auto && has_top && has_bottom && !format.is_table())
-            placement.outer_height = Some(max(0., containing.height - top - bottom));
         const auto start = mark();
         const auto margin = resolve_edges(format.margin, containing.width, format.font_size);
         Size extent;
@@ -3377,17 +3422,35 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     }
     auto &measurement = probe ? **probe : *this;
     Vec<FlexItem> items;
-    Vec<NodeId> positioned;
+    struct Pending {
+        usize before_item;
+        PositionedChild child;
+    };
+    Vec<Pending> positioned;
+    auto pseudo = [&](const Option<Box<GeneratedText>> &content) {
+        if (content && (*content)->is_box() && out_of_flow((*content)->style.position))
+            positioned.push({ items.len(), { no_node, {}, link, depth + 1, {}, {}, &(*content)->style } });
+    };
+    // Reserve stacking order alongside real items. Static positions need the final cross size.
+    usize next_positioned {};
+    auto before_item = [&](usize index) {
+        while (next_positioned < positioned.len() && positioned[next_positioned].before_item == index) {
+            auto &child = positioned[next_positioned++].child;
+            child.paint_group = paint_group(child.id, child.generated);
+        }
+    };
+    pseudo(container.before);
     Scalar occupied {};
     bool minimum_can_grow {};
-    for (auto child : document_.layout_children(id)) {
+    Vec<NodeId> ordered;
+    for (auto child : ordered_children(id, ordered)) {
         const auto &node = document_.node(child);
         const auto &format = style(child);
         switch (item_kind(node, format)) {
         case ItemKind::Skip:
             continue;
         case ItemKind::Positioned:
-            positioned.push(NodeId(child));
+            positioned.push({ items.len(), { child, {}, link, depth + 1 } });
             continue;
         case ItemKind::Item:
             break;
@@ -3445,6 +3508,8 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
                 placement.outer_width = Some(Scalar(width));
             if (definite)
                 placement.outer_height = Some(item.limits.clamp(item.basis) + item.extras);
+            if (!probe)
+                before_item(items.len());
             item.begin = measurement.mark();
             auto measured = measurement.block(child, {}, width, link, depth + 1, 1, placement, &item.flow);
             if (!measured)
@@ -3453,6 +3518,13 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             item.cross = measurement.result_.boxes_[item.begin.boxes].bounds.width + margin.horizontal();
             if (!definite)
                 item.basis = max(0., *measured - item.extras);
+            if (!node.is_replaced() && format.min_height.unit == LengthUnit::Auto && format.overflow_y == Overflow::Visible) {
+                auto cap = item.limits.upper;
+                if (format.height.unit != LengthUnit::Auto && !format.height.is_intrinsic() &&
+                    (height || format.height.unit != LengthUnit::Percent))
+                    cap = min(cap, content_size(format.height, height.unwrap_or(0.), format.font_size, vertical, format.border_box));
+                item.limits.lower = min(cap, item.flow.height);
+            }
         }
         if (!valid_extent(item.basis))
             return Err(Error::Limit);
@@ -3473,10 +3545,12 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         occupied += item.target + item.extras + (items.is_empty() ? 0. : main_gap);
         items.push(rstd::move(item));
     }
+    pseudo(container.after);
     auto place_absolute = [&](Scalar natural_height) {
         // The flex container supplies the static position, even when another box establishes the containing block.
-        for (auto child : positioned) {
-            const auto &self = style(child).flex.align_self;
+        for (auto &pending : positioned) {
+            auto &child = pending.child;
+            const auto &self = (child.generated ? *child.generated : style(child.id)).flex.align_self;
             const auto alignment = self ? *self : flex.align;
             auto a = spacing(flex.justify, 1, usize(1)).offset;
             auto b = spacing(alignment, 1, usize(1)).offset;
@@ -3485,8 +3559,9 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             if (reverse_cross)
                 b = 1 - b;
             const Point fraction = row ? Point { a, b } : Point { b, a };
-            const Point anchor { origin.x + width * fraction.x, origin.y + height.unwrap_or(natural_height) * fraction.y };
-            defer_positioned({ child, anchor, link, depth + 1, fraction });
+            child.alignment = fraction;
+            child.anchor = { origin.x + width * fraction.x, origin.y + height.unwrap_or(natural_height) * fraction.y };
+            defer_positioned(rstd::move(child));
         }
         return Ok(Scalar(natural_height));
     };
@@ -3534,6 +3609,8 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         for (auto i = current.first; i < current.end; ++i) {
             auto &item = items[i];
             if (row) {
+                if (!probe)
+                    before_item(i);
                 item.begin = measurement.mark();
                 auto &placement = item.placement;
                 placement.outer_width = Some(item.target + item.extras);
@@ -3594,6 +3671,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             const auto cross_pos = (reverse_cross ? cross_size - cross - used_cross : cross) + align;
             const auto main_pos = reverse_main ? main - offset - item.target - item.extras : offset;
             if (probe) {
+                before_item(i);
                 auto placement = item.placement;
                 if (!row && (height || item.definite))
                     placement.outer_height = Some(item.target + item.extras);
@@ -3642,7 +3720,8 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
     const grid::TrackList row_list(container.grid.rows.as_slice(), container.grid.row_repeat, container.grid.row_lines, row_gap, height, resolve);
     grid::Placement placement(row_list.count(), column_list.count());
     Vec<NodeId> positioned;
-    for (auto child : document_.layout_children(id)) {
+    Vec<NodeId> ordered;
+    for (auto child : ordered_children(id, ordered)) {
         const auto kind = item_kind(document_.node(child), style(child));
         if (kind == ItemKind::Positioned)
             positioned.push(NodeId(child));
@@ -4554,8 +4633,7 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
             (position == BoxPosition::Fixed || ancestor.position == BoxPosition::Static))
             continue;
         position = ancestor.position;
-        if (document.layout_parent(id) == document.root() ||
-            (ancestor.overflow_x == Overflow::Visible && ancestor.overflow_y == Overflow::Visible))
+        if (document.layout_parent(id) == document.root() || !is_scroll_container(id, ancestor))
             continue;
         const auto box = geometry(id);
         if (!box || box->scale == 0)
@@ -4996,8 +5074,9 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
                                     cx = 2 * visible.x + visible.width - cx;
                                     cy = 2 * visible.y + visible.height - cy;
                                 }
+                                const auto end = extent * (2 * gradient.extent - 1);
                                 paint.gradient = Some(LinearGradientPaint { { cx - dx * extent, cy - dy * extent },
-                                                                            { cx + dx * extent, cy + dy * extent },
+                                                                            { cx + dx * end, cy + dy * end },
                                                                             gradient.stops.as_slice(),
                                                                             draw.color });
                             }

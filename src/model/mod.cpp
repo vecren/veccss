@@ -1412,20 +1412,19 @@ void Document::set_form_associated(NodeId id, bool associated) {
     hover_path_.clear();
 }
 
-namespace {
-auto first_with_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
+auto Document::element_by_id(NodeId root, ref<str> name, bool include_root) const -> NodeId {
     if (name->is_empty())
         return no_node;
-    auto cursor = tree.subtree(root);
-    while (auto candidate = cursor.next()) {
-        if (tree.unqualified_attribute(*candidate, "id"_str).unwrap_or(""_str) == name)
+    auto cursor = subtree(root);
+    while (auto candidate = cursor.next())
+        if ((include_root || *candidate != root) && unqualified_attribute(*candidate, "id"_str).unwrap_or(""_str) == name)
             return *candidate;
-    }
     return no_node;
 }
 
+namespace {
 auto form_by_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
-    const auto id = first_with_id(tree, root, name);
+    const auto id = tree.element_by_id(root, name, true);
     return id != no_node && tree.node(id).is_html() && tree.node(id).name.as_str() == "form"_str ? id : no_node;
 }
 
@@ -1454,7 +1453,7 @@ auto Document::label_control(NodeId id) const -> NodeId {
                name == "meter"_str || name == "output"_str || name == "progress"_str;
     };
     if (auto name = unqualified_attribute(id, "for"_str)) {
-        const auto target = first_with_id(*this, tree_root(id), *name);
+        const auto target = element_by_id(tree_root(id), *name, true);
         return labelable(target) ? target : no_node;
     }
     auto cursor = subtree(id);

@@ -309,6 +309,7 @@ class Document {
     auto names_equal(NodeId id, ref<str> a, ref<str> b) const -> bool;
     auto matches_name(NodeId id, ref<str> name) const -> bool;
     auto tag_name(NodeId id) const -> String;
+    auto element_by_id(NodeId root, ref<str> name, bool include_root = false) const -> NodeId;
     auto elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> namespace_uri = {}) const -> Vec<NodeId>;
     auto elements_by_class(NodeId root, ref<str> names) const -> Vec<NodeId>;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;

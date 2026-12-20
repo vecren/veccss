@@ -2207,31 +2207,41 @@ auto HtmlDocument::tab_index(NodeId id) const -> Option<int> {
     return None();
 }
 
-auto HtmlDocument::canvas_background(slice<ComputedStyle> styles) const -> NodeId {
+auto HtmlDocument::viewport_style(slice<ComputedStyle> styles) const -> ViewportStyle {
+    ViewportStyle result;
     if (styles.len() != tree.nodes().len())
-        return no_node;
-    const auto has_background = [&](NodeId id) {
-        const auto &style = styles[usize(id)];
+        return result;
+    const auto has_background = [](const ComputedStyle &style) {
         return style.background.alpha || style.has_background_image();
     };
     for (auto id : tree.node(tree.root()).children) {
         const auto &root = tree.node(id);
-        if (!root.is_html() || root.name.as_str() != "html"_str)
+        if (root.kind != NodeKind::Element)
             continue;
-        if (styles[usize(id)].display == Display::None)
-            return no_node;
-        if (has_background(id))
-            return id;
-        if (styles[usize(id)].contained)
-            return no_node;
-        for (auto child : root.children)
-            if (tree.node(child).is_html() && tree.node(child).name.as_str() == "body"_str) {
-                const auto &body = styles[usize(child)];
-                return body.display != Display::None && !body.contained && has_background(child) ? child : no_node;
+        const auto &style = styles[usize(id)];
+        if (style.display == Display::None)
+            break;
+        result.overflow = id;
+        if (has_background(style))
+            result.background = id;
+        if (!root.is_html() || root.name.as_str() != "html"_str || style.contained)
+            break;
+        for (auto child : root.children) {
+            const auto &node = tree.node(child);
+            if (!node.is_html() || node.name.as_str() != "body"_str)
+                continue;
+            const auto &body = styles[usize(child)];
+            if (body.display != Display::None && !body.contained) {
+                if (result.background == no_node && has_background(body))
+                    result.background = child;
+                if (style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible)
+                    result.overflow = child;
             }
+            break;
+        }
         break;
     }
-    return no_node;
+    return result;
 }
 
 auto HtmlDocument::create_element(ref<str> name, NodeId document, Namespace ns, bool preserve_case) -> NodeId {
@@ -2712,7 +2722,8 @@ auto serialized_element_name(const Node &node) -> ref<str> {
 }
 
 auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
-               bool serializable_roots = false, slice<NodeId> shadow_roots = {}, slice<ComputedStyle> svg_styles = {}) -> String {
+               bool serializable_roots = false, slice<NodeId> shadow_roots = {}, slice<ComputedStyle> svg_styles = {},
+               slice<NodeId> definitions = {}, bool definition = false) -> String {
     String out;
     struct Frame {
         NodeId id;
@@ -2772,7 +2783,7 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
             String presentation;
             const bool svg = item.ns == Namespace::Svg && usize(child) < svg_styles.len();
             if (svg)
-                presentation = svg_styles[usize(child)].svg_presentation(child == id);
+                presentation = svg_styles[usize(child)].svg_presentation(child == id && !definition);
             const bool path = svg && item.name.as_str() == "path"_str;
             if (path && !svg_styles[usize(child)].svg_path.is_empty()) {
                 out.push_str(" d=\""_str);
@@ -2815,6 +2826,12 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
             visit(children[frame.index++]);
             continue;
         }
+        if (frame.id == id && !definitions.is_empty()) {
+            out.push_str("<defs>"_str);
+            for (auto target : definitions)
+                out.push_str(serialize(tree, target, scripting, true, false, {}, svg_styles, {}, true).as_str());
+            out.push_str("</defs>"_str);
+        }
         if (outer || frame.id != id) {
             out.push_str("</"_str);
             out.push_str(node.host != no_node ? "template"_str : serialized_element_name(node));
@@ -2830,8 +2847,50 @@ auto HtmlDocument::inner_html(NodeId id, bool serializable_roots, slice<NodeId> 
     return serialize(tree, id, scripting, false, serializable_roots, shadow_roots);
 }
 auto HtmlDocument::outer_html(NodeId id) const -> String { return serialize(tree, id, scripting, true); }
+namespace {
+auto svg_use_fragment(const Document &tree, NodeId id) -> Option<ref<str>> {
+    const auto &node = tree.node(id);
+    if (node.ns != Namespace::Svg || node.name.as_str() != "use"_str)
+        return None();
+    auto href = tree.unqualified_attribute(id, "href"_str);
+    if (!href)
+        href = tree.attribute(id, "xlink:href"_str);
+    return href ? (*href)->strip_prefix("#"_str) : None<ref<str>>();
+}
+} // namespace
+
+auto HtmlDocument::svg_revision(NodeId id, const StyleCache &styles) const -> rstd::uint64_t {
+    // The first matching ID can change even when the referencing subtree did not.
+    auto cursor = tree.subtree(id);
+    while (auto node = cursor.next())
+        if (svg_use_fragment(tree, *node))
+            return styles.subtree_revision(tree.tree_root(id));
+    return styles.subtree_revision(id);
+}
+
 auto HtmlDocument::svg_markup(NodeId id, slice<ComputedStyle> styles) const -> String {
-    return serialize(tree, id, scripting, true, false, {}, styles);
+    Vec<NodeId> definitions;
+    for (usize i {}; i <= definitions.len(); ++i) {
+        auto cursor = tree.subtree(i == usize() ? id : definitions[i - usize(1)]);
+        while (auto node = cursor.next()) {
+            auto fragment = svg_use_fragment(tree, *node);
+            if (!fragment)
+                continue;
+            const auto target = tree.element_by_id(tree.tree_root(id), *fragment);
+            if (target == no_node || tree.node(target).ns != Namespace::Svg ||
+                tree.host_including_contains(id, target) || tree.host_including_contains(target, id))
+                continue;
+            bool covered = false;
+            for (auto existing : definitions)
+                if (tree.host_including_contains(existing, target)) {
+                    covered = true;
+                    break;
+                }
+            if (!covered)
+                definitions.push(NodeId(target));
+        }
+    }
+    return serialize(tree, id, scripting, true, false, {}, styles, definitions.as_slice());
 }
 
 auto parse(ref<str> input, ParseOptions options) -> Result<HtmlDocument, Error> {
