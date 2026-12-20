@@ -31,7 +31,8 @@ enum class LengthUnit { Px,
                         Vh,
                         Percent,
                         Auto,
-                        MaxContent };
+                        MaxContent,
+                        FitContent };
 enum class BoxPosition { Static,
                          Relative,
                          Absolute,
@@ -157,6 +158,7 @@ struct Length {
     }
     auto clone() const -> Length { return *this; }
     constexpr auto is_simple() const -> bool { return !calculated_ && offset_ == 0; }
+    constexpr auto is_intrinsic() const -> bool { return unit == LengthUnit::MaxContent || unit == LengthUnit::FitContent; }
     constexpr auto operator==(const Length &other) const -> bool {
         return unit == other.unit && value == other.value && calculated_ == other.calculated_ &&
                (calculated_ ? same_expression(other) : offset_ == other.offset_);
@@ -174,6 +176,7 @@ struct Length {
         case LengthUnit::Vw:
         case LengthUnit::Vh:
         case LengthUnit::MaxContent:
+        case LengthUnit::FitContent:
         case LengthUnit::Auto:
             return automatic;
         }

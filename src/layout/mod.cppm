@@ -13,6 +13,7 @@ struct TextStyle {
     bool italic {}, underline {}, strike {};
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     slice<String> font_fallbacks;
+    Scalar line_height {};
     auto operator==(const TextStyle &) const -> bool = default;
 };
 struct TextSpan {

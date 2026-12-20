@@ -1708,6 +1708,14 @@ auto decorations(ref<str> value) -> Option<Decorations> {
     return any ? Some(result) : None<Decorations>();
 }
 
+auto intrinsic_width(ref<str> value) -> Option<Length> {
+    if (same_keyword(value, "max-content"_str))
+        return Some(Length { 0, LengthUnit::MaxContent });
+    if (same_keyword(value, "fit-content"_str))
+        return Some(Length { 0, LengthUnit::FitContent });
+    return {};
+}
+
 auto valid(Property property, ref<str> value) -> bool {
     if (value->is_empty())
         return false;
@@ -1847,7 +1855,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::PaddingRight:
     case P::PaddingBottom:
     case P::PaddingLeft: {
-        if (property == P::Width && same_keyword(value, "max-content"_str))
+        if (property == P::Width && intrinsic_width(value))
             return true;
         if (property == P::FlexBasis && same_keyword(value, "content"_str))
             return true;
@@ -3687,7 +3695,10 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.border_radius = dimension();
         break;
     case P::Width:
-        style.width = same_keyword(value, "max-content"_str) ? Length { 0, LengthUnit::MaxContent } : dimension();
+        if (auto intrinsic = intrinsic_width(value))
+            style.width = *intrinsic;
+        else
+            style.width = dimension();
         break;
     case P::Height:
         style.height = dimension();
@@ -5540,6 +5551,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(flex_directions, flex.direction);
     if (name == "font-size"_str)
         return rstd::format("{}px", font_size);
+    if (name == "line-height"_str)
+        return normal_line_height ? String::make("normal"_str) : rstd::format("{}px", line_height);
     if (name == "font-family"_str) {
         String result;
         auto append = [&](ref<str> family) {
