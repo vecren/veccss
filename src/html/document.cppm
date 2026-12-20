@@ -102,7 +102,7 @@ struct MergedAttributes {
     usize first;
 };
 
-// The document must be fresh and outlive the parser. A pause exposes a closed script.
+// The document must outlive the parser. A pause exposes a closed script.
 // An inserted script may write again. Returning false queues it for the next advance.
 class DocumentParser {
     struct State;
@@ -110,7 +110,12 @@ class DocumentParser {
 
   public:
     DocumentParser(HtmlDocument &document, String input, ParseOptions options = {});
+    // A script-created stream starts writable on a document whose children have been removed.
+    explicit DocumentParser(HtmlDocument &document);
     ~DocumentParser();
+    auto stream_open() const -> bool;
+    void close_stream();
+    auto blocked() const -> bool;
     auto advance() -> Result<NodeId, Error>;
     void observe(NodeId target, ParserObservation direct, ParserObservation subtree);
     auto take_mutations() -> Vec<ParserMutation>;

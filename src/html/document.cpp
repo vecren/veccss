@@ -14,17 +14,19 @@ using detail::TokenKind;
 
 constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 };
 constexpr auto default_css = R"css(
-html { font-family:serif; }
+html { font-family:"Times New Roman"; }
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
 head, title, style, script, meta, base, link, frame, param, template { display:none; }
-input, textarea, select, button { display:block; font-family:sans-serif; background:white; color:black; border:1px solid #999; padding:2px; }
+input, textarea, select, button { display:inline-block; font:13.333333px Arial; background:white; color:black; border:1px solid #767676; text-align:start; text-indent:0; }
+input { border:2px inset #767676; padding:1px 2px; }
 input[type=hidden], [hidden] { display:none; }
-input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; padding:0; }
-input[type=radio] { border-radius:50%; }
-select, button { box-sizing:border-box; }
-button { background:#eee; padding:2px 6px; text-align:center; }
+input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; border:1px solid #767676; padding:0; }
+input[type=checkbox] { margin:3px 3px 3px 4px; }
+input[type=radio] { border-radius:50%; margin:3px 3px 0 5px; }
+select, input[type=search] { box-sizing:border-box; }
+button, input[type=button], input[type=submit], input[type=reset] { box-sizing:border-box; background:#efefef; padding:1px 6px; border:2px outset; text-align:center; }
 body { margin:8px; }
 dialog, [popover] { display:block; position:absolute; background:white; color:black; border:2px solid black; padding:1em; }
 dialog:not([open]):not(:popover-open), [popover]:not(:popover-open):not(dialog[open]) { display:none; }
@@ -45,7 +47,7 @@ sub { vertical-align:sub; }
 sup { vertical-align:super; }
 tt, code, kbd, samp, pre { font-family:monospace; }
 pre { white-space:pre; }
-textarea { white-space:pre-wrap; height:2.4em; }
+textarea { font-family:monospace; white-space:pre-wrap; padding:2px; overflow:auto; }
 u, a[href] { text-decoration:underline; }
 s, strike, del { text-decoration:line-through; }
 a[href] { color:#0000ee; }
@@ -859,8 +861,19 @@ class TreeBuilder {
         return true;
     }
 
+    void start_document() {
+        if (fragment_ || html_ != no_node)
+            return;
+        auto &tree = result_.tree;
+        if (initial_)
+            tree.set_compatibility_mode(tree.root(), CompatibilityMode::Quirks);
+        html_ = append_element(tree.root(), "html"_str);
+        head_ = append_element(html_, "head"_str);
+    }
+
     void start_body(ref<str> tag = "body"_str) {
         if (body_ == no_node) {
+            start_document();
             pop_to(usize());
             body_ = append_element(html_, tag);
         }
@@ -1544,6 +1557,14 @@ class TreeBuilder {
     }
 
   public:
+    explicit TreeBuilder(HtmlDocument &output)
+        : result_(output), registry_(output), collect_styles_(true), pause_scripts_(true),
+          declarative_shadow_roots_(false), options_ { .scripting = true, .skip_bom = false }, fragment_(false) {
+        result_.title.clear();
+        result_.refresh_style_sheets();
+        result_.tree.set_compatibility_mode(result_.tree.root(), CompatibilityMode::NoQuirks);
+    }
+
     TreeBuilder(HtmlDocument &output, Option<ref<str>> context, ParseOptions options, ref<str> encoding,
                 bool collect_styles, bool pause_scripts, const HtmlDocument *registry = nullptr)
         : result_(output), registry_(registry ? *registry : output), collect_styles_(collect_styles), pause_scripts_(pause_scripts),
@@ -1620,6 +1641,7 @@ class TreeBuilder {
     }
 
     auto open(const Token &tag) -> TextMode {
+        start_document();
         skip_newline_ = false;
         initial_ = false;
         if (open_foreign(tag))
@@ -1713,8 +1735,10 @@ class TreeBuilder {
 
     void close(ref<str> tag) {
         skip_newline_ = false;
-        if (among(tag, { "html"_str, "head"_str, "body"_str, "br"_str }))
+        if (among(tag, { "html"_str, "head"_str, "body"_str, "br"_str })) {
+            start_document();
             initial_ = false;
+        }
         if (text_element_) {
             finish_text_element(true);
             return;
@@ -1841,8 +1865,8 @@ class TreeBuilder {
                 insert_text(cut(value, {}, spaces));
             if (spaces == size(value))
                 return;
-            initial_ = false;
             start_body();
+            initial_ = false;
             value = cut(value, spaces, size(value));
         }
         if ((frameset_ok_ || boundary_ != Boundary::Inside) && !trim(value)->is_empty()) {
@@ -1990,7 +2014,10 @@ struct DocumentParser::State {
     Tokenizer::Context context;
     usize offset, total, consumed {}, copied {}, scripts {};
     NodeId blocked { no_node };
-    bool paused {}, done {};
+    bool paused {}, done {}, stream_open {};
+
+    explicit State(HtmlDocument &document)
+        : builder(document), offset {}, total {}, paused(true), stream_open(true) {}
 
     State(HtmlDocument &document, String source, ParseOptions options)
         : builder(document, None(), options, ""_str, true, options.scripting), input(rstd::move(source)),
@@ -2028,7 +2055,13 @@ struct DocumentParser::State {
 
 DocumentParser::DocumentParser(HtmlDocument &document, String input, ParseOptions options)
     : state_(Box<State>::make(document, rstd::move(input), options)) {}
+DocumentParser::DocumentParser(HtmlDocument &document)
+    : state_(Box<State>::make(document)) {}
 DocumentParser::~DocumentParser() = default;
+
+auto DocumentParser::stream_open() const -> bool { return state_->stream_open; }
+void DocumentParser::close_stream() { state_->stream_open = false; }
+auto DocumentParser::blocked() const -> bool { return state_->blocked != no_node; }
 
 void DocumentParser::observe(NodeId target, ParserObservation direct, ParserObservation subtree) {
     state_->builder.observe(target, direct, subtree);
@@ -2056,11 +2089,15 @@ auto DocumentParser::advance() -> Result<NodeId, Error> {
         state.done = false;
         return Ok(rstd::exchange(state.blocked, no_node));
     }
-    auto next = state.next(cut(state.input.as_str(), state.offset, state.input.len()), true);
+    auto next = state.next(cut(state.input.as_str(), state.offset, state.input.len()), !state.stream_open);
     if (!next)
         return Err(next.unwrap_err());
     state.offset += state.consumed;
-    state.paused = *next != no_node;
+    state.paused = state.stream_open || *next != no_node;
+    if (state.stream_open && *next == no_node && state.offset < state.input.len()) {
+        state.pending.push_str(cut(state.input.as_str(), state.offset, state.input.len()));
+        state.offset = state.input.len();
+    }
     state.done = !state.paused;
     return next;
 }
@@ -2719,9 +2756,18 @@ auto serialize(const Document &tree, NodeId id, bool scripting, bool outer,
             out.push_ascii('<');
             out.push_str(serialized_element_name(item));
             String presentation;
-            if (item.ns == Namespace::Svg && usize(child) < svg_styles.len())
+            const bool svg = item.ns == Namespace::Svg && usize(child) < svg_styles.len();
+            if (svg)
                 presentation = svg_styles[usize(child)].svg_presentation(child == id);
+            const bool path = svg && item.name.as_str() == "path"_str;
+            if (path && !svg_styles[usize(child)].svg_path.is_empty()) {
+                out.push_str(" d=\""_str);
+                escape_markup(out, svg_styles[usize(child)].svg_path.as_str(), true);
+                out.push_ascii('"');
+            }
             for (const auto &attr : item.attributes) {
+                if (path && attr.name.as_str() == "d"_str)
+                    continue;
                 out.push_ascii(' ');
                 out.push_str(attr.name.as_str());
                 out.push_str("=\""_str);

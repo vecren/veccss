@@ -18,23 +18,25 @@ class TrackList {
     Index additional_ {};
 
   public:
-    TrackList(slice<GridTrack> tracks, GridRepeat repeat, Scalar gap, Option<Scalar> available, auto resolve)
+    TrackList(slice<GridTrack> tracks, GridRepeat repeat, Scalar gap, Option<Scalar> available, auto resolve, Scalar minimum = 0)
         : tracks_(tracks), repeat_(repeat) {
-        if (!repeat.count || !available)
+        if (!repeat.count || (!available && minimum <= 0))
             return;
+        const auto basis = available.unwrap_or(Scalar(minimum));
         Scalar fixed {}, pattern {};
         for (Index i {}; i < tracks.len().to_primitive(); ++i) {
             const auto &track = tracks[usize(i)];
-            auto size = resolve(track.size, *available);
+            auto size = resolve(track.size, basis);
             if (track.maximum)
-                size = max(size, resolve(*track.maximum, *available));
+                size = max(size, resolve(*track.maximum, basis));
             if (i >= repeat.first && i < repeat.first + repeat.count)
                 pattern += max(1., size) + gap;
             else
                 fixed += size + gap;
         }
         const auto limit = (GridStyle::track_limit - count()) / repeat.count;
-        const auto repetitions = min(Scalar(limit + 1), max(1., (*available + gap - fixed) / pattern));
+        const auto count_needed = (basis + gap - fixed) / pattern;
+        const auto repetitions = min(Scalar(limit + 1), max(1., available ? count_needed : f64(count_needed).ceil().to_primitive()));
         additional_ = (Index(repetitions) - 1) * repeat.count;
     }
 

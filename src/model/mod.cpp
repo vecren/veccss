@@ -1768,8 +1768,9 @@ auto Document::option_select(NodeId option) const -> NodeId {
     return no_node;
 }
 
-auto Document::select_size(NodeId id) const -> unsigned {
-    const auto bytes = attribute(id, "size"_str).unwrap_or(""_str)->as_bytes();
+namespace {
+auto control_dimension(Option<ref<str>> attribute, unsigned fallback) -> unsigned {
+    const auto bytes = attribute.unwrap_or(""_str)->as_bytes();
     usize i {};
     while (i < bytes.len() && html_space(bytes[i]))
         ++i;
@@ -1779,10 +1780,23 @@ auto Document::select_size(NodeId id) const -> unsigned {
     while (i < bytes.len() && bytes[i] >= u8('0') && bytes[i] <= u8('9')) {
         const unsigned digit = (bytes[i++] - u8('0')).to_primitive();
         if (value > 214748364u || (value == 214748364u && digit > 7))
-            return 0;
+            return fallback;
         value = value * 10 + digit;
     }
-    return value;
+    return value ? value : fallback;
+}
+}
+
+auto Document::select_size(NodeId id) const -> unsigned {
+    return control_dimension(attribute(id, "size"_str), 0);
+}
+
+auto Document::text_columns(NodeId id) const -> unsigned {
+    return control_dimension(attribute(id, node(id).role == ContentRole::TextArea ? "cols"_str : "size"_str), 20);
+}
+
+auto Document::text_rows(NodeId id) const -> unsigned {
+    return node(id).role == ContentRole::TextArea ? control_dimension(attribute(id, "rows"_str), 2) : 1;
 }
 
 auto Document::select_options(NodeId id) const -> Vec<NodeId> {

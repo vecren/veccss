@@ -198,7 +198,10 @@ struct Node {
         return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
                                                               (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
     }
-    auto is_replaced() const -> bool { return has_image() || role == ContentRole::Frame; }
+    auto is_replaced_control() const -> bool {
+        return role == ContentRole::TextInput || role == ContentRole::TextArea || role == ContentRole::Select;
+    }
+    auto is_replaced() const -> bool { return has_image() || role == ContentRole::Frame || is_replaced_control(); }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
     auto storage_parent() const -> NodeId { return template_owner != no_node ? template_owner : parent_or_host(); }
 };
@@ -401,6 +404,8 @@ class Document {
     auto has_iframes() const -> bool { return has_iframes_; }
     auto select_options(NodeId id) const -> Vec<NodeId>;
     auto select_size(NodeId id) const -> unsigned;
+    auto text_columns(NodeId id) const -> unsigned;
+    auto text_rows(NodeId id) const -> unsigned;
     auto selected_option(NodeId id) const -> NodeId;
     auto set_selected_option(NodeId id, NodeId option) -> bool;
     auto option_selected(NodeId option) const -> bool;

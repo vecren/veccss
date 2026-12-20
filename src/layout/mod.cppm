@@ -80,6 +80,7 @@ struct TextRequest {
     TextRange selection;
     IntrinsicWidth intrinsic_width { IntrinsicWidth::MaxContent };
     TextOverflow text_overflow { TextOverflow::Clip };
+    bool primary_font_metrics {};
     auto operator==(const TextRequest &) const -> bool = default;
 };
 struct TextBox {
@@ -99,6 +100,7 @@ struct ParagraphLayout {
     Option<Scalar> last_baseline;
     // Size, clip and the backend data stay in paragraph coordinates.
     Scalar paint_scale { 1 };
+    Scalar average_char_width {}, max_char_width {}, zero_width {};
 };
 
 struct TextBackend {
@@ -125,6 +127,7 @@ struct ImagePaint {
     Scalar opacity { 1 };
     Option<NodeHandle> local;
     Option<LinearGradientPaint> gradient;
+    bool mask {};
 };
 
 struct RoundedBorder {
@@ -215,6 +218,7 @@ class Layout {
         bool pointer_events { true };
         bool shared_borders {};
         bool viewport_fixed {};
+        Index sticky { no_node };
         Option<Scalar> last_baseline;
         Option<Scalar> first_baseline;
         enum class HitPart { Background,
@@ -233,6 +237,7 @@ class Layout {
                       Dotted,
                       Text,
                       Image,
+                      Mask,
                       Frame };
     struct Draw {
         Kind kind;
@@ -254,9 +259,10 @@ class Layout {
         Scalar border_width {};
         Scalar scale { 1 };
         Index rounded_clip { no_node };
+        usize masked_draws {};
         auto transform() const -> BoxTransform { return { { bounds.x, bounds.y }, scale }; }
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip, masked_draws };
         }
     };
     Size size_;
@@ -275,12 +281,26 @@ class Layout {
     };
     Vec<ClipNode> rounded_clips_;
     auto inside_clips(Index clip, Point point) const -> bool;
-    // Only viewport-fixed fragments need their document coordinates updated on root scroll.
-    struct FixedPosition {
+    struct StickyPosition {
+        struct Axis {
+            Scalar start, end, minimum, maximum;
+            bool has_start, has_end;
+            auto offset(Scalar scroll, Scalar inherited) const -> Scalar;
+        };
+        Axis x, y;
+        Index parent { no_node };
+        Point translation {};
+        auto offset(Point scroll, Point inherited = {}) const -> Point {
+            return { x.offset(scroll.x, inherited.x), y.offset(scroll.y, inherited.y) };
+        }
+    };
+    Vec<StickyPosition> sticky_positions_;
+    struct ScrollPosition {
         usize index;
         Point origin, clip;
-        FixedPosition(usize index, const auto &position, const Option<Rect> &rect)
-            : index(index), origin { position.x, position.y }, clip(rect ? Point { rect->x, rect->y } : Point {}) {}
+        Index sticky;
+        ScrollPosition(usize index, const auto &position, const Option<Rect> &rect, Index sticky)
+            : index(index), origin { position.x, position.y }, clip(rect ? Point { rect->x, rect->y } : Point {}), sticky(sticky) {}
         void apply(auto &position, Option<Rect> &rect, Point scroll) const {
             position.x = origin.x + scroll.x;
             position.y = origin.y + scroll.y;
@@ -290,7 +310,7 @@ class Layout {
             }
         }
     };
-    Vec<FixedPosition> fixed_boxes_, fixed_draws_, fixed_links_;
+    Vec<ScrollPosition> scrolling_boxes_, scrolling_draws_, scrolling_links_;
     Point root_scroll_ {};
     bool layout_on_scroll_ {};
     bool has_fixed_ {};
@@ -341,6 +361,10 @@ class Layout {
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
     using BorderPaint = dyn<rstd::Fn<void(const RoundedBorder &)>>;
+    enum class MaskOp { BeginLayer,
+                        BeginMask,
+                        EndLayer };
+    using MaskPaint = dyn<rstd::Fn<void(MaskOp)>>;
     struct ClipPaint {
         using Push = dyn<rstd::Fn<void(const RoundedClip &)>>;
         using Pop = dyn<rstd::Fn<void()>>;
@@ -348,7 +372,7 @@ class Layout {
         ref<Pop> pop;
     };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
-               Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}) const;
+               Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {}) const;
 };
 
 // Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.

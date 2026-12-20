@@ -35,6 +35,7 @@ enum class LengthUnit { Px,
                         FitContent };
 enum class BoxPosition { Static,
                          Relative,
+                         Sticky,
                          Absolute,
                          Fixed };
 
@@ -223,6 +224,12 @@ struct BackgroundImage {
     auto clone() const -> BackgroundImage { return { source.clone(), gradient.clone() }; }
     auto has_url() const -> bool { return !gradient && !source.is_empty(); }
 };
+struct MaskLayer {
+    BackgroundImage image;
+    BackgroundLayer geometry { BackgroundOrigin::BorderBox };
+};
+enum class StyleImageUse { Background,
+                           Mask };
 struct BoxAlignment {
     FlexAlign justify { FlexAlign::Stretch }, align { FlexAlign::Stretch }, align_content { FlexAlign::Stretch };
     Length row_gap, column_gap;
@@ -265,10 +272,12 @@ struct GridStyle {
     GridRepeat row_repeat, column_repeat;
     GridTrack auto_rows;
 };
+struct ComputedStyle;
 struct GeneratedText {
     String text;
     Color color;
     WhiteSpace white_space;
+    Option<Box<ComputedStyle>> box;
 };
 struct GeneratedFloat {
     FloatSide side;
@@ -331,6 +340,7 @@ struct ComputedStyle {
     auto alignment() const -> const BoxAlignment & { return flex; }
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
     SvgPaint fill { SvgPaint::Kind::Solid, { 0, 0, 0, 255 } }, stroke;
+    String svg_path;
     bool explicit_fill {}, explicit_stroke {}, explicit_color {};
     auto svg_presentation(bool root) const -> String;
     Option<Color> border_side_colors[4];
@@ -353,6 +363,8 @@ struct ComputedStyle {
     Vec<BackgroundRepeat> background_repeats;
     Vec<ObjectPosition> background_positions;
     Vec<BackgroundSize> background_sizes;
+    Option<Box<MaskLayer>> mask;
+    auto has_mask() const -> bool { return mask && ((*mask)->image.has_url() || (*mask)->image.gradient); }
     auto background_layer(usize index) const -> BackgroundLayer {
         BackgroundLayer result;
         const auto select = [&](auto &field, const auto &values) {
@@ -387,9 +399,26 @@ struct ComputedStyle {
     TextAlign text_align { TextAlign::Start };
     Direction direction { Direction::Auto };
     VerticalAlign vertical_align { VerticalAlign::Baseline };
+    Length vertical_shift;
     ListStyle list_style { ListStyle::Disc };
     Option<Box<GeneratedText>> before, after;
     Option<Box<GeneratedFloat>> before_float, after_float;
+
+    template <class F>
+    void visit_image_urls(F visit) const {
+        const auto collect = [&](const ComputedStyle &style) {
+            for (const auto &image : style.background_images)
+                if (image.has_url())
+                    visit(image.source, StyleImageUse::Background);
+            if (style.mask && (*style.mask)->image.has_url())
+                visit((*style.mask)->image.source, StyleImageUse::Mask);
+        };
+        collect(*this);
+        if (before && (*before)->box)
+            collect(**(*before)->box);
+        if (after && (*after)->box)
+            collect(**(*after)->box);
+    }
 };
 
 struct Font {
