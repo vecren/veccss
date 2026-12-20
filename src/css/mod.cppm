@@ -158,6 +158,8 @@ struct Length {
             drop_expression();
     }
     auto clone() const -> Length { return *this; }
+    auto has_percentage() const -> bool;
+    auto computed_value() const -> String;
     constexpr auto is_simple() const -> bool { return !calculated_ && offset_ == 0; }
     constexpr auto is_intrinsic() const -> bool { return unit == LengthUnit::MaxContent || unit == LengthUnit::FitContent; }
     constexpr auto operator==(const Length &other) const -> bool {
@@ -186,6 +188,10 @@ struct Length {
 };
 struct Edges {
     Length top, right, bottom, left;
+};
+struct ScrollSpacing {
+    Edges margin;
+    Edges padding { { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto }, { 0, LengthUnit::Auto } };
 };
 struct ObjectPosition {
     struct Axis {
@@ -262,23 +268,26 @@ struct GridRepeat {
     Index first {}, count {};
     bool fit {};
 };
+struct GridLineNames {
+    Index offset;
+    rstd::sync::Arc<Vec<String>> names;
+    bool repeated {};
+};
+using GridLineList = Option<rstd::sync::Arc<Vec<GridLineNames>>>;
+using GridLineName = Option<rstd::sync::Arc<String>>;
 struct GridStyle {
     static constexpr Index track_limit = 16384;
     // Negative lines count from the end of the explicit tracks.
-    Index row {};
-    int column {}, column_end {};
+    int row {}, row_end {}, column {}, column_end {};
+    Index row_start_span {}, row_end_span {};
     Index column_start_span {}, column_end_span {};
+    GridLineName row_name, row_end_name, column_name, column_end_name;
     Vec<GridTrack> rows, columns;
     GridRepeat row_repeat, column_repeat;
+    GridLineList row_lines, column_lines;
     GridTrack auto_rows;
 };
-struct ComputedStyle;
-struct GeneratedText {
-    String text;
-    Color color;
-    WhiteSpace white_space;
-    Option<Box<ComputedStyle>> box;
-};
+struct GeneratedText;
 struct GeneratedFloat {
     FloatSide side;
     Length width, height;
@@ -317,7 +326,7 @@ struct ComputedStyle {
         return display == Display::Inline || display == Display::InlineBlock ? Display::Block : display;
     }
     Display display { Display::Inline };
-    bool border_box {}, border_collapse {};
+    bool border_box {}, border_collapse {}, fixed_table {};
     Size border_spacing {};
     BoxPosition position { BoxPosition::Static };
     bool pointer_events { true };
@@ -348,6 +357,11 @@ struct ComputedStyle {
         return border_side_colors[side] ? *border_side_colors[side] : border_color;
     }
     Edges margin {}, padding {}, border_width {};
+    Option<Box<ScrollSpacing>> scroll_spacing;
+    auto scroll_edges() const -> const ScrollSpacing & {
+        static constexpr ScrollSpacing initial {};
+        return scroll_spacing ? **scroll_spacing : initial;
+    }
     BorderStyle border_style[4] {};
     Length border_radius;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
@@ -402,24 +416,34 @@ struct ComputedStyle {
     Length vertical_shift;
     ListStyle list_style { ListStyle::Disc };
     Option<Box<GeneratedText>> before, after;
+    Color progress_track, progress_value;
     Option<Box<GeneratedFloat>> before_float, after_float;
 
     template <class F>
-    void visit_image_urls(F visit) const {
-        const auto collect = [&](const ComputedStyle &style) {
-            for (const auto &image : style.background_images)
-                if (image.has_url())
-                    visit(image.source, StyleImageUse::Background);
-            if (style.mask && (*style.mask)->image.has_url())
-                visit((*style.mask)->image.source, StyleImageUse::Mask);
-        };
-        collect(*this);
-        if (before && (*before)->box)
-            collect(**(*before)->box);
-        if (after && (*after)->box)
-            collect(**(*after)->box);
-    }
+    void visit_image_urls(F visit) const;
 };
+
+struct GeneratedText {
+    String text;
+    ComputedStyle style;
+    auto is_box() const -> bool { return style.atomic_inline() || out_of_flow(style.position); }
+};
+
+template <class F>
+void ComputedStyle::visit_image_urls(F visit) const {
+    const auto collect = [&](const ComputedStyle &style) {
+        for (const auto &image : style.background_images)
+            if (image.has_url())
+                visit(image.source, StyleImageUse::Background);
+        if (style.mask && (*style.mask)->image.has_url())
+            visit((*style.mask)->image.source, StyleImageUse::Mask);
+    };
+    collect(*this);
+    if (before && (*before)->is_box())
+        collect((*before)->style);
+    if (after && (*after)->is_box())
+        collect((*after)->style);
+}
 
 struct Font {
     String family;
@@ -432,13 +456,17 @@ auto parse_font(ref<str> value) -> Option<Font>;
 auto parse_font_sources(ref<str> value) -> Option<Vec<String>>;
 auto parse_color(ref<str> value, Color current = { 0, 0, 0, 255 }) -> Option<Color>;
 
+enum class PreferredColorScheme { Light,
+                                  Dark };
 struct MediaQuery {
     Scalar minimum {}, maximum { 16'777'216 };
     bool conditional {};
+    bool light { true }, dark { true };
 
     static auto parse(ref<str> source) -> Option<MediaQuery>;
-    auto matches(Option<Scalar> width) const -> bool {
-        return !conditional || (width && *width >= minimum && *width <= maximum);
+    auto matches(Option<Scalar> width, PreferredColorScheme scheme = PreferredColorScheme::Light) const -> bool {
+        return (scheme == PreferredColorScheme::Light ? light : dark) &&
+               (!conditional || (width && *width >= minimum && *width <= maximum));
     }
 };
 

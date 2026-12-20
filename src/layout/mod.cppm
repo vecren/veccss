@@ -62,6 +62,10 @@ inline constexpr auto line_alignment(TextAlign align, Direction direction, bool 
 }
 enum class IntrinsicWidth { MinContent,
                             MaxContent };
+struct TextLineBand {
+    Scalar bottom, left, right;
+    auto operator==(const TextLineBand &) const -> bool = default;
+};
 struct TextRequest {
     ref<str> text;
     TextStyle style;
@@ -81,6 +85,7 @@ struct TextRequest {
     IntrinsicWidth intrinsic_width { IntrinsicWidth::MaxContent };
     TextOverflow text_overflow { TextOverflow::Clip };
     bool primary_font_metrics {};
+    slice<TextLineBand> line_bands;
     auto operator==(const TextRequest &) const -> bool = default;
 };
 struct TextBox {
@@ -167,6 +172,16 @@ struct ScrollOffset {
     Scalar top;
     Scalar left {};
 };
+enum class ScrollAlign { Start,
+                         Center,
+                         End,
+                         Nearest,
+                         CenterIfNeeded };
+struct ScrollIntoView {
+    ScrollAlign block { ScrollAlign::Start }, inline_axis { ScrollAlign::Nearest };
+    bool nearest_container {};
+};
+auto clamp_scroll_offset(Point offset, Size content, Size port) -> Point;
 struct BoxTransform {
     Point offset;
     Scalar scale { 1 };
@@ -337,6 +352,8 @@ class Layout {
     auto has_fixed() const -> bool { return has_fixed_; }
     // Takes the clamped absolute root offset. False leaves the layout unchanged and requires relayout.
     auto set_root_scroll(Point offset) -> bool;
+    auto scroll_into_view(const Document &document, slice<ComputedStyle> styles, NodeId target,
+                          Size viewport, ScrollIntoView options = {}) const -> Vec<ScrollOffset>;
     auto size() const -> Size { return size_; }
     auto text_layouts() const -> usize { return text_layouts_; }
     auto paragraph_cache_hits() const -> usize { return paragraph_cache_hits_; }
@@ -385,6 +402,7 @@ class ParagraphCache {
         Vec<LinkRange> links;
         Vec<InlineRange> inlines;
         Vec<InlineSpace> spaces;
+        Vec<TextLineBand> line_bands;
         rstd::sync::Arc<ParagraphLayout> result;
         usize bytes;
         bool used { true };

@@ -49,5 +49,6 @@ class Tokenizer {
 };
 
 auto without_comments(ref<str> source) -> Option<String>;
+auto serialize_identifier(ref<str> text) -> String;
 
 }

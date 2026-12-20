@@ -21,6 +21,9 @@ noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { 
 head, title, style, script, meta, base, link, frame, param, template { display:none; }
 input, textarea, select, button { display:inline-block; font:13.333333px Arial; background:white; color:black; border:1px solid #767676; text-align:start; text-indent:0; }
 input { border:2px inset #767676; padding:1px 2px; }
+progress { display:inline-block; box-sizing:border-box; width:10em; height:1em; vertical-align:-0.2em; }
+progress::-webkit-progress-bar { background:gray; }
+progress::-webkit-progress-value { background:green; }
 input[type=hidden], [hidden] { display:none; }
 input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; border:1px solid #767676; padding:0; }
 input[type=checkbox] { margin:3px 3px 3px 4px; }
@@ -199,6 +202,8 @@ auto role_for(ref<str> name) -> ContentRole {
         return ContentRole::TextArea;
     if (name == "select"_str)
         return ContentRole::Select;
+    if (name == "progress"_str)
+        return ContentRole::Progress;
     if (name == "img"_str || name == "canvas"_str)
         return ContentRole::Image;
     if (name == "iframe"_str)

@@ -841,16 +841,33 @@ auto Document::set_hovered_element(NodeId id) -> bool {
     return true;
 }
 
-auto Document::hovered_elements() const -> slice<NodeId> {
-    if (hover_path_.is_empty()) {
-        for (auto id = hovered_; id != no_node && node(id).kind == NodeKind::Element; id = interaction_parent(id)) {
-            hover_path_.push(NodeId(id));
-            // A label also matches its control without designating that control's ancestors.
-            if (const auto control = label_control(id); control != no_node)
-                hover_path_.push(NodeId(control));
-        }
+void Document::interaction_path(NodeId target, Vec<NodeId> &path) const {
+    for (auto id = target; id != no_node && node(id).kind == NodeKind::Element; id = interaction_parent(id)) {
+        path.push(NodeId(id));
+        // A label also matches its control without designating that control's ancestors.
+        if (const auto control = label_control(id); control != no_node)
+            path.push(NodeId(control));
     }
+}
+
+auto Document::hovered_elements() const -> slice<NodeId> {
+    if (hover_path_.is_empty())
+        interaction_path(hovered_, hover_path_);
     return hover_path_.as_slice();
+}
+
+auto Document::set_pressed_element(NodeId id) -> bool {
+    if (id == no_node) {
+        if (pressed_path_.is_empty())
+            return false;
+        pressed_path_.clear();
+    } else {
+        // The active chain stays on the initial target while the pointer moves.
+        if (!pressed_path_.is_empty() || !contains(id) || node(id).kind != NodeKind::Element || tree_root(id, true) != root())
+            return false;
+        interaction_path(id, pressed_path_);
+    }
+    return true;
 }
 
 void Document::set_focused_element(NodeId id, bool visible) {
@@ -863,6 +880,14 @@ void Document::set_focused_element(NodeId id, bool visible) {
 void Document::clear_interaction_state(NodeId subtree) {
     if (hovered_ != no_node && host_including_contains(subtree, hovered_))
         set_hovered_element(no_node);
+    if (!pressed_path_.is_empty()) {
+        if (host_including_contains(subtree, pressed_path_[usize()]))
+            set_pressed_element(no_node);
+        else
+            pressed_path_.retain([&](NodeId id) {
+                return !host_including_contains(subtree, id);
+            });
+    }
     if (focused_ != no_node && host_including_contains(subtree, focused_))
         set_focused_element(no_node, false);
     if (top_layer_.is_empty())
@@ -1225,6 +1250,41 @@ auto strip_html_space(ref<str> value) -> ref<str> {
     while (end > start && html_space(bytes[end - usize(1)]))
         --end;
     return value[Range<usize> { start, end }];
+}
+
+auto progress_number(ref<str> value, Scalar fallback) -> Scalar {
+    const auto text = strip_html_space(value);
+    const auto bytes = text->as_bytes();
+    usize cursor {};
+    auto take = [&](char c) {
+        if (cursor == bytes.len() || bytes[cursor] != u8(c))
+            return false;
+        ++cursor;
+        return true;
+    };
+    auto digits = [&] {
+        const auto start = cursor;
+        while (cursor < bytes.len() && bytes[cursor] >= u8('0') && bytes[cursor] <= u8('9'))
+            ++cursor;
+        return cursor != start;
+    };
+    take('+');
+    const bool integer = digits();
+    const bool fraction = take('.') && digits();
+    if (!integer && !fraction)
+        return fallback;
+    const auto exponent = cursor;
+    if (take('e') || take('E')) {
+        if (!take('+'))
+            take('-');
+        if (!digits())
+            cursor = exponent;
+    }
+    auto number = rstd::from_str<f64>(text[Range<usize> { {}, cursor }]);
+    if (!number)
+        return fallback;
+    const auto result = number.unwrap();
+    return result.is_finite() && result.to_primitive() > 0 ? result.to_primitive() : fallback;
 }
 
 auto listed_control(const Node &node) -> bool {
@@ -1625,6 +1685,17 @@ void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
                                (slots_.contains_key(id) && names_equal(id, name, "name"_str))))
         slots_dirty_ = true;
     auto &item = nodes_[usize(id)];
+    if (item.role == ContentRole::Progress && (names_equal(id, name, "max"_str) || names_equal(id, name, "value"_str))) {
+        if (!item.progress_state)
+            item.progress_state = Some(Box<Progress>::make());
+        auto &progress = **item.progress_state;
+        if (names_equal(id, name, "max"_str))
+            progress.maximum = progress_number(unqualified_attribute(id, "max"_str).unwrap_or(""_str), 1);
+        else if (const auto value = unqualified_attribute(id, "value"_str))
+            progress.amount = Some(progress_number(*value, 0));
+        else
+            progress.amount = None();
+    }
     if (item.force_async && names_equal(id, name, "async"_str) && attribute(id, "async"_str))
         item.force_async = false;
     if (is_option(item) && names_equal(name, "selected"_str)) {

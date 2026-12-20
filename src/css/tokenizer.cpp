@@ -219,29 +219,43 @@ auto without_comments(ref<str> source) -> Option<String> {
 }
 
 namespace veccss {
-auto serialize_identifier(slice<u16> identifier) -> Vec<u16> {
+template <class Unit>
+static auto escaped_identifier(slice<Unit> identifier) -> Vec<Unit> {
     constexpr auto hex = "0123456789abcdef";
-    Vec<u16> result;
+    Vec<Unit> result;
     result.reserve(identifier.len());
     for (usize i {}; i < identifier.len(); ++i) {
         const auto c = identifier[i].to_primitive();
         if (!c) {
-            result.push(u16(0xfffd));
+            if constexpr (sizeof(Unit) == 1) {
+                for (auto byte : "\ufffd"_str->as_bytes())
+                    result.push(Unit(byte));
+            } else {
+                result.push(Unit(0xfffd));
+            }
         } else if (c >= 0x80) {
-            result.push(u16(c));
+            result.push(Unit(c));
         } else if (c <= 0x1f || c == 0x7f ||
-                   (css::digit(c) && (i == usize() || (i == usize(1) && identifier[usize()] == u16('-'))))) {
-            result.push(u16('\\'));
+                   (css::digit(c) && (i == usize() || (i == usize(1) && identifier[usize()] == Unit('-'))))) {
+            result.push(Unit('\\'));
             if (c >= 16)
-                result.push(u16(hex[c >> 4]));
-            result.push(u16(hex[c & 15]));
-            result.push(u16(' '));
+                result.push(Unit(hex[c >> 4]));
+            result.push(Unit(hex[c & 15]));
+            result.push(Unit(' '));
         } else {
             if (!css::ident_char(c) || (c == '-' && identifier.len() == usize(1)))
-                result.push(u16('\\'));
-            result.push(u16(c));
+                result.push(Unit('\\'));
+            result.push(Unit(c));
         }
     }
     return result;
+}
+
+auto serialize_identifier(slice<u16> identifier) -> Vec<u16> {
+    return escaped_identifier(identifier);
+}
+
+auto css::serialize_identifier(ref<str> text) -> String {
+    return String::from_utf8(escaped_identifier(text->as_bytes())).unwrap();
 }
 }

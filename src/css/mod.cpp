@@ -61,6 +61,29 @@ auto Length::evaluate(Scalar basis, Scalar font) const -> Scalar {
     return value * result;
 }
 
+auto Length::has_percentage() const -> bool {
+    if (!calculated_)
+        return unit == LengthUnit::Percent;
+    for (const auto &term : expression_->operands)
+        if (term.has_percentage())
+            return true;
+    return false;
+}
+
+auto Length::computed_value() const -> String {
+    if (unit == LengthUnit::Px)
+        return rstd::format("{}px", value);
+    if (unit == LengthUnit::Auto)
+        return String::make("auto"_str);
+    if (unit != LengthUnit::Percent || calculated_)
+        return {};
+    if (offset_ < 0)
+        return rstd::format("calc({}% - {}px)", value, -offset_);
+    if (offset_ > 0)
+        return rstd::format("calc({}% + {}px)", value, offset_);
+    return rstd::format("{}%", value);
+}
+
 namespace {
 using Position = usize;
 
@@ -109,6 +132,7 @@ enum class Match { Tag,
                    FocusVisible,
                    FocusWithin,
                    Hover,
+                   Active,
                    Checked,
                    Valid,
                    Invalid,
@@ -160,9 +184,11 @@ struct Specificity {
         return tags > other.tags;
     }
 };
-enum class PseudoElement { None,
-                           Before,
-                           After };
+enum class PseudoElement { Before,
+                           After,
+                           ProgressBar,
+                           ProgressValue,
+                           None };
 struct Selector {
     Vec<Compound> compounds;
     Specificity weight;
@@ -327,8 +353,13 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                 if (!name)
                     return None();
                 const auto word = name->as_str();
-                if (same_keyword(word, "after"_str) || same_keyword(word, "before"_str)) {
+                if (same_keyword(word, "after"_str) || same_keyword(word, "before"_str))
                     selector.pseudo = same_keyword(word, "after"_str) ? PseudoElement::After : PseudoElement::Before;
+                else if (pseudo && same_keyword(word, "-webkit-progress-bar"_str))
+                    selector.pseudo = PseudoElement::ProgressBar;
+                else if (pseudo && same_keyword(word, "-webkit-progress-value"_str))
+                    selector.pseudo = PseudoElement::ProgressValue;
+                if (selector.pseudo != PseudoElement::None) {
                     ++selector.weight.tags;
                     present = true;
                     break;
@@ -428,6 +459,8 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     compound.conditions.push({ Match::FocusWithin });
                 else if (same_keyword(word, "hover"_str))
                     compound.conditions.push({ Match::Hover });
+                else if (same_keyword(word, "active"_str))
+                    compound.conditions.push({ Match::Active });
                 else if (same_keyword(word, "checked"_str))
                     compound.conditions.push({ Match::Checked });
                 else if (same_keyword(word, "disabled"_str))
@@ -590,8 +623,9 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
             return *valid == (condition.match == Match::Valid);
         return false;
     case Match::Hover:
-        for (auto hovered : doc.hovered_elements())
-            if (hovered == id)
+    case Match::Active:
+        for (auto item : condition.match == Match::Hover ? doc.hovered_elements() : doc.pressed_elements())
+            if (item == id)
                 return true;
         return false;
     case Match::FocusVisible:
@@ -889,6 +923,7 @@ enum class Property {
     Clear,
     BoxSizing,
     BorderCollapse,
+    TableLayout,
     BorderSpacing,
     Position,
     PointerEvents,
@@ -913,6 +948,7 @@ enum class Property {
     FlexShrink,
     FlexBasis,
     GridRow,
+    GridRowEnd,
     GridColumn,
     GridColumnEnd,
     GridAutoRows,
@@ -957,6 +993,14 @@ enum class Property {
     MaskPosition,
     MaskSize,
     Indent,
+    ScrollMarginTop,
+    ScrollMarginRight,
+    ScrollMarginBottom,
+    ScrollMarginLeft,
+    ScrollPaddingTop,
+    ScrollPaddingRight,
+    ScrollPaddingBottom,
+    ScrollPaddingLeft,
     MarginTop,
     MarginRight,
     MarginBottom,
@@ -1014,6 +1058,7 @@ constexpr Keyword<Property> properties[] {
     { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
     { "border-collapse"_str, P::BorderCollapse },
+    { "table-layout"_str, P::TableLayout },
     { "border-spacing"_str, P::BorderSpacing },
     { "position"_str, P::Position },
     { "pointer-events"_str, P::PointerEvents },
@@ -1037,8 +1082,8 @@ constexpr Keyword<Property> properties[] {
     { "flex-grow"_str, P::FlexGrow },
     { "flex-shrink"_str, P::FlexShrink },
     { "flex-basis"_str, P::FlexBasis },
-    { "grid-row"_str, P::GridRow },
     { "grid-row-start"_str, P::GridRow },
+    { "grid-row-end"_str, P::GridRowEnd },
     { "grid-column-start"_str, P::GridColumn },
     { "grid-column-end"_str, P::GridColumnEnd },
     { "grid-auto-rows"_str, P::GridAutoRows },
@@ -1091,6 +1136,14 @@ constexpr Keyword<Property> properties[] {
     { "-webkit-mask-position"_str, P::MaskPosition },
     { "-webkit-mask-size"_str, P::MaskSize },
     { "text-indent"_str, P::Indent },
+    { "scroll-margin-top"_str, P::ScrollMarginTop },
+    { "scroll-margin-right"_str, P::ScrollMarginRight },
+    { "scroll-margin-bottom"_str, P::ScrollMarginBottom },
+    { "scroll-margin-left"_str, P::ScrollMarginLeft },
+    { "scroll-padding-top"_str, P::ScrollPaddingTop },
+    { "scroll-padding-right"_str, P::ScrollPaddingRight },
+    { "scroll-padding-bottom"_str, P::ScrollPaddingBottom },
+    { "scroll-padding-left"_str, P::ScrollPaddingLeft },
     { "margin-top"_str, P::MarginTop },
     { "margin-right"_str, P::MarginRight },
     { "margin-bottom"_str, P::MarginBottom },
@@ -1149,6 +1202,10 @@ constexpr Keyword<Display> displays[] {
 constexpr Keyword<bool> border_collapse[] {
     { "separate"_str, false },
     { "collapse"_str, true },
+};
+constexpr Keyword<bool> table_layout[] {
+    { "auto"_str, false },
+    { "fixed"_str, true },
 };
 constexpr Keyword<bool> box_sizing[] {
     { "border-box"_str, true },
@@ -1390,6 +1447,9 @@ auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
         return Some(Length { number, LengthUnit::Percent });
     if (same_keyword(unit, "em"_str))
         return Some(Length { number, LengthUnit::Em });
+    // Style resolution has no font metrics yet. CSS Values defines 0.5em as the x-height fallback.
+    if (same_keyword(unit, "ex"_str))
+        return Some(Length { number * 0.5, LengthUnit::Em });
     if (same_keyword(unit, "rem"_str))
         return Some(Length { number, LengthUnit::Rem });
     if (same_keyword(unit, "vh"_str))
@@ -1756,6 +1816,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, clear_sides).is_some();
     case P::BorderCollapse:
         return lookup(value, border_collapse).is_some();
+    case P::TableLayout:
+        return lookup(value, table_layout).is_some();
     case P::BoxSizing:
         return lookup(value, box_sizing).is_some();
     case P::Visibility:
@@ -1791,6 +1853,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::FlexShrink:
         return nonnegative_number(value).is_some();
     case P::GridRow:
+    case P::GridRowEnd:
     case P::GridColumn:
     case P::GridColumnEnd:
     case P::GridAutoRows:
@@ -1822,6 +1885,15 @@ auto valid(Property property, ref<str> value) -> bool {
         auto parsed = licolor::css::parse_color(value);
         return parsed.is_ok() && !parsed->system;
     }
+    case P::ScrollMarginTop:
+    case P::ScrollMarginRight:
+    case P::ScrollMarginBottom:
+    case P::ScrollMarginLeft:
+    case P::ScrollPaddingTop:
+    case P::ScrollPaddingRight:
+    case P::ScrollPaddingBottom:
+    case P::ScrollPaddingLeft:
+        return false;
     case P::MarginTop:
     case P::MarginRight:
     case P::MarginBottom:
@@ -1958,7 +2030,9 @@ struct Declaration {
     Resolution resolved { resolution(value.as_str()) };
     int grid_line {};
     Index grid_span {};
+    GridLineName grid_name;
     GridRepeat grid_repeat;
+    GridLineList grid_lines;
     Vec<GridTrack> tracks;
     Vec<Length> terms;
     Option<Scalar> number;
@@ -2008,13 +2082,48 @@ auto grid_track(ref<str> word) -> Option<GridTrack> {
     return Some(rstd::move(track));
 }
 
-auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> bool {
+auto grid_name(ref<str> name) -> bool {
+    return resolution(name) == Resolution::Specified && !same_keyword(name, "auto"_str) && !same_keyword(name, "span"_str) &&
+           !same_keyword(name, "default"_str) && !same_keyword(name, "revert"_str) && !same_keyword(name, "revert-layer"_str);
+}
+
+auto grid_edge_text(int number, Index span, const GridLineName &name) -> String {
+    String result;
+    if (span)
+        result = span == 1 && name ? String::make("span"_str) : rstd::format("span {}", span);
+    else if (number)
+        result = rstd::format("{}", number);
+    else if (!name)
+        return String::make("auto"_str);
+    if (name) {
+        if (!result.is_empty())
+            result.push_ascii(' ');
+        result.push_str(css::serialize_identifier((*name)->as_str()).as_str());
+    }
+    return result;
+}
+
+auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, Vec<GridLineNames> &lines, GridRepeat *repeat) -> bool {
     if (repeat && same_keyword(value, "none"_str))
         return true;
     Tokenizer cursor(value);
     while (cursor.skip_space(), !cursor.end()) {
-        const auto word = cursor.read_components(""_str, true);
-        if (tracks.len() == usize(GridStyle::track_limit))
+        if (cursor.take('[')) {
+            Vec<String> names;
+            while (cursor.skip_space(), !cursor.take(']')) {
+                auto name = cursor.identifier();
+                if (!name || !grid_name(name->as_str()))
+                    return false;
+                names.push(rstd::move(name).unwrap());
+            }
+            if (!names.is_empty())
+                lines.push({ Index(tracks.len().to_primitive()), rstd::sync::Arc<Vec<String>>::make(rstd::move(names)) });
+            cursor.skip_space();
+            if (cursor.end())
+                break;
+        }
+        const auto word = cursor.read_components("["_str, true);
+        if (word->is_empty() || tracks.len() == usize(GridStyle::track_limit))
             return false;
         if (auto track = grid_track(word)) {
             tracks.push(rstd::move(*track));
@@ -2028,11 +2137,13 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> 
         if (!function.take(','))
             return false;
         Vec<GridTrack> pattern;
-        if (!grid_tracks(trim(function.read_components(")"_str)), pattern, nullptr) || !function.take(')') || !function.end())
+        Vec<GridLineNames> pattern_lines;
+        if (!grid_tracks(trim(function.read_components(")"_str)), pattern, pattern_lines, nullptr) || !function.take(')') || !function.end())
             return false;
         const bool fit = same_keyword(repetitions, "auto-fit"_str);
+        const bool automatic = fit || same_keyword(repetitions, "auto-fill"_str);
         Index count = 1;
-        if (fit || same_keyword(repetitions, "auto-fill"_str)) {
+        if (automatic) {
             if (repeat->count)
                 return false;
             *repeat = { Index(tracks.len().to_primitive()), Index(pattern.len().to_primitive()), fit };
@@ -2044,9 +2155,12 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, GridRepeat *repeat) -> 
         }
         if (usize(count) > (usize(GridStyle::track_limit) - tracks.len()) / pattern.len())
             return false;
-        for (Index i {}; i < count; ++i)
+        for (Index i {}; i < count; ++i) {
+            for (const auto &line : pattern_lines)
+                lines.push({ Index(tracks.len().to_primitive()) + line.offset, line.names.clone(), automatic });
             for (const auto &track : pattern)
                 tracks.push(track.clone());
+        }
     }
     if (repeat && repeat->count)
         for (const auto &track : tracks)
@@ -2331,25 +2445,42 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         if (!opacity)
             return;
         output.push({ .property = property, .value = String::make(value), .important = important, .number = Some(rstd::cmp::min(1., rstd::cmp::max(0., *opacity))) });
-    } else if (property == P::GridRow || property == P::GridColumn || property == P::GridColumnEnd) {
+    } else if (property >= P::GridRow && property <= P::GridColumnEnd) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "auto"_str)) {
             Tokenizer cursor(value);
-            const auto first = cursor.read_components(""_str, true);
-            const bool span = same_keyword(first, "span"_str);
-            cursor.skip_space();
-            if (span && property == P::GridRow)
+            bool span {};
+            while (cursor.skip_space(), !cursor.end()) {
+                if (auto name = cursor.identifier()) {
+                    if (!span && same_keyword(name->as_str(), "span"_str)) {
+                        if ((result.grid_line || result.grid_name) && !cursor.end())
+                            return;
+                        span = true;
+                    } else if (!result.grid_name && grid_name(name->as_str())) {
+                        result.grid_name = Some(rstd::sync::Arc<String>::make(rstd::move(name).unwrap()));
+                    } else {
+                        return;
+                    }
+                    if (!cursor.end() && !cursor.skip_space())
+                        return;
+                } else {
+                    const auto line = rstd::from_str<i32>(cursor.read_components(""_str, true));
+                    if (result.grid_line || !line || *line == i32())
+                        return;
+                    const int limit = int(GridStyle::track_limit);
+                    result.grid_line = rstd::cmp::max(-limit, rstd::cmp::min(limit, line->to_primitive()));
+                }
+            }
+            if (!result.grid_line && !result.grid_name)
                 return;
-            const auto line = rstd::from_str<i32>(span ? (cursor.end() ? "1"_str : cursor.read_components(""_str, true)) : first);
-            if (!line || *line == i32() || !cursor.end() || ((span || property == P::GridRow) && *line < i32()))
-                return;
-            const int limit = int(GridStyle::track_limit);
-            const auto number = rstd::cmp::max(-limit, rstd::cmp::min(limit, line->to_primitive()));
-            if (span)
-                result.grid_span = Index(number);
-            else
-                result.grid_line = number;
+            if (span) {
+                if (result.grid_line < 0)
+                    return;
+                result.grid_span = result.grid_line ? Index(result.grid_line) : 1u;
+                result.grid_line = 0;
+            }
         }
+        result.value = grid_edge_text(result.grid_line, result.grid_span, result.grid_name);
         output.push(rstd::move(result));
     } else if (property == P::GridAutoRows) {
         if (auto track = grid_track(value)) {
@@ -2359,22 +2490,48 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         }
     } else if (property == P::GridTemplateRows || property == P::GridTemplateColumns) {
         Declaration result { property, String::make(value), important };
-        if (grid_tracks(value, result.tracks, &result.grid_repeat))
+        Vec<GridLineNames> lines;
+        if (grid_tracks(value, result.tracks, lines, &result.grid_repeat)) {
+            if (!lines.is_empty())
+                result.grid_lines = Some(rstd::sync::Arc<Vec<GridLineNames>>::make(rstd::move(lines)));
             output.push(rstd::move(result));
+        }
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
                 property == P::RowGap || property == P::ColumnGap || property == P::FlexBasis ||
                 property == P::Size || property == P::LineHeight || property == P::BorderRadius || property == P::Indent ||
-                (property >= P::Top && property <= P::Left) || (property >= P::MarginTop && property <= P::PaddingLeft)) &&
+                (property >= P::Top && property <= P::Left) || (property >= P::ScrollMarginTop && property <= P::PaddingLeft)) &&
                value->contains("("_str)) {
         auto sum = calculation(value);
         if (!sum || (sum->is_number() && property != P::LineHeight))
             return;
+        if (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft)
+            for (const auto &term : sum->terms)
+                if (term.has_percentage())
+                    return;
         Declaration result { property, String::make(value), important };
         if (sum->is_number())
             result.number = Some(rstd::cmp::max(0., sum->number));
-        else
+        else {
             result.terms = rstd::move(sum->terms);
+            bool percentage {}, pixels {}, linear = true;
+            for (const auto &term : result.terms) {
+                percentage |= term.unit == LengthUnit::Percent;
+                pixels |= term.unit == LengthUnit::Px;
+                linear &= term.is_simple() && (term.unit == LengthUnit::Percent || term.unit == LengthUnit::Px);
+            }
+            if (linear && percentage && pixels)
+                result.value = computed_sum(result.terms.as_slice(), 0, 0, {}).computed_value();
+        }
+        output.push(rstd::move(result));
+    } else if (property >= P::ScrollMarginTop && property <= P::ScrollPaddingLeft) {
+        const bool padding = property >= P::ScrollPaddingTop;
+        auto parsed = length(value, padding);
+        if (!parsed || (padding ? parsed->value < 0 : parsed->unit == LengthUnit::Percent))
+            return;
+        Declaration result { property, parsed->unit == LengthUnit::Px ? parsed->computed_value() : String::make(value), important };
+        if (parsed->unit != LengthUnit::Auto)
+            result.terms.push(parsed.unwrap());
         output.push(rstd::move(result));
     } else if (property >= P::BackgroundOrigin && property <= P::MaskSize) {
         const bool mask = property >= P::MaskOrigin;
@@ -2616,7 +2773,7 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
         Tokenizer cursor { trim(list.read_components(","_str)) };
         if (mask && !list.end())
             return;
-        bool after_slash {};
+        bool after_slash {}, scroll {};
         while (cursor.skip_space(), !cursor.end()) {
             if (cursor.take('/')) {
                 if (after_slash || position.is_empty())
@@ -2632,6 +2789,10 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
                     return;
                 repeat = Some(ref<str>(word));
                 layer.repeat = *mode;
+            } else if (!mask && same_keyword(word, "scroll"_str)) {
+                if (scroll)
+                    return;
+                scroll = true;
             } else if (auto box = lookup(word, background_boxes)) {
                 if (clip)
                     return;
@@ -2656,7 +2817,7 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
                 field.push_str(word);
             }
         }
-        if ((after_slash && size.is_empty()) || (!repeat && !image && !origin && !color && position.is_empty()))
+        if ((after_slash && size.is_empty()) || (!repeat && !image && !origin && !color && !scroll && position.is_empty()))
             return;
         if (!position.is_empty()) {
             auto parsed = object_position(position.as_str(), P::BackgroundPosition);
@@ -2696,20 +2857,70 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
     emit(fields.size, sizes);
 }
 
+auto grid_placement(ref<str> name) -> bool {
+    return same_keyword(name, "grid-column"_str) || same_keyword(name, "grid-row"_str) || same_keyword(name, "grid-area"_str);
+}
+
+auto grid_implicit_edge(const Declaration &edge) -> bool {
+    return edge.resolved != Resolution::Specified || (edge.grid_name && !edge.grid_line && !edge.grid_span);
+}
+
+auto grid_shorthand_text(usize count, auto text, auto implicit_edge) -> String {
+    while (count > usize(1)) {
+        const auto first = count == usize(4) ? usize(1) : usize();
+        if (text(count - usize(1)) != (implicit_edge(first) ? text(first) : "auto"_str))
+            break;
+        --count;
+    }
+    String result;
+    for (usize i {}; i < count; ++i) {
+        if (i != usize())
+            result.push_str(" / "_str);
+        result.push_str(text(i));
+    }
+    return result;
+}
+
+void grid_shorthand(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
+    const bool area = same_keyword(name, "grid-area"_str);
+    const bool row = same_keyword(name, "grid-row"_str);
+    const P properties[] { area || row ? P::GridRow : P::GridColumn,
+                           area ? P::GridColumn : row ? P::GridRowEnd
+                                                      : P::GridColumnEnd,
+                           P::GridRowEnd,
+                           P::GridColumnEnd };
+    const unsigned count = area ? 4 : 2;
+    const auto first = output.len();
+    Tokenizer cursor(value);
+    for (unsigned i {}; i < count; ++i) {
+        if (!i || cursor.take('/')) {
+            auto part = trim(cursor.read_components("/"_str));
+            if ((i || !cursor.end()) && resolution(part) != Resolution::Specified) {
+                output.truncate(first);
+                return;
+            }
+            declare(output, properties[i], part, important);
+            if (output.len() != first + usize(i + 1)) {
+                output.truncate(first);
+                return;
+            }
+        } else {
+            const auto &start = output[first + usize(i == 3)];
+            if (grid_implicit_edge(start))
+                output.push({ .property = properties[i], .value = start.value.clone(), .important = important, .grid_name = start.grid_name.clone() });
+            else
+                output.push({ properties[i], String::make("auto"_str), important });
+        }
+    }
+    if (!cursor.end())
+        output.truncate(first);
+}
+
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (auto property = lookup(name, properties)) {
         declare(output, *property, value, important);
-    } else if (same_keyword(name, "grid-column"_str)) {
-        Tokenizer cursor(value);
-        const auto start = trim(cursor.read_components("/"_str));
-        const auto end = cursor.take('/')                             ? trim(cursor.read_components(""_str))
-                         : resolution(value) == Resolution::Specified ? "auto"_str
-                                                                      : value;
-        const auto before = output.len();
-        declare(output, P::GridColumn, start, important);
-        declare(output, P::GridColumnEnd, end, important);
-        if (output.len() != before + usize(2))
-            output.truncate(before);
+    } else if (grid_placement(name)) {
+        grid_shorthand(output, name, value, important);
     } else if (same_keyword(name, "flex"_str)) {
         flex_shorthand(output, value, important);
     } else if (same_keyword(name, "flex-flow"_str)) {
@@ -2754,6 +2965,10 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
             output.truncate(before);
     } else if (same_keyword(name, "inset"_str)) {
         edges(output, P::Top, value, important);
+    } else if (same_keyword(name, "scroll-margin"_str)) {
+        edges(output, P::ScrollMarginTop, value, important);
+    } else if (same_keyword(name, "scroll-padding"_str)) {
+        edges(output, P::ScrollPaddingTop, value, important);
     } else if (same_keyword(name, "margin"_str)) {
         edges(output, P::MarginTop, value, important);
     } else if (same_keyword(name, "padding"_str)) {
@@ -2793,21 +3008,38 @@ auto custom_name(ref<str> name) -> bool {
     return name->len() > usize(2) && name->starts_with("--"_str);
 }
 
-auto next_variable(Tokenizer &cursor) -> Option<usize> {
+struct VariableUse {
+    usize start;
+    bool environment;
+};
+
+auto next_variable(Tokenizer &cursor) -> Option<VariableUse> {
     while (!cursor.end()) {
         if (cursor.peek() == '"' || cursor.peek() == '\'') {
             cursor.quoted();
         } else if (cursor.starts_identifier()) {
             const auto start = cursor.position();
             auto word = cursor.identifier();
-            if (word && same_keyword(word->as_str(), "var"_str) && cursor.take('('))
-                return Some(usize(start));
+            if (word && cursor.take('(')) {
+                const bool environment = same_keyword(word->as_str(), "env"_str);
+                if (environment || same_keyword(word->as_str(), "var"_str))
+                    return Some(VariableUse { start, environment });
+            }
             if (cursor.position() == start)
                 cursor.advance();
         } else {
             cursor.advance();
         }
     }
+    return None();
+}
+
+auto environment_value(ref<str> name) -> Option<ref<str>> {
+    // The layout viewport currently has no cutouts or occluded edges.
+    const ref<str> insets[] { "safe-area-inset-top"_str, "safe-area-inset-right"_str, "safe-area-inset-bottom"_str, "safe-area-inset-left"_str, "safe-area-max-inset-top"_str, "safe-area-max-inset-right"_str, "safe-area-max-inset-bottom"_str, "safe-area-max-inset-left"_str };
+    for (auto inset : insets)
+        if (name == inset)
+            return Some("0px"_str);
     return None();
 }
 
@@ -2961,20 +3193,38 @@ auto media_conditions(Tokenizer &cursor, MediaQuery query) -> Option<MediaQuery>
         cursor.skip_space();
         const auto feature = cursor.identifier();
         cursor.skip_space();
-        if (!feature || !cursor.take(':'))
+        if (!feature)
             return None();
-        const auto dimension = length(trim(cursor.read_components(")"_str)));
-        if (!dimension || dimension->unit == LengthUnit::Percent || dimension->unit == LengthUnit::Vh ||
-            dimension->unit == LengthUnit::Vw || !cursor.take(')'))
+        if (same_keyword(feature->as_str(), "prefers-color-scheme"_str)) {
+            if (cursor.take(':')) {
+                cursor.skip_space();
+                const auto scheme = cursor.identifier();
+                if (scheme && same_keyword(scheme->as_str(), "light"_str))
+                    query.dark = false;
+                else if (scheme && same_keyword(scheme->as_str(), "dark"_str))
+                    query.light = false;
+                else
+                    return None();
+                cursor.skip_space();
+            }
+        } else {
+            if (!cursor.take(':'))
+                return None();
+            const auto dimension = length(trim(cursor.read_components(")"_str)));
+            if (!dimension || dimension->unit == LengthUnit::Percent || dimension->unit == LengthUnit::Vh ||
+                dimension->unit == LengthUnit::Vw)
+                return None();
+            const auto limit = computed_length(*dimension, 16, 16).value;
+            if (same_keyword(feature->as_str(), "max-width"_str))
+                query.maximum = rstd::cmp::min(query.maximum, limit);
+            else if (same_keyword(feature->as_str(), "min-width"_str))
+                query.minimum = rstd::cmp::max(query.minimum, limit);
+            else
+                return None();
+            query.conditional = true;
+        }
+        if (!cursor.take(')'))
             return None();
-        const auto limit = computed_length(*dimension, 16, 16).value;
-        if (same_keyword(feature->as_str(), "max-width"_str))
-            query.maximum = rstd::cmp::min(query.maximum, limit);
-        else if (same_keyword(feature->as_str(), "min-width"_str))
-            query.minimum = rstd::cmp::max(query.minimum, limit);
-        else
-            return None();
-        query.conditional = true;
         cursor.skip_space();
         if (cursor.end())
             return Some(query);
@@ -3208,14 +3458,14 @@ struct Winners {
 };
 
 struct Cascade : Winners {
-    Option<Box<Winners>> before, after;
+    Option<Box<Winners>> parts[unsigned(PseudoElement::None)];
 };
 
 void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight = {},
            bool in_line = false, usize order = {}, PseudoElement pseudo = PseudoElement::None) {
     Winners *winners = &cascade;
     if (pseudo != PseudoElement::None) {
-        auto &slot = pseudo == PseudoElement::Before ? cascade.before : cascade.after;
+        auto &slot = cascade.parts[unsigned(pseudo)];
         if (!slot)
             slot = Some(Box<Winners>::make());
         winners = &**slot;
@@ -3276,6 +3526,18 @@ auto mask_layer(ComputedStyle &style) -> MaskLayer & {
     return **style.mask;
 }
 
+auto scroll_edge(auto &spacing, Property property) -> auto & {
+    auto &edges = property >= P::ScrollPaddingTop ? spacing.padding : spacing.margin;
+    constexpr Length Edges::*sides[] { &Edges::top, &Edges::right, &Edges::bottom, &Edges::left };
+    return edges.*sides[(unsigned(property) - unsigned(P::ScrollMarginTop)) % 4];
+}
+
+auto scroll_length(ComputedStyle &style, Property property) -> Length & {
+    if (!style.scroll_spacing)
+        style.scroll_spacing = Some(Box<ScrollSpacing>::make());
+    return scroll_edge(**style.scroll_spacing, property);
+}
+
 void copy_property(Property property, ComputedStyle &style, LineHeight &metadata, const ComputedStyle &other,
                    const LineHeight &other_metadata) {
     switch (property) {
@@ -3284,6 +3546,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::BorderCollapse:
         style.border_collapse = other.border_collapse;
+        break;
+    case P::TableLayout:
+        style.fixed_table = other.fixed_table;
         break;
     case P::BorderSpacing:
         style.border_spacing = other.border_spacing;
@@ -3366,13 +3631,22 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::GridRow:
         style.grid.row = other.grid.row;
+        style.grid.row_name = other.grid.row_name.clone();
+        style.grid.row_start_span = other.grid.row_start_span;
+        break;
+    case P::GridRowEnd:
+        style.grid.row_end = other.grid.row_end;
+        style.grid.row_end_name = other.grid.row_end_name.clone();
+        style.grid.row_end_span = other.grid.row_end_span;
         break;
     case P::GridColumn:
         style.grid.column = other.grid.column;
+        style.grid.column_name = other.grid.column_name.clone();
         style.grid.column_start_span = other.grid.column_start_span;
         break;
     case P::GridColumnEnd:
         style.grid.column_end = other.grid.column_end;
+        style.grid.column_end_name = other.grid.column_end_name.clone();
         style.grid.column_end_span = other.grid.column_end_span;
         break;
     case P::GridAutoRows:
@@ -3381,10 +3655,12 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::GridTemplateRows:
         style.grid.rows = other.grid.rows.clone();
         style.grid.row_repeat = other.grid.row_repeat;
+        style.grid.row_lines = other.grid.row_lines.clone();
         break;
     case P::GridTemplateColumns:
         style.grid.columns = other.grid.columns.clone();
         style.grid.column_repeat = other.grid.column_repeat;
+        style.grid.column_lines = other.grid.column_lines.clone();
         break;
     case P::AlignContent:
         style.flex.align_content = other.flex.align_content;
@@ -3510,6 +3786,16 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Indent:
         style.text_indent = other.text_indent;
         break;
+    case P::ScrollMarginTop:
+    case P::ScrollMarginRight:
+    case P::ScrollMarginBottom:
+    case P::ScrollMarginLeft:
+    case P::ScrollPaddingTop:
+    case P::ScrollPaddingRight:
+    case P::ScrollPaddingBottom:
+    case P::ScrollPaddingLeft:
+        scroll_length(style, property) = scroll_edge(other.scroll_edges(), property);
+        break;
     case P::MarginTop:
         style.margin.top = other.margin.top;
         break;
@@ -3610,6 +3896,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         if (!declaration.terms.is_empty()) {
             auto result = computed_sum(declaration.terms.as_slice(), em_size, root_em, viewport);
             const bool signed_length = (property >= P::MarginTop && property <= P::MarginLeft) ||
+                                       (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft) ||
                                        (property >= P::Top && property <= P::Left) || property == P::Indent;
             if (!signed_length && result.unit == LengthUnit::Px)
                 result.value = rstd::cmp::max(0., result.value);
@@ -3639,6 +3926,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::BorderCollapse:
         style.border_collapse = lookup(value, border_collapse).unwrap();
+        break;
+    case P::TableLayout:
+        style.fixed_table = lookup(value, table_layout).unwrap();
         break;
     case P::BorderSpacing: {
         const auto &terms = declaration.terms;
@@ -3730,14 +4020,23 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.flex.basis = style.flex.content_basis ? Length { 0, LengthUnit::Auto } : dimension();
         break;
     case P::GridRow:
-        style.grid.row = Index(declaration.grid_line);
+        style.grid.row = declaration.grid_line;
+        style.grid.row_name = declaration.grid_name.clone();
+        style.grid.row_start_span = declaration.grid_span;
+        break;
+    case P::GridRowEnd:
+        style.grid.row_end = declaration.grid_line;
+        style.grid.row_end_name = declaration.grid_name.clone();
+        style.grid.row_end_span = declaration.grid_span;
         break;
     case P::GridColumn:
         style.grid.column = declaration.grid_line;
+        style.grid.column_name = declaration.grid_name.clone();
         style.grid.column_start_span = declaration.grid_span;
         break;
     case P::GridColumnEnd:
         style.grid.column_end = declaration.grid_line;
+        style.grid.column_end_name = declaration.grid_name.clone();
         style.grid.column_end_span = declaration.grid_span;
         break;
     case P::GridAutoRows:
@@ -3760,6 +4059,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
             break;
         }
         (property == P::GridTemplateRows ? style.grid.row_repeat : style.grid.column_repeat) = declaration.grid_repeat;
+        (property == P::GridTemplateRows ? style.grid.row_lines : style.grid.column_lines) = declaration.grid_lines.clone();
         auto &tracks = property == P::GridTemplateRows ? style.grid.rows : style.grid.columns;
         tracks = declaration.tracks.clone();
         for (auto &track : tracks)
@@ -3894,6 +4194,16 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::Indent:
         style.text_indent = dimension();
+        break;
+    case P::ScrollMarginTop:
+    case P::ScrollMarginRight:
+    case P::ScrollMarginBottom:
+    case P::ScrollMarginLeft:
+    case P::ScrollPaddingTop:
+    case P::ScrollPaddingRight:
+    case P::ScrollPaddingBottom:
+    case P::ScrollPaddingLeft:
+        scroll_length(style, property) = dimension();
         break;
     case P::MarginTop:
         style.margin.top = dimension();
@@ -4497,6 +4807,15 @@ struct StyleDeclaration::State {
         const auto important = members[usize()]->important;
         if (!value)
             return important;
+        if (grid_placement(name)) {
+            *value = grid_shorthand_text(members.len(), [&](usize i) {
+                return members[i]->value.as_str();
+            },
+                                         [&](usize i) {
+                                             return grid_implicit_edge(*members[i]);
+                                         });
+            return important;
+        }
         const auto count = shorthand_count(members.len(), [&](unsigned i, unsigned j) {
             return members[usize(i)]->value == members[usize(j)]->value;
         });
@@ -4623,8 +4942,8 @@ struct StyleCache::State {
     unsigned adjacent {};
     bool first_child {}, last_child {}, empty_selector {}, indexed_children {};
     bool validity_selector {};
-    bool focus_selector {}, within_selector {}, hover_selector {}, focus_visible {};
-    Vec<NodeHandle> focus_chain, within_chain, hover_chain;
+    bool focus_selector {}, within_selector {}, hover_selector {}, active_selector {}, focus_visible {};
+    Vec<NodeHandle> focus_chain, within_chain, hover_chain, active_chain;
     Vec<const Compound *> filtered_siblings;
     RelativeAnchors anchors;
     Vec<ComputedStyle> styles;
@@ -4686,6 +5005,7 @@ struct StyleCache::State {
                 focus_selector |= condition.match == Match::Focus || condition.match == Match::FocusVisible;
                 within_selector |= condition.match == Match::FocusWithin;
                 hover_selector |= condition.match == Match::Hover;
+                active_selector |= condition.match == Match::Active;
                 validity_selector |= condition.match == Match::Valid || condition.match == Match::Invalid;
             }
             for (const auto &predicate : part.predicates) {
@@ -4755,11 +5075,12 @@ struct StyleCache::State {
         applicability.clear();
         adjacent = 0;
         first_child = last_child = empty_selector = indexed_children = false;
-        validity_selector = focus_selector = within_selector = hover_selector = false;
+        validity_selector = focus_selector = within_selector = hover_selector = active_selector = false;
         if (!incremental) {
             focus_chain.clear();
             within_chain.clear();
             hover_chain.clear();
+            active_chain.clear();
         }
         filtered_siblings.clear();
         usize order {};
@@ -4887,13 +5208,21 @@ struct StyleCache::State {
             String result;
             usize start {};
             while (auto token = next_variable(cursor)) {
-                result.push_str(cursor.view(start, *token));
+                result.push_str(cursor.view(start, token->start));
                 cursor.skip_space();
                 const auto name = cursor.identifier();
-                if (!name || !custom_name(name->as_str()))
+                if (!name || (!token->environment && !custom_name(name->as_str())))
                     return None();
                 cursor.skip_space();
-                const auto value = lookup(name->as_str(), depth + 1);
+                auto value = token->environment ? environment_value(name->as_str()) : lookup(name->as_str(), depth + 1);
+                if (token->environment) {
+                    while (!cursor.end() && cursor.peek() != ')' && cursor.peek() != ',') {
+                        if (!rstd::from_str<u32>(cursor.read_components(",)"_str, true)))
+                            return None();
+                        cursor.skip_space();
+                        value = None();
+                    }
+                }
                 Option<String> fallback;
                 if (cursor.take(',')) {
                     const auto raw = cursor.read_components(")"_str);
@@ -5024,7 +5353,7 @@ struct StyleCache::State {
             return None();
         }
         if (content->is_empty() && (box.atomic_inline() || out_of_flow(box.position)))
-            return Some(Box<GeneratedText>::make(GeneratedText { {}, box.color, box.white_space, Some(Box<ComputedStyle>::make(rstd::move(box))) }));
+            return Some(Box<GeneratedText>::make(GeneratedText { {}, rstd::move(box) }));
         if (out_of_flow(box.position))
             return None();
         if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both &&
@@ -5032,7 +5361,7 @@ struct StyleCache::State {
             parent.clears_floats_after = true;
         if (content->is_empty() || box.display != Display::Inline)
             return None();
-        return Some(Box<GeneratedText>::make(GeneratedText { rstd::move(*content), box.color, box.white_space }));
+        return Some(Box<GeneratedText>::make(GeneratedText { rstd::move(*content), rstd::move(box) }));
     }
 
     using HintCache = rstd::collections::HashMap<String, Vec<Declaration>>;
@@ -5125,8 +5454,22 @@ struct StyleCache::State {
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
         style.strike |= parent.strike;
-        style.before = generated(cascade.before, id, false);
-        style.after = generated(cascade.after, id, true);
+        style.before = generated(cascade.parts[unsigned(PseudoElement::Before)], id, false);
+        style.after = generated(cascade.parts[unsigned(PseudoElement::After)], id, true);
+        if (node.role == ContentRole::Progress) {
+            auto background = [&](PseudoElement part) {
+                auto &winners = cascade.parts[unsigned(part)];
+                if (!winners)
+                    return Color {};
+                ComputedStyle box;
+                LineHeight metadata;
+                Vec<Variable> variables;
+                compute(**winners, box, metadata, style, flags[usize(id)].line, id, variables);
+                return box.display == Display::None || box.visibility != Visibility::Visible ? Color {} : box.background;
+            };
+            style.progress_track = background(PseudoElement::ProgressBar);
+            style.progress_value = background(PseudoElement::ProgressValue);
+        }
     }
 
     void invalidate(NodeId id) {
@@ -5417,12 +5760,16 @@ struct StyleCache::State {
             update_focus(document, focus_chain, false);
         if (within_selector)
             update_focus(document, within_chain, true);
-        if (hover_selector) {
+        auto update_pointer = [&](slice<NodeId> targets, Vec<NodeHandle> &chain) {
             Vec<NodeHandle> current;
-            for (auto id : document.hovered_elements())
+            for (auto id : targets)
                 current.push(document.handle(id));
-            update_chain(document, hover_chain, rstd::move(current), true);
-        }
+            update_chain(document, chain, rstd::move(current), true);
+        };
+        if (hover_selector)
+            update_pointer(document.hovered_elements(), hover_chain);
+        if (active_selector)
+            update_pointer(document.pressed_elements(), active_chain);
         focus_visible = document.focus_visible();
         // Selecting one radio can silently clear :checked on a different branch.
         if (!flags[usize(document.root())].dirty && radio_revision != document.radio_revision()) {
@@ -5571,6 +5918,37 @@ auto ComputedStyle::svg_presentation(bool root) const -> String {
 }
 
 auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) const -> String {
+    if (name->starts_with("grid-"_str)) {
+        struct Edge {
+            int number;
+            Index span;
+            const GridLineName &name;
+        };
+        const Edge edges[] { { grid.row, grid.row_start_span, grid.row_name },
+                             { grid.column, grid.column_start_span, grid.column_name },
+                             { grid.row_end, grid.row_end_span, grid.row_end_name },
+                             { grid.column_end, grid.column_end_span, grid.column_end_name } };
+        const ref<str> properties[] { "grid-row-start"_str, "grid-column-start"_str, "grid-row-end"_str, "grid-column-end"_str };
+        for (unsigned i {}; i < 4; ++i)
+            if (name == properties[i])
+                return grid_edge_text(edges[i].number, edges[i].span, edges[i].name);
+        if (grid_placement(name)) {
+            const bool area = name == "grid-area"_str;
+            const auto count = area ? usize(4) : usize(2);
+            const auto edge = [&](usize i) -> const Edge & {
+                return edges[area ? i.to_primitive() : i.to_primitive() * 2 + (name == "grid-column"_str)];
+            };
+            String values[4];
+            for (usize i {}; i < count; ++i)
+                values[i.to_primitive()] = grid_edge_text(edge(i).number, edge(i).span, edge(i).name);
+            return grid_shorthand_text(count, [&](usize i) {
+                return values[i.to_primitive()].as_str();
+            },
+                                       [&](usize i) {
+                                           return edge(i).name && !edge(i).span && !edge(i).number;
+                                       });
+        }
+    }
     if (name->starts_with("border-inline-start-"_str) || name->starts_with("border-inline-end-"_str)) {
         const bool start = name->starts_with("border-inline-start-"_str);
         const auto prefix = start ? "border-inline-start-"_str : "border-inline-end-"_str;
@@ -5612,19 +5990,15 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(box_sizing, border_box);
     if (name == "border-collapse"_str)
         return String::make(border_collapse ? "collapse"_str : "separate"_str);
+    if (name == "table-layout"_str)
+        return String::make(fixed_table ? "fixed"_str : "auto"_str);
     if (name == "border-spacing"_str)
         return border_spacing.width == border_spacing.height ? rstd::format("{}px", border_spacing.width)
                                                              : rstd::format("{}px {}px", border_spacing.width, border_spacing.height);
     if (name == "text-align"_str)
         return keyword(alignments, text_align);
-    auto dimension = [](Length value) -> String {
-        if (value.unit == LengthUnit::Px)
-            return rstd::format("{}px", value.value);
-        if (value.unit == LengthUnit::Percent && value.is_simple())
-            return rstd::format("{}%", value.value);
-        if (value.unit == LengthUnit::Auto)
-            return String::make("auto"_str);
-        return {};
+    auto dimension = [](const Length &value) {
+        return value.computed_value();
     };
     if (name == "vertical-align"_str)
         return vertical_shift != Length {} ? dimension(vertical_shift) : keyword(verticals, vertical_align);
@@ -5662,6 +6036,11 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(border_style, [&](BorderStyle value) {
             return keyword(border_styles, value);
         });
+    if (name == "scroll-margin"_str || name == "scroll-padding"_str) {
+        const auto &edges = name == "scroll-margin"_str ? scroll_edges().margin : scroll_edges().padding;
+        const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
+        return sides(values, dimension);
+    }
     if (name == "padding"_str || name == "border-width"_str || name == "margin"_str) {
         const auto &edges = name == "padding"_str ? padding : name == "margin"_str ? margin
                                                                                    : border_width;
@@ -5669,6 +6048,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(values, dimension);
     }
     const auto p = lookup(name, properties);
+    if (p && *p >= P::ScrollMarginTop && *p <= P::ScrollPaddingLeft)
+        return dimension(scroll_edge(scroll_edges(), *p));
     if (p && *p >= P::MaskOrigin && *p <= P::MaskSize) {
         const MaskLayer initial;
         const auto &layer = mask ? **mask : initial;

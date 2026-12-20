@@ -86,6 +86,7 @@ enum class ContentRole { Normal,
                          Frame,
                          TextInput,
                          TextArea,
+                         Progress,
                          Select };
 enum class ControlKind { None,
                          Text,
@@ -139,6 +140,12 @@ struct ElementNamespace {
 struct TableHints {
     String cell, row, section, column_group;
 };
+struct Progress {
+    Scalar maximum { 1 };
+    Option<Scalar> amount;
+    auto value() const -> Scalar { return amount ? rstd::cmp::min(*amount, maximum) : 0; }
+    auto position() const -> Scalar { return amount ? value() / maximum : -1; }
+};
 struct Node {
     NodeKind kind { NodeKind::Document };
     Namespace ns { Namespace::None };
@@ -148,6 +155,7 @@ struct Node {
     NodeId document {};
     String name, text, hint, link, resource;
     Option<Box<TableHints>> table_hints;
+    Option<Box<Progress>> progress_state;
     Option<Box<DocumentTypeIds>> document_type_ids;
     Option<Box<ElementNamespace>> element_namespace;
     Option<Size> local_image;
@@ -198,8 +206,9 @@ struct Node {
         return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
                                                               (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
     }
+    auto progress() const -> Progress { return progress_state ? **progress_state : Progress {}; }
     auto is_replaced_control() const -> bool {
-        return role == ContentRole::TextInput || role == ContentRole::TextArea || role == ContentRole::Select;
+        return role == ContentRole::TextInput || role == ContentRole::TextArea || role == ContentRole::Select || role == ContentRole::Progress;
     }
     auto is_replaced() const -> bool { return has_image() || role == ContentRole::Frame || is_replaced_control(); }
     auto parent_or_host() const -> NodeId { return parent != no_node ? parent : host; }
@@ -250,6 +259,8 @@ class Document {
     NodeId focused_ { no_node };
     NodeId hovered_ { no_node };
     mutable Vec<NodeId> hover_path_;
+    Vec<NodeId> pressed_path_;
+    void interaction_path(NodeId target, Vec<NodeId> &path) const;
     bool focus_visible_ {};
     void clear_interaction_state(NodeId subtree);
     NameCase names_;
@@ -321,6 +332,8 @@ class Document {
     auto interaction_parent(NodeId id) const -> NodeId;
     auto set_hovered_element(NodeId id) -> bool;
     auto hovered_elements() const [[clang::lifetimebound]] -> slice<NodeId>;
+    auto set_pressed_element(NodeId id) -> bool;
+    auto pressed_elements() const [[clang::lifetimebound]] -> slice<NodeId> { return pressed_path_.as_slice(); }
     auto focused_element() const -> NodeId { return focused_; }
     auto focus_visible() const -> bool { return focus_visible_; }
     void set_focused_element(NodeId id, bool visible);
