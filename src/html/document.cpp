@@ -14,11 +14,12 @@ using detail::TokenKind;
 
 constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 };
 constexpr auto default_css = R"css(
+html { font-family:serif; }
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
 head, title, style, script, meta, base, link, frame, param, template { display:none; }
-input, textarea, select, button { display:block; background:white; color:black; border:1px solid #999; padding:2px; }
+input, textarea, select, button { display:block; font-family:sans-serif; background:white; color:black; border:1px solid #999; padding:2px; }
 input[type=hidden], [hidden] { display:none; }
 input[type=checkbox], input[type=radio] { width:13px; height:13px; box-sizing:border-box; padding:0; }
 input[type=radio] { border-radius:50%; }
