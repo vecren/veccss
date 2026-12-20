@@ -44,7 +44,8 @@ enum class Overflow { Visible,
                       Hidden,
                       Scroll,
                       Auto };
-enum class TextOverflow { Clip, Ellipsis };
+enum class TextOverflow { Clip,
+                          Ellipsis };
 enum class Visibility { Visible,
                         Hidden,
                         Collapse };
@@ -231,7 +232,8 @@ struct FlexStyle : BoxAlignment {
     bool content_basis {};
 };
 struct GridTrack {
-    enum class Intrinsic { MinContent, MaxContent };
+    enum class Intrinsic { MinContent,
+                           MaxContent };
     Length size { 0, LengthUnit::Auto };
     Scalar fraction {};
     Option<Length> maximum;
@@ -265,7 +267,9 @@ struct GeneratedFloat {
     bool border_box;
 };
 struct SvgPaint {
-    enum class Kind { Solid, CurrentColor, None };
+    enum class Kind { Solid,
+                      CurrentColor,
+                      None };
     Kind kind { Kind::None };
     Color color {};
 };
@@ -412,8 +416,13 @@ class StyleSheet {
     StyleSheet(StyleSheet &&) noexcept;
     auto operator=(StyleSheet &&) noexcept -> StyleSheet &;
     using ResolveUrl = dyn<rstd::Fn<Option<String>(ref<str>)>>;
-    static auto parse(ref<str> css, StyleOrigin origin = StyleOrigin::Author, Option<ref<ResolveUrl>> resolve_url = {})
-        -> Result<StyleSheet, Error>;
+    struct Source {
+        String href;
+        bool origin_clean;
+    };
+    static auto parse(ref<str> css, StyleOrigin origin = StyleOrigin::Author, Option<ref<ResolveUrl>> resolve_url = {},
+                      Source source = { {}, true }) -> Result<StyleSheet, Error>;
+    auto source() const [[clang::lifetimebound]] -> const Source &;
     // Leading, unconditional @import URLs in source order.
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
     auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
@@ -428,7 +437,10 @@ class StyleSheet {
     auto style_rule_text(usize index) const -> String;
     auto selector_text(usize index) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto set_selector_text(usize index, ref<str> selector) -> bool;
-    enum class RuleError { Syntax, Index, Hierarchy, Unsupported };
+    enum class RuleError { Syntax,
+                           Index,
+                           Hierarchy,
+                           Unsupported };
     auto insert_rule(usize index, ref<str> text) -> Result<empty, RuleError>;
     auto delete_rule(usize index) -> Result<empty, RuleError>;
     auto shares_contents(const StyleSheet &other) const -> bool;

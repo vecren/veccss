@@ -691,6 +691,27 @@ auto screen_style(const Node &node) -> bool {
     return screen;
 }
 
+auto stylesheet_link(const Node &node) -> bool {
+    if (node.attribute("disabled"_str) || node.attribute("href"_str).unwrap_or(""_str)->is_empty())
+        return false;
+    const auto rel = node.attribute("rel"_str).unwrap_or(""_str);
+    bool style {};
+    for (usize i {}; i < size(rel);) {
+        if (white(byte(rel, i))) {
+            ++i;
+            continue;
+        }
+        const auto start = i;
+        while (i < size(rel) && !white(byte(rel, i)))
+            ++i;
+        const auto token = cut(rel, start, i);
+        if (same_ascii(token, "alternate"_str))
+            return false;
+        style |= same_ascii(token, "stylesheet"_str);
+    }
+    return style;
+}
+
 class TreeBuilder {
     struct TextElement {
         NodeId node;
@@ -1246,24 +1267,7 @@ class TreeBuilder {
         if (!css_type(node))
             return Ok(empty {});
         if (linked) {
-            if (!screen_style(node))
-                return Ok(empty {});
-            auto rel = attr(id, "rel"_str);
-            bool style {};
-            for (usize i {}; i < size(rel);) {
-                if (white(byte(rel, i))) {
-                    ++i;
-                    continue;
-                }
-                auto start = i;
-                while (i < size(rel) && !white(byte(rel, i)))
-                    ++i;
-                auto token = cut(rel, start, i);
-                if (same_ascii(token, "alternate"_str))
-                    return Ok(empty {});
-                style |= same_ascii(token, "stylesheet"_str);
-            }
-            if (style && !attr(id, "href"_str)->is_empty() && !result_.tree.attribute(id, "disabled"_str))
+            if (stylesheet_link(node))
                 result_.linked_styles.push({ id, result_.sheets.len() });
         } else {
             auto sheet = result_.inline_sheet(id);
@@ -2261,10 +2265,24 @@ auto HtmlDocument::inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previou
 }
 
 void HtmlDocument::insert_loaded_sheet(usize index, StyleSheet sheet, NodeHandle owner, bool imported) {
-    sheet.associate(imported ? NodeHandle {} : owner, {}, ++next_sheet_);
+    NodeHandle scope {};
+    if (owner.id != no_node && tree.handle(owner.id) == owner) {
+        const auto root = tree.tree_root(owner.id);
+        if (root != tree.root())
+            scope = tree.handle(root);
+        sheet.set_matching(screen_style(tree.node(owner.id)));
+    }
+    sheet.associate(imported ? NodeHandle {} : owner, scope, ++next_sheet_);
     if (imported)
         sheet.set_import_owner(owner);
     sheets.insert(index, rstd::move(sheet));
+}
+
+void HtmlDocument::replace_linked_sheet(NodeHandle owner, StyleSheet sheet) {
+    sheets.retain([&](const StyleSheet &old) {
+        return old.owner() != owner && old.import_owner() != owner;
+    });
+    insert_loaded_sheet(sheets.len(), rstd::move(sheet), owner, false);
 }
 
 auto HtmlDocument::invalidate_style_block(NodeId id) -> bool {
@@ -2275,6 +2293,7 @@ auto HtmlDocument::invalidate_style_block(NodeId id) -> bool {
 }
 
 void HtmlDocument::refresh_style_sheets() {
+    linked_styles.clear();
     rstd::collections::HashMap<NodeId, StyleSheet> previous;
     rstd::collections::HashMap<NodeId, Vec<StyleSheet>> imports;
     auto old = rstd::exchange(sheets, Vec<StyleSheet> {});
@@ -2318,6 +2337,9 @@ void HtmlDocument::refresh_style_sheets() {
             auto existing = previous.remove(*id);
             const bool same_owner = existing && existing->owner() == tree.handle(*id) && existing->scope() == scope;
             if (name == "link"_str) {
+                if (!stylesheet_link(node))
+                    continue;
+                linked_styles.push({ *id, sheets.len() });
                 if (same_owner) {
                     existing->set_matching(screen_style(node));
                     append(rstd::move(existing).unwrap(), true);

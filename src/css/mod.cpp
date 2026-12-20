@@ -3859,6 +3859,7 @@ auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) c
 struct StyleSheet::State {
     struct Contents {
         StyleOrigin origin;
+        Source source;
         Vec<Rule> rules;
         Vec<String> imports;
         Vec<FontFace> faces;
@@ -3896,6 +3897,7 @@ StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state))
 StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
 auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
+auto StyleSheet::source() const -> const Source & { return state_->contents->source; }
 auto StyleSheet::imports() const -> slice<String> { return state_->contents->imports.as_slice(); }
 auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->contents->faces.as_slice(); }
 auto StyleSheet::rule_count() const -> usize { return state_->order.len(); }
@@ -3981,7 +3983,8 @@ auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
     return result;
 }
 
-auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url) -> Result<StyleSheet, Error> {
+auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>> resolve_url, Source source)
+    -> Result<StyleSheet, Error> {
     Vec<String> imports;
     Vec<FontFace> faces;
     Vec<SheetRule> order;
@@ -4011,6 +4014,7 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
     }
     auto contents = rstd::sync::Arc<State::Contents>::make(State::Contents {
         origin,
+        rstd::move(source),
         rstd::move(rules),
         rstd::move(imports),
         rstd::move(faces) });

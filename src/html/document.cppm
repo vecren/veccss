@@ -38,6 +38,7 @@ struct HtmlDocument {
     auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;
     auto inline_sheet(NodeId id) -> Result<StyleSheet, Error> { return inline_sheet(id, {}, nullptr); }
     void insert_loaded_sheet(usize index, StyleSheet sheet, NodeHandle owner, bool imported);
+    void replace_linked_sheet(NodeHandle owner, StyleSheet sheet);
     auto invalidate_style_block(NodeId id) -> bool;
     void refresh_style_sheets();
     void refresh_shadow_styles() { refresh_style_sheets(); }
