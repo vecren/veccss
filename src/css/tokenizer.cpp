@@ -1,4 +1,5 @@
 module veccss;
+import :css;
 import :css.tokenizer;
 import rstd.parse;
 
@@ -214,5 +215,33 @@ auto without_comments(ref<str> source) -> Option<String> {
         return None();
     result.push_str(input.view(copied, source->len()));
     return Some(rstd::move(result));
+}
+}
+
+namespace veccss {
+auto serialize_identifier(slice<u16> identifier) -> Vec<u16> {
+    constexpr auto hex = "0123456789abcdef";
+    Vec<u16> result;
+    result.reserve(identifier.len());
+    for (usize i {}; i < identifier.len(); ++i) {
+        const auto c = identifier[i].to_primitive();
+        if (!c) {
+            result.push(u16(0xfffd));
+        } else if (c >= 0x80) {
+            result.push(u16(c));
+        } else if (c <= 0x1f || c == 0x7f ||
+                   (css::digit(c) && (i == usize() || (i == usize(1) && identifier[usize()] == u16('-'))))) {
+            result.push(u16('\\'));
+            if (c >= 16)
+                result.push(u16(hex[c >> 4]));
+            result.push(u16(hex[c & 15]));
+            result.push(u16(' '));
+        } else {
+            if (!css::ident_char(c) || (c == '-' && identifier.len() == usize(1)))
+                result.push(u16('\\'));
+            result.push(u16(c));
+        }
+    }
+    return result;
 }
 }

@@ -462,6 +462,7 @@ class StyleSheet {
     void set_disabled(bool disabled) { disabled_ = disabled; }
 };
 
+auto serialize_identifier(slice<u16> identifier) -> Vec<u16>;
 auto supports_declaration(ref<str> property, ref<str> value) -> bool;
 auto supports_condition(ref<str> condition) -> bool;
 
