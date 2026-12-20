@@ -206,6 +206,13 @@ struct LinearGradient {
 enum class BackgroundOrigin { BorderBox,
                               PaddingBox,
                               ContentBox };
+struct BackgroundLayer {
+    BackgroundOrigin origin { BackgroundOrigin::PaddingBox };
+    BackgroundOrigin clip { BackgroundOrigin::BorderBox };
+    BackgroundRepeat repeat { BackgroundRepeat::Repeat };
+    ObjectPosition position { { {} }, { {} } };
+    BackgroundSize size;
+};
 struct BackgroundImage {
     String source;
     Option<rstd::sync::Arc<LinearGradient>> gradient;
@@ -339,7 +346,24 @@ struct ComputedStyle {
     ObjectPosition object_position;
     ImageRendering image_rendering { ImageRendering::Auto };
     Vec<BackgroundImage> background_images;
-    BackgroundOrigin background_origin { BackgroundOrigin::PaddingBox };
+    Vec<BackgroundOrigin> background_origins, background_clips;
+    Vec<BackgroundRepeat> background_repeats;
+    Vec<ObjectPosition> background_positions;
+    Vec<BackgroundSize> background_sizes;
+    auto background_layer(usize index) const -> BackgroundLayer {
+        BackgroundLayer result;
+        const auto select = [&](auto &field, const auto &values) {
+            if (!values.is_empty())
+                field = values[index % values.len()];
+        };
+        select(result.origin, background_origins);
+        select(result.clip, background_clips);
+        select(result.repeat, background_repeats);
+        select(result.position, background_positions);
+        select(result.size, background_sizes);
+        return result;
+    }
+    bool focus_outline { true };
     bool contained {};
     auto has_background_image() const -> bool {
         for (const auto &image : background_images)
@@ -347,9 +371,6 @@ struct ComputedStyle {
                 return true;
         return false;
     }
-    BackgroundSize background_size;
-    ObjectPosition background_position { { {} }, { {} } };
-    BackgroundRepeat background_repeat { BackgroundRepeat::Repeat };
     Length text_indent;
     String font_family;
     Vec<String> font_fallbacks;

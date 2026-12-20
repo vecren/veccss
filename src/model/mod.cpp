@@ -1282,9 +1282,7 @@ auto Document::is_password(NodeId id) const -> bool {
 }
 
 auto Document::supports_selection_type(ref<str> type) const -> bool {
-    for (auto excluded : { "hidden"_str, "email"_str, "date"_str, "month"_str, "week"_str, "time"_str,
-                           "datetime-local"_str, "number"_str, "range"_str, "color"_str, "checkbox"_str,
-                           "radio"_str, "file"_str, "submit"_str, "image"_str, "reset"_str, "button"_str })
+    for (auto excluded : { "hidden"_str, "email"_str, "date"_str, "month"_str, "week"_str, "time"_str, "datetime-local"_str, "number"_str, "range"_str, "color"_str, "checkbox"_str, "radio"_str, "file"_str, "submit"_str, "image"_str, "reset"_str, "button"_str })
         if (names_equal(type, excluded))
             return false;
     return true;
@@ -2021,7 +2019,7 @@ auto Document::set_control_value(NodeId id, ref<str> value, ControlValueSource s
     auto &field = nodes_[usize(id)];
     if (changed && control_kind(id) == ControlKind::Text) {
         const auto end = unsigned(next.len().to_primitive());
-        field.text_selection = {end, end};
+        field.text_selection = { end, end };
     }
     field.control_value = Some(rstd::move(next));
     return changed;

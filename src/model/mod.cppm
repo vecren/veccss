@@ -56,7 +56,8 @@ struct TextControlSelection {
     auto directed() const -> TextRange { return backward ? TextRange { end, start } : TextRange { start, end }; }
     auto operator==(const TextControlSelection &) const -> bool = default;
 };
-enum class ControlValueSource { Script, User };
+enum class ControlValueSource { Script,
+                                User };
 
 enum class NodeKind { Document,
                       DocumentType,
@@ -96,7 +97,10 @@ enum class ControlKind { None,
 enum class CompatibilityMode { NoQuirks,
                                LimitedQuirks,
                                Quirks };
-enum class DocumentFormat { Html, Xhtml, Xml, Svg };
+enum class DocumentFormat { Html,
+                            Xhtml,
+                            Xml,
+                            Svg };
 enum class Namespace { None,
                        Html,
                        Svg,

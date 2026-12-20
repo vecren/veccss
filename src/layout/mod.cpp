@@ -92,6 +92,16 @@ struct FloatBottoms {
     }
 };
 
+struct FloatRow {
+    Scalar left {}, right {}, bottom { -max_extent };
+
+    auto inside(Scalar width, Scalar x, Scalar child_width) const -> FloatRow {
+        const auto start = max(0., left - x);
+        const auto end = max(0., right - (width - x - child_width));
+        return start > 0 || end > 0 ? FloatRow { start, end, bottom } : FloatRow {};
+    }
+};
+
 struct FragmentMark {
     usize draws, boxes, links, positioned;
 };
@@ -106,6 +116,7 @@ struct Placement {
     Option<Scalar> containing_height;
     Option<Scalar> outer_height;
     FloatBottoms *floats {};
+    const FloatRow *row {};
     bool content_height {}, external_margins {};
     const BoxEdges *shared_borders {};
     bool table_cell {};
@@ -663,7 +674,17 @@ class DocumentLayout {
     TableCache *tables_ {};
     const StyleCache *style_cache_ {};
     const ComputedStyle *canvas_background_ {};
-    Option<Rect> canvas_origin_;
+    struct BackgroundBoxes {
+        Rect bounds;
+        BoxEdges border {}, padding {};
+        auto area(BackgroundOrigin box) const -> Rect {
+            if (box == BackgroundOrigin::BorderBox)
+                return bounds;
+            const auto inner = inset(bounds, border);
+            return box == BackgroundOrigin::ContentBox ? inset(inner, padding) : inner;
+        }
+    };
+    Option<BackgroundBoxes> canvas_origin_;
     Layout result_;
     Vec<PositionedChild> positioned_;
     struct PaintGroup {
@@ -1007,7 +1028,7 @@ class DocumentLayout {
         for (auto i = style.background_images.len(); i != usize();) {
             const auto &image = style.background_images[--i];
             if (image.gradient || (image.has_url() && (options_.image_size || options_.image_without_natural_size)))
-                visit(image);
+                visit(i, image);
         }
     }
 
@@ -1016,31 +1037,35 @@ class DocumentLayout {
             return;
         if (style.background.alpha)
             result_.draws_.push({ Layout::Kind::Fill, {}, style.background });
-        background_images(style, [&](const BackgroundImage &image) {
-            result_.draws_.push({ .kind = Layout::Kind::Image, .color = style.color, .source = image.source.clone(), .repeat = style.background_repeat, .rendering = style.image_rendering, .gradient = image.gradient.clone() });
+        background_images(style, [&](usize i, const BackgroundImage &image) {
+            result_.draws_.push({ .kind = Layout::Kind::Image, .color = style.color, .source = image.source.clone(), .repeat = style.background_layer(i).repeat, .rendering = style.image_rendering, .gradient = image.gradient.clone() });
         });
     }
 
-    auto update_background(usize index, Rect bounds, Rect area, const ComputedStyle &style, Scalar radius = 0) -> usize {
+    auto update_background(usize index, const BackgroundBoxes &boxes, const ComputedStyle &style, Scalar radius = 0, Option<Rect> canvas = {}) -> usize {
         if (style.visibility != Visibility::Visible)
             return index;
+        const auto clip = [&](auto &draw, BackgroundOrigin box) {
+            draw.bounds = canvas ? *canvas : boxes.area(box);
+            draw.radius = canvas ? 0 : inner_radius(boxes.bounds, draw.bounds, radius);
+        };
         if (style.background.alpha) {
-            auto &draw = result_.draws_[index++];
-            draw.bounds = bounds;
-            draw.radius = radius;
+            const auto last = style.background_images.is_empty() ? usize() : style.background_images.len() - usize(1);
+            clip(result_.draws_[index++], style.background_layer(last).clip);
         }
-        background_images(style, [&](const BackgroundImage &image) {
+        background_images(style, [&](usize i, const BackgroundImage &image) {
+            const auto layer = style.background_layer(i);
             auto &draw = result_.draws_[index++];
-            draw.bounds = bounds;
-            draw.radius = radius;
+            clip(draw, layer.clip);
+            const auto area = boxes.area(layer.origin);
             draw.tile = {};
             const bool automatic = draw.gradient || (options_.image_without_natural_size &&
                                                      (**options_.image_without_natural_size)(image.source.as_str()));
             const auto natural = automatic ? None<Size>() : intrinsic_size(image.source.as_str());
             if (automatic || natural)
-                draw.tile = image_tile(area, natural, style.background_size.fit, style.background_position, style.font_size, style.background_size);
-            draw.tile.x += area.x - bounds.x;
-            draw.tile.y += area.y - bounds.y;
+                draw.tile = image_tile(area, natural, layer.size.fit, layer.position, style.font_size, layer.size);
+            draw.tile.x += area.x - draw.bounds.x;
+            draw.tile.y += area.y - draw.bounds.y;
         });
         return index;
     }
@@ -1087,24 +1112,15 @@ class DocumentLayout {
         return first;
     }
 
-    static auto background_area(Rect bounds, Rect padding_box, BoxEdges padding, BackgroundOrigin origin) -> Rect {
-        if (origin == BackgroundOrigin::ContentBox)
-            return inset(padding_box, padding);
-        return origin == BackgroundOrigin::BorderBox ? bounds : padding_box;
-    }
-
     void update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style,
                            bool shared = false) {
         if (style.visibility != Visibility::Visible)
             return;
         auto index = first_draw;
-        const auto background = inset(bounds, border);
         const bool rounded = !shared && rounded_border(border, style);
         const auto radius = corner_radius(bounds, style);
-        if (&style != canvas_background_) {
-            const auto area = background_area(bounds, background, padding, style.background_origin);
-            index = update_background(index, background, area, style, inner_radius(bounds, background, radius));
-        }
+        if (&style != canvas_background_)
+            index = update_background(index, { bounds, border, padding }, style, radius);
         if (shared)
             return;
         if (collapsed_table(style)) {
@@ -1562,7 +1578,7 @@ class DocumentLayout {
 
     auto controls(Scalar width) -> Result<empty, Error> {
         if (options_.focus != no_node && document_.contains(options_.focus) &&
-            style(options_.focus).visibility == Visibility::Visible &&
+            style(options_.focus).visibility == Visibility::Visible && style(options_.focus).focus_outline &&
             (options_.focus != document_.focused_element() || document_.focus_visible())) {
             if (auto box = result_.bounds(options_.focus); box && box->width > 0 && box->height > 0) {
                 const auto &target = result_.boxes_[result_.bounds_[usize(options_.focus)]->first];
@@ -1847,7 +1863,7 @@ class DocumentLayout {
 
     auto flow(NodeId id, Point origin, Scalar width, Link link, Index depth, Option<Scalar> height = {},
               FloatBottoms *inherited = nullptr, Option<slice<NodeId>> contents = {},
-              Option<Scalar> *last_baseline = nullptr) -> Result<Scalar, Error> {
+              Option<Scalar> *last_baseline = nullptr, FloatRow row = {}) -> Result<Scalar, Error> {
         const auto &parent = document_.node(id);
         const auto &format = style(id);
         const auto first_context = contexts_.len();
@@ -1858,15 +1874,14 @@ class DocumentLayout {
         auto y = origin.y;
         auto list_number = parent.list_start;
         Scalar previous_margin {};
-        Scalar float_left {}, float_right {}, float_height {};
         auto next_float_row = [&] {
-            y += float_height;
-            float_left = float_right = float_height = 0;
+            y = max(y, row.bottom);
+            row = {};
         };
         auto add_float = [&](bool left, Scalar extent, Scalar size) {
-            (left ? float_left : float_right) += extent;
+            (left ? row.left : row.right) += extent;
             if (extent > 0)
-                float_height = max(float_height, size);
+                row.bottom = max(row.bottom, y + size);
             auto &bottom = left ? floats.left : floats.right;
             bottom = max(bottom, y + size);
         };
@@ -1880,7 +1895,7 @@ class DocumentLayout {
                                 padding.horizontal() + margin.horizontal();
             const auto size = content_size(box.height, height.unwrap_or(0.), format.font_size, padding.vertical(), box.border_box) +
                               padding.vertical() + margin.vertical();
-            if (float_left + float_right + extent > width)
+            if (row.left + row.right + extent > width)
                 next_float_row();
             add_float(box.side == FloatSide::Left, extent, size);
         };
@@ -1949,14 +1964,13 @@ class DocumentLayout {
                 if (!placed)
                     return Err(placed.unwrap_err());
                 const auto extent = result_.boxes_[first.boxes].bounds.width + margin.horizontal();
-                if (float_left + float_right + extent > width)
+                if (row.left + row.right + extent > width)
                     next_float_row();
                 const bool left = child_style.floating == FloatSide::Left;
-                translate(first, mark(), { (left ? float_left : width - float_right - extent) + item.shift.x, y - origin.y + item.shift.y });
+                translate(first, mark(), { (left ? row.left : width - row.right - extent) + item.shift.x, y - origin.y + item.shift.y });
                 add_float(left, extent, *placed);
                 continue;
             }
-            next_float_row();
             const auto positive = max(0.0, max(previous_margin, margin.top));
             const auto negative = min(0.0, min(previous_margin, margin.top));
             y += positive + negative - previous_margin - margin.top;
@@ -1965,16 +1979,21 @@ class DocumentLayout {
             if (list_item && document_.node(child).list_value)
                 list_number = *document_.node(child).list_value;
             const auto start = mark();
-            auto laid_out = block(child, { origin.x, y }, width, item.link, item.depth, list_number, { .containing_height = height, .floats = &floats });
+            auto laid_out = block(child, { origin.x, y }, width, item.link, item.depth, list_number, { .containing_height = height, .floats = &floats, .row = &row });
             if (laid_out.is_err())
                 return Err(laid_out.unwrap_err());
-            if (!replaced && result_.boxes_[start.boxes].hit_part == Layout::Box::HitPart::Frame)
+            const auto &box = result_.boxes_[start.boxes];
+            if (!replaced && box.hit_part == Layout::Box::HitPart::Frame)
                 replaced = Some(FragmentMark(start));
+            if (last_baseline && box.last_baseline) {
+                const auto relative = relative_offset(child_style, width, height);
+                *last_baseline = Some(box.bounds.y - relative.y - origin.y + *box.last_baseline);
+            }
             if (item.shift.x || item.shift.y)
                 translate(start, mark(), item.shift);
-            if (last_baseline && result_.boxes_[start.boxes].last_baseline)
-                *last_baseline = Some(y - origin.y + margin.top + *result_.boxes_[start.boxes].last_baseline);
             y += laid_out.unwrap();
+            if (y >= row.bottom)
+                row = {};
             previous_margin = margin.bottom;
             if (list_item && list_number < 2147483647)
                 ++list_number;
@@ -2041,7 +2060,7 @@ class DocumentLayout {
             return Err(positioned.unwrap_err());
         if (canvas_background_) {
             const Rect area { 0, 0, result_.scroll_width(), max(result_.scroll_height(), options_.viewport_height) };
-            update_background({}, area, canvas_origin_.unwrap_or(area), *canvas_background_);
+            update_background({}, canvas_origin_.unwrap_or(BackgroundBoxes { area }), *canvas_background_, 0, Some(Rect(area)));
         }
         stack();
         if (!document_.top_layer().is_empty() || options_.open_select != no_node) {
@@ -2178,7 +2197,28 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
             content_width = max(content_width, *preferred - horizontal);
         }
     }
-    content_width = width_limits(format, width, horizontal).clamp(content_width);
+    const auto horizontal_limits = width_limits(format, width, horizontal);
+    content_width = horizontal_limits.clamp(content_width);
+    const bool isolated = format.overflow_x != Overflow::Visible || format.overflow_y != Overflow::Visible ||
+                          format.display == Display::TableCell || format.atomic_inline() || node.parent == document_.root();
+    const bool avoid_floats = isolated || format.is_flex() || format.is_grid() || format.is_table() || node.is_replaced();
+    Scalar clearance {};
+    Scalar alignment_width = available;
+    if (placement.row && placement.row->bottom > origin.y && avoid_floats) {
+        const auto &row = *placement.row;
+        const auto left = max(margin.left, row.left);
+        const auto right = max(margin.right, row.right);
+        const auto space = width - left - right - horizontal;
+        const bool shrink = !force_width && format.width.unit == LengthUnit::Auto && !node.is_replaced() &&
+                            !format.is_table() && !(preferred_ratio && definite_height);
+        const auto fit = shrink ? horizontal_limits.clamp(max(0., space)) : content_width;
+        if (fit <= space) {
+            margin.left = left;
+            alignment_width = space;
+            content_width = fit;
+        } else
+            clearance = row.bottom - origin.y;
+    }
     const bool ratio_height = preferred_ratio && !definite_height && format.height.unit == LengthUnit::Auto;
     if (ratio_height) {
         const auto transferred = (content_width + ratio_x) / *format.aspect_ratio - ratio_y;
@@ -2191,13 +2231,13 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const bool auto_left = format.margin.left.unit == LengthUnit::Auto;
     const bool auto_right = format.margin.right.unit == LengthUnit::Auto;
     if (auto_left && !placement.external_margins)
-        margin.left = max(0.0, available - content_width) / (auto_right ? 2 : 1);
+        margin.left += max(0.0, alignment_width - content_width) / (auto_right ? 2 : 1);
+    const auto box_width = content_width + horizontal;
     const auto relative = relative_offset(format, width, placement.containing_height);
     origin.x += relative.x;
-    origin.y += relative.y;
+    origin.y += relative.y + clearance;
     const auto x = origin.x + margin.left;
     const auto y = origin.y + margin.top;
-    const auto box_width = content_width + border.horizontal() + padding.horizontal();
     const Point content { x + border.left + padding.left, y + border.top + padding.top };
     const auto start = mark();
     const auto box = result_.boxes_.len();
@@ -2242,9 +2282,10 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
                 return Err(appended.unwrap_err());
             return paragraph(inline_only, format, content, content_width, id, &last_baseline);
         }
-        const bool isolated = format.overflow_x != Overflow::Visible || format.overflow_y != Overflow::Visible ||
-                              format.display == Display::TableCell || format.atomic_inline() || node.parent == document_.root();
-        return flow(id, content, content_width, link, depth, definite_height, isolated ? nullptr : placement.floats, {}, &last_baseline);
+        FloatRow row;
+        if (placement.row && !isolated && placement.row->bottom > content.y)
+            row = placement.row->inside(width, margin.left + border.left + padding.left, content_width);
+        return flow(id, content, content_width, link, depth, definite_height, isolated ? nullptr : placement.floats, {}, &last_baseline, row);
     };
     auto laid_out = layout_content();
     if (laid_out.is_err())
@@ -2289,7 +2330,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     decorated.y += table_data.caption_height;
     decorated.height -= table_data.caption_height;
     if (canvas_background_ && node.parent == document_.root())
-        canvas_origin_ = Some(background_area(decorated, inset(decorated, border), padding, canvas_background_->background_origin));
+        canvas_origin_ = Some(BackgroundBoxes { decorated, border, padding });
     update_decoration(first_draw, decorated, border, padding, format, outer.shared_borders);
     if ((format.position != BoxPosition::Static || format.transformed) && positioned_.len() > first_absolute) {
         auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), format.transformed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
@@ -2309,7 +2350,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         contexts_[current_context_].end = mark();
         current_context_ = enclosing;
     }
-    return Ok(Scalar(height + margin.vertical()));
+    return Ok(Scalar(clearance + height + margin.vertical()));
 }
 
 auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Option<Scalar> height_basis,
@@ -3544,7 +3585,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
         auto &box = result_.boxes_[index++];
         box.bounds = bounds;
         box.content_size = { bounds.width, bounds.height };
-        draw = update_background(draw, bounds, bounds, style(box.id));
+        draw = update_background(draw, { bounds }, style(box.id));
     };
     for (const auto &column : grid.column_boxes) {
         const auto right = edges[column.end] - dx;

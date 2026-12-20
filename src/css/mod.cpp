@@ -942,7 +942,9 @@ enum class Property {
     ObjectPosition,
     ImageRendering,
     Contain,
+    OutlineStyle,
     BackgroundOrigin,
+    BackgroundClip,
     BackgroundImage,
     BackgroundRepeat,
     BackgroundPosition,
@@ -1056,7 +1058,9 @@ constexpr Keyword<Property> properties[] {
     { "object-position"_str, P::ObjectPosition },
     { "image-rendering"_str, P::ImageRendering },
     { "contain"_str, P::Contain },
+    { "outline-style"_str, P::OutlineStyle },
     { "background-origin"_str, P::BackgroundOrigin },
+    { "background-clip"_str, P::BackgroundClip },
     { "background-image"_str, P::BackgroundImage },
     { "background-repeat"_str, P::BackgroundRepeat },
     { "background-position"_str, P::BackgroundPosition },
@@ -1212,12 +1216,12 @@ constexpr Keyword<ImageRendering> image_renderings[] {
     { "crisp-edges"_str, ImageRendering::CrispEdges },
     { "pixelated"_str, ImageRendering::Pixelated },
 };
-constexpr Keyword<BackgroundOrigin> background_origins[] {
+constexpr Keyword<BackgroundOrigin> background_boxes[] {
     { "border-box"_str, BackgroundOrigin::BorderBox },
     { "padding-box"_str, BackgroundOrigin::PaddingBox },
     { "content-box"_str, BackgroundOrigin::ContentBox },
 };
-constexpr Keyword<BackgroundRepeat> background_repeats[] {
+constexpr Keyword<BackgroundRepeat> repeat_keywords[] {
     { "repeat"_str, BackgroundRepeat::Repeat },
     { "repeat-x"_str, BackgroundRepeat::RepeatX },
     { "repeat-y"_str, BackgroundRepeat::RepeatY },
@@ -1817,16 +1821,15 @@ auto valid(Property property, ref<str> value) -> bool {
         }
         return mask != 0;
     }
+    case P::OutlineStyle:
+        return same_keyword(value, "none"_str) || same_keyword(value, "auto"_str);
     case P::BackgroundOrigin:
-        return lookup(value, background_origins).is_some();
+    case P::BackgroundClip:
     case P::BackgroundImage:
-        return false;
     case P::BackgroundRepeat:
-        return lookup(value, background_repeats).is_some();
     case P::BackgroundPosition:
-        return object_position(value, P::BackgroundPosition).is_some();
     case P::BackgroundSize:
-        return background_size(value).is_some();
+        return false;
     case P::MaxWidth:
     case P::MaxHeight:
         if (same_keyword(value, "none"_str))
@@ -1904,6 +1907,8 @@ struct Transform {
     Vec<Length> x, y;
 };
 
+using BackgroundLayers = rstd::sync::Arc<Vec<BackgroundLayer>>;
+
 struct Declaration {
     Property property;
     String value;
@@ -1920,6 +1925,7 @@ struct Declaration {
     bool quoted {};
     String name;
     Vec<BackgroundImage> images;
+    Option<BackgroundLayers> layers;
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);
@@ -2307,17 +2313,47 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         else
             result.terms = rstd::move(sum->terms);
         output.push(rstd::move(result));
-    } else if (property == P::BackgroundImage) {
-        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+    } else if (property >= P::BackgroundOrigin && property <= P::BackgroundSize) {
+        Declaration result { property, String::make(value), important };
+        Vec<BackgroundLayer> layers;
         Tokenizer cursor { value };
         do {
-            auto image = background_image(trim(cursor.read_components(","_str)));
-            if (!image)
-                return;
-            result.images.push(image.unwrap());
+            const auto part = trim(cursor.read_components(","_str));
+            BackgroundLayer layer;
+            if (property == P::BackgroundImage) {
+                auto image = background_image(part);
+                if (!image)
+                    return;
+                result.images.push(image.unwrap());
+                continue;
+            } else if (property == P::BackgroundOrigin || property == P::BackgroundClip) {
+                auto box = lookup(part, background_boxes);
+                if (!box)
+                    return;
+                (property == P::BackgroundClip ? layer.clip : layer.origin) = *box;
+            } else if (property == P::BackgroundRepeat) {
+                auto repeat = lookup(part, repeat_keywords);
+                if (!repeat)
+                    return;
+                layer.repeat = *repeat;
+            } else if (property == P::BackgroundPosition) {
+                auto position = object_position(part, property);
+                if (!position)
+                    return;
+                layer.position = *position;
+            } else {
+                auto size = background_size(part);
+                if (!size)
+                    return;
+                layer.size = *size;
+            }
+            layers.push(rstd::move(layer));
         } while (cursor.take(','));
-        if (cursor.end())
-            output.push(rstd::move(result));
+        if (!cursor.end())
+            return;
+        if (!layers.is_empty())
+            result.layers = Some(BackgroundLayers::make(rstd::move(layers)));
+        output.push(rstd::move(result));
     } else if (property == P::Content && !value->is_empty() && (byte_at(value, {}) == '"' || byte_at(value, {}) == '\'')) {
         Tokenizer cursor { value };
         auto string = cursor.quoted();
@@ -2487,59 +2523,104 @@ void flex_flow(Vec<Declaration> &output, ref<str> value, bool important) {
 }
 
 void background(Vec<Declaration> &output, ref<str> value, bool important) {
+    constexpr Property properties[] { P::Background, P::BackgroundImage, P::BackgroundOrigin, P::BackgroundClip, P::BackgroundRepeat, P::BackgroundPosition, P::BackgroundSize };
     if (resolution(value) != Resolution::Specified) {
-        declare(output, P::Background, value, important);
-        declare(output, P::BackgroundImage, value, important);
-        declare(output, P::BackgroundOrigin, value, important);
-        declare(output, P::BackgroundPosition, value, important);
-        declare(output, P::BackgroundSize, value, important);
-        declare(output, P::BackgroundRepeat, value, important);
+        for (const auto property : properties)
+            declare(output, property, value, important);
         return;
     }
-    Option<ref<str>> color, repeat, origin;
-    Option<BackgroundImage> image;
-    String position, size;
-    Tokenizer cursor { value };
-    bool after_slash {};
-    while (cursor.skip_space(), !cursor.end()) {
-        if (cursor.take('/')) {
-            if (after_slash || position.is_empty())
+    Declaration images { .property = P::BackgroundImage, .important = important, .resolved = Resolution::Specified };
+    Vec<BackgroundLayer> layers;
+    String origins, clips, repeats, positions, sizes;
+    const auto append = [](String &values, ref<str> item) {
+        if (!values.is_empty())
+            values.push_str(", "_str);
+        values.push_str(item);
+    };
+    Option<ref<str>> color;
+    Tokenizer list { value };
+    do {
+        BackgroundLayer layer;
+        Option<ref<str>> repeat, origin, clip;
+        Option<BackgroundImage> image;
+        String position, size;
+        Tokenizer cursor { trim(list.read_components(","_str)) };
+        bool after_slash {};
+        while (cursor.skip_space(), !cursor.end()) {
+            if (cursor.take('/')) {
+                if (after_slash || position.is_empty())
+                    return;
+                after_slash = true;
+                continue;
+            }
+            const auto word = cursor.read_components("/"_str, true);
+            if (resolution(word) != Resolution::Specified)
                 return;
-            after_slash = true;
-            continue;
+            if (auto mode = lookup(word, repeat_keywords)) {
+                if (repeat)
+                    return;
+                repeat = Some(ref<str>(word));
+                layer.repeat = *mode;
+            } else if (auto box = lookup(word, background_boxes)) {
+                if (clip)
+                    return;
+                if (!origin) {
+                    origin = Some(ref<str>(word));
+                    layer.origin = *box;
+                } else
+                    clip = Some(ref<str>(word));
+                layer.clip = *box;
+            } else if (auto url = background_image(word)) {
+                if (image)
+                    return;
+                image = rstd::move(url);
+            } else if (!color && valid(P::Background, word)) {
+                if (!list.end())
+                    return;
+                color = Some(ref<str>(word));
+            } else {
+                auto &field = after_slash ? size : position;
+                if (!field.is_empty())
+                    field.push_ascii(' ');
+                field.push_str(word);
+            }
         }
-        const auto word = cursor.read_components("/"_str, true);
-        if (resolution(word) != Resolution::Specified)
+        if ((after_slash && size.is_empty()) || (!repeat && !image && !origin && !color && position.is_empty()))
             return;
-        if (!repeat && lookup(word, background_repeats))
-            repeat = Some(ref<str>(word));
-        else if (!origin && lookup(word, background_origins))
-            origin = Some(ref<str>(word));
-        else if (auto url = background_image(word)) {
-            if (image)
+        if (!position.is_empty()) {
+            auto parsed = object_position(position.as_str(), P::BackgroundPosition);
+            if (!parsed)
                 return;
-            image = rstd::move(url);
-        } else if (!color && valid(P::Background, word))
-            color = Some(ref<str>(word));
-        else {
-            auto &field = after_slash ? size : position;
-            if (!field.is_empty())
-                field.push_ascii(' ');
-            field.push_str(word);
+            layer.position = *parsed;
         }
-    }
-    if ((!position.is_empty() && !object_position(position.as_str(), P::BackgroundPosition)) ||
-        (after_slash && !background_size(size.as_str())) ||
-        (!repeat && !image && !origin && !color && position.is_empty()))
+        if (after_slash) {
+            auto parsed = background_size(size.as_str());
+            if (!parsed)
+                return;
+            layer.size = *parsed;
+        }
+        layers.push(rstd::move(layer));
+        images.images.push(rstd::move(image).unwrap_or(BackgroundImage {}));
+        append(origins, origin ? *origin : "padding-box"_str);
+        append(clips, clip ? *clip : origin ? *origin
+                                            : "border-box"_str);
+        append(repeats, repeat ? *repeat : "repeat"_str);
+        append(positions, position.is_empty() ? "0% 0%"_str : position.as_str());
+        append(sizes, size.is_empty() ? "auto"_str : size.as_str());
+    } while (list.take(','));
+    if (!list.end())
         return;
     declare(output, P::Background, color ? *color : "transparent"_str, important);
-    Declaration images { .property = P::BackgroundImage, .important = important, .resolved = Resolution::Specified };
-    images.images.push(rstd::move(image).unwrap_or(BackgroundImage {}));
     output.push(rstd::move(images));
-    declare(output, P::BackgroundOrigin, origin ? *origin : "padding-box"_str, important);
-    declare(output, P::BackgroundRepeat, repeat ? *repeat : "repeat"_str, important);
-    declare(output, P::BackgroundPosition, position.is_empty() ? "0% 0%"_str : position.as_str(), important);
-    declare(output, P::BackgroundSize, size.is_empty() ? "auto"_str : size.as_str(), important);
+    const auto shared = BackgroundLayers::make(rstd::move(layers));
+    const auto emit = [&](Property property, String &text) {
+        output.push({ .property = property, .value = rstd::move(text), .important = important, .layers = Some(shared.clone()) });
+    };
+    emit(P::BackgroundOrigin, origins);
+    emit(P::BackgroundClip, clips);
+    emit(P::BackgroundRepeat, repeats);
+    emit(P::BackgroundPosition, positions);
+    emit(P::BackgroundSize, sizes);
 }
 
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
@@ -2620,6 +2701,8 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         border(output, value, important, 2, 1);
     } else if (same_keyword(name, "border-left"_str)) {
         border(output, value, important, 3, 1);
+    } else if (same_keyword(name, "outline"_str)) {
+        declare(output, P::OutlineStyle, value, important);
     } else if (same_keyword(name, "background"_str)) {
         background(output, value, important);
     } else if (same_keyword(name, "list-style"_str)) {
@@ -3291,20 +3374,30 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Contain:
         style.contained = other.contained;
         break;
+    case P::OutlineStyle:
+        style.focus_outline = other.focus_outline;
+        break;
     case P::BackgroundOrigin:
-        style.background_origin = other.background_origin;
+        style.background_origins = other.background_origins.clone();
+        break;
+    case P::BackgroundClip:
+        style.background_clips = other.background_clips.clone();
         break;
     case P::BackgroundImage:
         style.background_images = copy_images(other.background_images.as_slice());
         break;
     case P::BackgroundPosition:
-        style.background_position = other.background_position;
+        style.background_positions.clear();
+        for (const auto &value : other.background_positions)
+            style.background_positions.push(ObjectPosition(value));
         break;
     case P::BackgroundSize:
-        style.background_size = other.background_size;
+        style.background_sizes.clear();
+        for (const auto &value : other.background_sizes)
+            style.background_sizes.push(BackgroundSize(value));
         break;
     case P::BackgroundRepeat:
-        style.background_repeat = other.background_repeat;
+        style.background_repeats = other.background_repeats.clone();
         break;
     case P::Indent:
         style.text_indent = other.text_indent;
@@ -3612,9 +3705,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::ObjectFit:
         style.object_fit = lookup(value, object_fits).unwrap();
         break;
-    case P::ObjectPosition:
-    case P::BackgroundPosition: {
-        auto &position = property == P::ObjectPosition ? style.object_position : style.background_position;
+    case P::ObjectPosition: {
+        auto &position = style.object_position;
         position = object_position(value, property).unwrap();
         position.x.offset = computed_length(position.x.offset, style.font_size, root_em, viewport);
         position.y.offset = computed_length(position.y.offset, style.font_size, root_em, viewport);
@@ -3626,19 +3718,42 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Contain:
         style.contained = !same_keyword(value, "none"_str);
         break;
-    case P::BackgroundOrigin:
-        style.background_origin = lookup(value, background_origins).unwrap();
+    case P::OutlineStyle:
+        style.focus_outline = same_keyword(value, "auto"_str);
         break;
+    case P::BackgroundOrigin:
+    case P::BackgroundClip: {
+        auto &boxes = property == P::BackgroundClip ? style.background_clips : style.background_origins;
+        boxes.clear();
+        for (const auto &layer : **declaration.layers)
+            boxes.push(BackgroundOrigin(property == P::BackgroundClip ? layer.clip : layer.origin));
+        break;
+    }
     case P::BackgroundImage:
         style.background_images = copy_images(declaration.images.as_slice());
         break;
     case P::BackgroundRepeat:
-        style.background_repeat = lookup(value, background_repeats).unwrap();
+        style.background_repeats.clear();
+        for (const auto &layer : **declaration.layers)
+            style.background_repeats.push(BackgroundRepeat(layer.repeat));
+        break;
+    case P::BackgroundPosition:
+        style.background_positions.clear();
+        for (const auto &layer : **declaration.layers) {
+            auto position = layer.position;
+            position.x.offset = computed_length(position.x.offset, style.font_size, root_em, viewport);
+            position.y.offset = computed_length(position.y.offset, style.font_size, root_em, viewport);
+            style.background_positions.push(rstd::move(position));
+        }
         break;
     case P::BackgroundSize:
-        style.background_size = background_size(value).unwrap();
-        style.background_size.width = computed_length(style.background_size.width, style.font_size, root_em, viewport);
-        style.background_size.height = computed_length(style.background_size.height, style.font_size, root_em, viewport);
+        style.background_sizes.clear();
+        for (const auto &layer : **declaration.layers) {
+            auto size = layer.size;
+            size.width = computed_length(size.width, style.font_size, root_em, viewport);
+            size.height = computed_length(size.height, style.font_size, root_em, viewport);
+            style.background_sizes.push(rstd::move(size));
+        }
         break;
     case P::Indent:
         style.text_indent = dimension();
@@ -5315,6 +5430,27 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
                 return String::make(entry.name);
         return {};
     };
+    const auto keywords = [&](const auto &table, const auto &values, auto initial) {
+        if (values.is_empty())
+            return keyword(table, initial);
+        String result;
+        for (const auto value : values) {
+            if (!result.is_empty())
+                result.push_str(", "_str);
+            result.push_str(keyword(table, value).as_str());
+        }
+        return result;
+    };
+    if (name == "float"_str)
+        return keyword(float_sides, floating);
+    if (name == "clear"_str)
+        return keyword(clear_sides, clear);
+    if (name == "background-clip"_str)
+        return keywords(background_boxes, background_clips, BackgroundOrigin::BorderBox);
+    if (name == "background-origin"_str)
+        return keywords(background_boxes, background_origins, BackgroundOrigin::PaddingBox);
+    if (name == "background-repeat"_str)
+        return keywords(repeat_keywords, background_repeats, BackgroundRepeat::Repeat);
     if (name == "display"_str)
         return keyword(displays, display);
     if (name == "position"_str)
