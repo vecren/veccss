@@ -31,6 +31,7 @@ enum class LengthUnit { Px,
                         Vh,
                         Percent,
                         Auto,
+                        MinContent,
                         MaxContent,
                         FitContent };
 enum class BoxPosition { Static,
@@ -78,6 +79,9 @@ enum class FlexAlign { Start,
                        SpaceBetween,
                        SpaceAround,
                        SpaceEvenly };
+enum class OverflowWrap { Normal,
+                          BreakWord,
+                          Anywhere };
 enum class WhiteSpace { Normal,
                         Pre,
                         NoWrap,
@@ -88,6 +92,9 @@ enum class TextAlign { Start,
                        Right,
                        Center,
                        Justify };
+enum class WritingMode { HorizontalTb,
+                         VerticalRl,
+                         VerticalLr };
 enum class Direction { Auto,
                        Ltr,
                        Rtl };
@@ -161,7 +168,7 @@ struct Length {
     auto has_percentage() const -> bool;
     auto computed_value() const -> String;
     constexpr auto is_simple() const -> bool { return !calculated_ && offset_ == 0; }
-    constexpr auto is_intrinsic() const -> bool { return unit == LengthUnit::MaxContent || unit == LengthUnit::FitContent; }
+    constexpr auto is_intrinsic() const -> bool { return unit == LengthUnit::MinContent || unit == LengthUnit::MaxContent || unit == LengthUnit::FitContent; }
     constexpr auto operator==(const Length &other) const -> bool {
         return unit == other.unit && value == other.value && calculated_ == other.calculated_ &&
                (calculated_ ? same_expression(other) : offset_ == other.offset_);
@@ -178,6 +185,7 @@ struct Length {
             return calculated_ ? evaluate(basis, font) : basis * value / 100 + offset_;
         case LengthUnit::Vw:
         case LengthUnit::Vh:
+        case LengthUnit::MinContent:
         case LengthUnit::MaxContent:
         case LengthUnit::FitContent:
         case LengthUnit::Auto:
@@ -410,8 +418,10 @@ struct ComputedStyle {
     bool oblique {};
     Option<float> oblique_angle;
     WhiteSpace white_space { WhiteSpace::Normal };
+    OverflowWrap overflow_wrap { OverflowWrap::Normal };
     TextAlign text_align { TextAlign::Start };
     Direction direction { Direction::Auto };
+    WritingMode writing_mode { WritingMode::HorizontalTb };
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     Length vertical_shift;
     ListStyle list_style { ListStyle::Disc };

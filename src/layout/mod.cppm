@@ -32,9 +32,12 @@ struct InlineRange {
     NodeId id { no_node };
     auto operator==(const InlineRange &) const -> bool = default;
 };
+enum class InlineEdge { Start,
+                        End };
 struct InlineSpace {
     TextRange range;
     Scalar advance;
+    InlineEdge edge;
     auto operator==(const InlineSpace &) const -> bool = default;
 };
 struct InlineImage {
@@ -86,6 +89,12 @@ struct TextRequest {
     TextOverflow text_overflow { TextOverflow::Clip };
     bool primary_font_metrics {};
     slice<TextLineBand> line_bands;
+    OverflowWrap overflow_wrap { OverflowWrap::Normal };
+
+    auto emergency_wrap() const -> bool {
+        return overflow_wrap == OverflowWrap::Anywhere ||
+               (overflow_wrap == OverflowWrap::BreakWord && !intrinsic);
+    }
     auto operator==(const TextRequest &) const -> bool = default;
 };
 struct TextBox {
@@ -133,15 +142,21 @@ struct ImagePaint {
     Option<NodeHandle> local;
     Option<LinearGradientPaint> gradient;
     bool mask {};
+    bool reversed {};
 };
 
-struct RoundedBorder {
+struct SolidBorder {
+    struct Segment {
+        Point outer_start, outer_end, inner_end, inner_start;
+    };
     Rect bounds;
     Option<Rect> clip;
     Color color;
     Scalar width, radius;
     unsigned sides; // Clockwise bits starting at the top.
+    Option<Segment> segment;
 };
+using RoundedBorder = SolidBorder;
 struct RoundedClip {
     Rect bounds;
     Scalar radius {};
@@ -185,15 +200,19 @@ auto clamp_scroll_offset(Point offset, Size content, Size port) -> Point;
 struct BoxTransform {
     Point offset;
     Scalar scale { 1 };
+    static auto from_bounds(Rect bounds, Scalar scale) -> BoxTransform {
+        return { scale < 0 ? Point { bounds.x + bounds.width, bounds.y + bounds.height } : Point { bounds.x, bounds.y }, scale };
+    }
+    auto magnitude() const -> Scalar { return scale < 0 ? -scale : scale; }
     auto map(Point p) const -> Point { return { offset.x + p.x * scale, offset.y + p.y * scale }; }
     auto unmap(Point p) const -> Point { return { (p.x - offset.x) / scale, (p.y - offset.y) / scale }; }
     auto map_rect(Rect r) const -> Rect {
-        const auto p = map({ r.x, r.y });
-        return { p.x, p.y, r.width * scale, r.height * scale };
+        const auto p = map(scale < 0 ? Point { r.x + r.width, r.y + r.height } : Point { r.x, r.y });
+        return { p.x, p.y, r.width * magnitude(), r.height * magnitude() };
     }
     auto unmap_rect(Rect r) const -> Rect {
-        const auto p = unmap({ r.x, r.y });
-        return { p.x, p.y, r.width / scale, r.height / scale };
+        const auto p = unmap(scale < 0 ? Point { r.x + r.width, r.y + r.height } : Point { r.x, r.y });
+        return { p.x, p.y, r.width / magnitude(), r.height / magnitude() };
     }
     auto compose(BoxTransform inner) const -> BoxTransform { return { map(inner.offset), scale * inner.scale }; }
 };
@@ -208,7 +227,7 @@ struct BoxGeometry {
     Point border;
     Scalar scale { 1 };
     Scalar scroll_width {}, scroll_left {};
-    auto padding_transform() const -> BoxTransform { return { { padding_box.x, padding_box.y }, scale }; }
+    auto padding_transform() const -> BoxTransform { return BoxTransform::from_bounds(padding_box, scale); }
     auto content_transform() const -> BoxTransform { return { padding_transform().map(content_offset), scale }; }
     auto content_box() const -> Rect {
         return content_transform().map_rect({ 0, 0, content_size.width, content_size.height });
@@ -247,7 +266,9 @@ class Layout {
         Index rounded_clip { no_node }, overflow_clip { no_node };
     };
     enum class Kind { Fill,
+                      Background,
                       Border,
+                      Segment,
                       Dashed,
                       Dotted,
                       Text,
@@ -271,13 +292,13 @@ class Layout {
         Option<rstd::sync::Arc<LinearGradient>> gradient;
         bool foreground {};
         unsigned border_sides {};
-        Scalar border_width {};
+        Scalar border_width {}, join_start {}, join_end {};
         Scalar scale { 1 };
         Index rounded_clip { no_node };
         usize masked_draws {};
-        auto transform() const -> BoxTransform { return { { bounds.x, bounds.y }, scale }; }
+        auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, scale, rounded_clip, masked_draws };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws };
         }
     };
     Size size_;
@@ -377,7 +398,8 @@ class Layout {
     auto caret() const -> Option<Rect>;
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
-    using BorderPaint = dyn<rstd::Fn<void(const RoundedBorder &)>>;
+    using BorderPaint = dyn<rstd::Fn<void(const SolidBorder &)>>;
+    using SnapBackground = dyn<rstd::Fn<Rect(Rect)>>;
     enum class MaskOp { BeginLayer,
                         BeginMask,
                         EndLayer };
@@ -389,7 +411,8 @@ class Layout {
         ref<Pop> pop;
     };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
-               Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {}) const;
+               Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {},
+               Option<ref<SnapBackground>> snap_background = {}) const;
 };
 
 // Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.

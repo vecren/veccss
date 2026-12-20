@@ -14,7 +14,6 @@ using detail::TokenKind;
 
 constexpr usize max_input { 16 * 1024 * 1024 }, max_nodes { 262144 }, max_depth { 256 };
 constexpr auto default_css = R"css(
-html { font-family:"Times New Roman"; }
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
 noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
@@ -50,7 +49,7 @@ sub { vertical-align:sub; }
 sup { vertical-align:super; }
 tt, code, kbd, samp, pre { font-family:monospace; }
 pre { white-space:pre; }
-textarea { font-family:monospace; white-space:pre-wrap; padding:2px; overflow:auto; }
+textarea { font-family:monospace; white-space:pre-wrap; overflow-wrap:break-word; padding:2px; overflow:auto; }
 u, a[href] { text-decoration:underline; }
 s, strike, del { text-decoration:line-through; }
 a[href] { color:#0000ee; }
@@ -175,7 +174,7 @@ void hint_length(String &css, ref<str> property, ref<str> value, bool percent = 
 }
 
 // Only absolute dimensions participate in an image's aspect-ratio hint.
-auto hint_dimension(String &css, ref<str> property, ref<str> value) -> Option<ref<str>> {
+auto hint_dimension(String &css, ref<str> property, ref<str> value, bool nonzero = false) -> Option<ref<str>> {
     value = trim(value);
     usize position {};
     while (digit(byte(value, position)))
@@ -189,6 +188,13 @@ auto hint_dimension(String &css, ref<str> property, ref<str> value) -> Option<re
             end = ++position;
     }
     const auto number = cut(value, {}, end);
+    if (nonzero) {
+        usize i {};
+        while (i < end && (byte(number, i) == '0' || byte(number, i) == '.'))
+            ++i;
+        if (i == end)
+            return None();
+    }
     const bool percentage = byte(value, position) == '%';
     auto dimension = rstd::format("{}{}", number, percentage ? "%"_str : "px"_str);
     hint(css, property, dimension.as_str());
@@ -361,7 +367,10 @@ void update_element(Document &tree, NodeId id) {
             auto ratio = rstd::format("auto {} / {}", *width, *height);
             hint(css, "aspect-ratio"_str, ratio.as_str());
         }
-    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "hr"_str, "col"_str, "colgroup"_str })) {
+    } else if (among(tag, { "table"_str, "td"_str, "th"_str, "col"_str, "colgroup"_str })) {
+        hint_dimension(css, "width"_str, attr("width"_str), true);
+        hint_dimension(css, "height"_str, attr("height"_str));
+    } else if (tag == "hr"_str) {
         hint_length(css, "width"_str, attr("width"_str));
         hint_length(css, "height"_str, attr("height"_str));
     }

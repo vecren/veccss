@@ -75,6 +75,12 @@ auto Length::computed_value() const -> String {
         return rstd::format("{}px", value);
     if (unit == LengthUnit::Auto)
         return String::make("auto"_str);
+    if (unit == LengthUnit::MinContent)
+        return String::make("min-content"_str);
+    if (unit == LengthUnit::MaxContent)
+        return String::make("max-content"_str);
+    if (unit == LengthUnit::FitContent)
+        return String::make("fit-content"_str);
     if (unit != LengthUnit::Percent || calculated_)
         return {};
     if (offset_ < 0)
@@ -1023,16 +1029,59 @@ enum class Property {
     Italic,
     LineHeight,
     WhiteSpace,
+    OverflowWrap,
     Align,
     Direction,
+    WritingMode,
     VerticalAlign,
     Decoration,
     ListStyle,
+    InlineSize,
+    BlockSize,
+    MinInlineSize,
+    MinBlockSize,
+    MaxInlineSize,
+    MaxBlockSize,
+    MarginInlineStart,
+    MarginInlineEnd,
+    MarginBlockStart,
+    MarginBlockEnd,
+    PaddingInlineStart,
+    PaddingInlineEnd,
+    PaddingBlockStart,
+    PaddingBlockEnd,
+    BorderInlineStartWidth,
+    BorderInlineEndWidth,
+    BorderBlockStartWidth,
+    BorderBlockEndWidth,
+    BorderInlineStartStyle,
+    BorderInlineEndStyle,
+    BorderBlockStartStyle,
+    BorderBlockEndStyle,
+    BorderInlineStartColor,
+    BorderInlineEndColor,
+    BorderBlockStartColor,
+    BorderBlockEndColor,
     Count,
     Custom,
 };
 using P = Property;
 constexpr unsigned property_count = static_cast<unsigned>(P::Count);
+auto physical_property(Property property, WritingMode mode, Direction direction) -> Property {
+    if (property < P::InlineSize || property >= P::Count)
+        return property;
+    const bool vertical = mode != WritingMode::HorizontalTb;
+    if (property < P::MarginInlineStart) {
+        constexpr Property dimensions[] { P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight };
+        return dimensions[(unsigned(property) - unsigned(P::InlineSize)) ^ unsigned(vertical)];
+    }
+    constexpr Property edges[] { P::MarginTop, P::PaddingTop, P::BorderTop, P::BorderTopStyle, P::BorderTopColor };
+    const auto offset = unsigned(property) - unsigned(P::MarginInlineStart);
+    const bool block = (offset & 2) != 0, end = (offset & 1) != 0;
+    const bool reverse = block ? mode == WritingMode::VerticalRl : direction == Direction::Rtl;
+    const auto side = block == vertical ? (end != reverse ? 1u : 3u) : (end != reverse ? 2u : 0u);
+    return Property(unsigned(edges[offset / 4]) + side);
+}
 struct LayerProperties {
     Property image, origin, clip, repeat, position, size;
 };
@@ -1160,20 +1209,43 @@ constexpr Keyword<Property> properties[] {
     { "border-right-style"_str, P::BorderRightStyle },
     { "border-bottom-style"_str, P::BorderBottomStyle },
     { "border-left-style"_str, P::BorderLeftStyle },
-    { "border-block-start-width"_str, P::BorderTop },
-    { "border-block-end-width"_str, P::BorderBottom },
-    { "border-block-start-style"_str, P::BorderTopStyle },
-    { "border-block-end-style"_str, P::BorderBottomStyle },
-    { "border-block-start-color"_str, P::BorderTopColor },
-    { "border-block-end-color"_str, P::BorderBottomColor },
+    { "inline-size"_str, P::InlineSize },
+    { "block-size"_str, P::BlockSize },
+    { "min-inline-size"_str, P::MinInlineSize },
+    { "min-block-size"_str, P::MinBlockSize },
+    { "max-inline-size"_str, P::MaxInlineSize },
+    { "max-block-size"_str, P::MaxBlockSize },
+    { "margin-inline-start"_str, P::MarginInlineStart },
+    { "margin-inline-end"_str, P::MarginInlineEnd },
+    { "margin-block-start"_str, P::MarginBlockStart },
+    { "margin-block-end"_str, P::MarginBlockEnd },
+    { "padding-inline-start"_str, P::PaddingInlineStart },
+    { "padding-inline-end"_str, P::PaddingInlineEnd },
+    { "padding-block-start"_str, P::PaddingBlockStart },
+    { "padding-block-end"_str, P::PaddingBlockEnd },
+    { "border-inline-start-width"_str, P::BorderInlineStartWidth },
+    { "border-inline-end-width"_str, P::BorderInlineEndWidth },
+    { "border-block-start-width"_str, P::BorderBlockStartWidth },
+    { "border-block-end-width"_str, P::BorderBlockEndWidth },
+    { "border-inline-start-style"_str, P::BorderInlineStartStyle },
+    { "border-inline-end-style"_str, P::BorderInlineEndStyle },
+    { "border-block-start-style"_str, P::BorderBlockStartStyle },
+    { "border-block-end-style"_str, P::BorderBlockEndStyle },
+    { "border-inline-start-color"_str, P::BorderInlineStartColor },
+    { "border-inline-end-color"_str, P::BorderInlineEndColor },
+    { "border-block-start-color"_str, P::BorderBlockStartColor },
+    { "border-block-end-color"_str, P::BorderBlockEndColor },
     { "font-family"_str, P::Family },
     { "font-size"_str, P::Size },
     { "font-weight"_str, P::Weight },
     { "font-style"_str, P::Italic },
     { "line-height"_str, P::LineHeight },
     { "white-space"_str, P::WhiteSpace },
+    { "overflow-wrap"_str, P::OverflowWrap },
+    { "word-wrap"_str, P::OverflowWrap },
     { "text-align"_str, P::Align },
     { "direction"_str, P::Direction },
+    { "writing-mode"_str, P::WritingMode },
     { "vertical-align"_str, P::VerticalAlign },
     { "text-decoration"_str, P::Decoration },
     { "list-style-type"_str, P::ListStyle },
@@ -1281,6 +1353,11 @@ constexpr Keyword<FlexAlign> justify_contents[] {
     { "space-around"_str, FlexAlign::SpaceAround },
     { "space-evenly"_str, FlexAlign::SpaceEvenly },
 };
+constexpr Keyword<OverflowWrap> overflow_wrap_modes[] {
+    { "normal"_str, OverflowWrap::Normal },
+    { "break-word"_str, OverflowWrap::BreakWord },
+    { "anywhere"_str, OverflowWrap::Anywhere },
+};
 constexpr Keyword<WhiteSpace> whitespace_modes[] {
     { "normal"_str, WhiteSpace::Normal },
     { "pre"_str, WhiteSpace::Pre },
@@ -1317,6 +1394,11 @@ constexpr Keyword<TextAlign> alignments[] {
     { "right"_str, TextAlign::Right },
     { "center"_str, TextAlign::Center },
     { "justify"_str, TextAlign::Justify },
+};
+constexpr Keyword<WritingMode> writing_modes[] {
+    { "horizontal-tb"_str, WritingMode::HorizontalTb },
+    { "vertical-rl"_str, WritingMode::VerticalRl },
+    { "vertical-lr"_str, WritingMode::VerticalLr },
 };
 constexpr Keyword<Direction> directions[] {
     { "auto"_str, Direction::Auto },
@@ -1701,12 +1783,7 @@ auto sequential_weight(ref<str> value) -> Option<unsigned> {
     return None();
 }
 
-auto oblique_degrees(ref<str> value) -> Option<float> {
-    Tokenizer cursor { value };
-    auto keyword = cursor.identifier();
-    if (!keyword || !same_keyword(keyword->as_str(), "oblique"_str) || !cursor.skip_space())
-        return None();
-    const auto angle = trim(cursor.read_components(""_str));
+auto angle_degrees(ref<str> angle, bool unitless_zero = false) -> Option<Scalar> {
     auto amount = numeric(angle);
     if (!amount)
         return None();
@@ -1718,11 +1795,20 @@ auto oblique_degrees(ref<str> value) -> Option<float> {
         degrees *= 0.9;
     else if (same_keyword(unit, "turn"_str))
         degrees *= 360;
-    else if (!same_keyword(unit, "deg"_str))
+    else if (!same_keyword(unit, "deg"_str) && !(unitless_zero && !degrees && unit->is_empty()))
         return None();
-    if (!(degrees >= -90 && degrees <= 90))
+    return Some(Scalar(degrees));
+}
+
+auto oblique_degrees(ref<str> value) -> Option<float> {
+    Tokenizer cursor { value };
+    auto keyword = cursor.identifier();
+    if (!keyword || !same_keyword(keyword->as_str(), "oblique"_str) || !cursor.skip_space())
         return None();
-    return Some(float(degrees));
+    const auto degrees = angle_degrees(trim(cursor.read_components(""_str)));
+    if (!degrees || !(*degrees >= -90 && *degrees <= 90))
+        return None();
+    return Some(float(*degrees));
 }
 
 auto family_name(ref<str> value) -> Option<String> {
@@ -1795,6 +1881,8 @@ auto decorations(ref<str> value) -> Option<Decorations> {
 }
 
 auto intrinsic_width(ref<str> value) -> Option<Length> {
+    if (same_keyword(value, "min-content"_str))
+        return Some(Length { 0, LengthUnit::MinContent });
     if (same_keyword(value, "max-content"_str))
         return Some(Length { 0, LengthUnit::MaxContent });
     if (same_keyword(value, "fit-content"_str))
@@ -1961,7 +2049,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::PaddingRight:
     case P::PaddingBottom:
     case P::PaddingLeft: {
-        if (property == P::Width && intrinsic_width(value))
+        if ((property == P::Width || property == P::Height) && intrinsic_width(value))
             return true;
         if (property == P::FlexBasis && same_keyword(value, "content"_str))
             return true;
@@ -1997,10 +2085,14 @@ auto valid(Property property, ref<str> value) -> bool {
         auto parsed = length(value);
         return parsed && parsed->value >= 0;
     }
+    case P::OverflowWrap:
+        return lookup(value, overflow_wrap_modes).is_some();
     case P::WhiteSpace:
         return lookup(value, whitespace_modes).is_some();
     case P::Align:
         return lookup(value, alignments).is_some();
+    case P::WritingMode:
+        return lookup(value, writing_modes).is_some();
     case P::Direction:
         return lookup(value, directions).is_some();
     case P::VerticalAlign:
@@ -2009,11 +2101,9 @@ auto valid(Property property, ref<str> value) -> bool {
         return decorations(value).is_some();
     case P::ListStyle:
         return lookup(value, marker_styles).is_some();
-    case P::Custom:
-    case P::Count:
+    default:
         return false;
     }
-    return false;
 }
 
 struct Transform {
@@ -2367,9 +2457,19 @@ auto transform_list(ref<str> value) -> Option<Transform> {
         const auto name = cursor.identifier();
         if (!name || !cursor.take('('))
             return None();
-        if (same_keyword(name->as_str(), "scale"_str)) {
+        if (same_keyword(name->as_str(), "rotate"_str) || same_keyword(name->as_str(), "rotatez"_str)) {
+            // Uniform signed scales can represent every half turn without swapping axes.
+            const auto degrees = angle_degrees(trim(cursor.read_components(")"_str)), true);
+            if (!degrees || !valid_number(*degrees))
+                return None();
+            const auto turns = *degrees / 180;
+            if (turns != int(turns))
+                return None();
+            if (int(turns) % 2)
+                result.scale = -result.scale;
+        } else if (same_keyword(name->as_str(), "scale"_str)) {
             const auto factor = number_or_percent(trim(cursor.read_components(",)"_str)));
-            if (!factor || *factor <= 0)
+            if (!factor || *factor == 0)
                 return None();
             if (cursor.take(',')) {
                 const auto y = number_or_percent(trim(cursor.read_components(")"_str)));
@@ -2377,7 +2477,7 @@ auto transform_list(ref<str> value) -> Option<Transform> {
                     return None();
             }
             result.scale *= *factor;
-            if (!valid_number(result.scale) || result.scale <= 0)
+            if (!valid_number(result.scale) || result.scale == 0)
                 return None();
         } else {
             const bool horizontal = same_keyword(name->as_str(), "translatex"_str);
@@ -2397,6 +2497,13 @@ auto transform_list(ref<str> value) -> Option<Transform> {
 }
 
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
+    if (property >= P::InlineSize && property < P::Count) {
+        const auto first = output.len();
+        declare(output, physical_property(property, WritingMode::HorizontalTb, Direction::Ltr), value, important);
+        if (output.len() > first)
+            output[first].property = property;
+        return;
+    }
     if (resolution(value) != Resolution::Specified) {
         output.push({ property, String::make(value), important });
     } else if (property == P::PathData && !same_keyword(value, "none"_str)) {
@@ -2610,7 +2717,7 @@ void edges(Vec<Declaration> &output, Property top, ref<str> value, bool importan
         output.truncate(before);
 }
 
-void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned first, unsigned count) {
+void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned first, unsigned count, bool logical = false) {
     auto width = "medium"_str, style = "none"_str, color = "currentColor"_str;
     if (resolution(value) != Resolution::Specified) {
         width = style = color = value;
@@ -2634,9 +2741,9 @@ void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned f
             return;
     }
     for (unsigned i = first; i < first + count; ++i) {
-        declare(output, Property(static_cast<unsigned>(P::BorderTop) + i), width, important);
-        declare(output, Property(static_cast<unsigned>(P::BorderTopStyle) + i), style, important);
-        declare(output, Property(static_cast<unsigned>(P::BorderTopColor) + i), color, important);
+        declare(output, Property(unsigned(logical ? P::BorderInlineStartWidth : P::BorderTop) + i), width, important);
+        declare(output, Property(unsigned(logical ? P::BorderInlineStartStyle : P::BorderTopStyle) + i), style, important);
+        declare(output, Property(unsigned(logical ? P::BorderInlineStartColor : P::BorderTopColor) + i), color, important);
     }
 }
 
@@ -2973,6 +3080,22 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         edges(output, P::MarginTop, value, important);
     } else if (same_keyword(name, "padding"_str)) {
         edges(output, P::PaddingTop, value, important);
+    } else if (same_keyword(name, "margin-inline"_str) || same_keyword(name, "padding-inline"_str) ||
+               same_keyword(name, "margin-block"_str) || same_keyword(name, "padding-block"_str)) {
+        const auto list = words(value);
+        if (list.is_empty() || list.len() > usize(2))
+            return;
+        const auto start = list[usize()], end = list[list.len() - usize(1)];
+        if (list.len() > usize(1) && (resolution(start) != Resolution::Specified || resolution(end) != Resolution::Specified))
+            return;
+        const auto property = same_keyword(name, "margin-inline"_str) ? P::MarginInlineStart : same_keyword(name, "margin-block"_str) ? P::MarginBlockStart
+                                                                                           : same_keyword(name, "padding-inline"_str) ? P::PaddingInlineStart
+                                                                                                                                      : P::PaddingBlockStart;
+        const auto before = output.len();
+        declare(output, property, start, important);
+        declare(output, Property(unsigned(property) + 1), end, important);
+        if (output.len() != before + usize(2))
+            output.truncate(before);
     } else if (same_keyword(name, "border-width"_str)) {
         edges(output, P::BorderTop, value, important);
     } else if (same_keyword(name, "border-style"_str)) {
@@ -2981,11 +3104,17 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         edges(output, P::BorderTopColor, value, important);
     } else if (same_keyword(name, "border"_str)) {
         border(output, value, important, 0, 4);
-    } else if (same_keyword(name, "border-top"_str) || same_keyword(name, "border-block-start"_str)) {
+    } else if (same_keyword(name, "border-inline"_str) || same_keyword(name, "border-block"_str)) {
+        border(output, value, important, same_keyword(name, "border-inline"_str) ? 0 : 2, 2, true);
+    } else if (same_keyword(name, "border-inline-start"_str) || same_keyword(name, "border-inline-end"_str)) {
+        border(output, value, important, same_keyword(name, "border-inline-start"_str) ? 0 : 1, 1, true);
+    } else if (same_keyword(name, "border-block-start"_str) || same_keyword(name, "border-block-end"_str)) {
+        border(output, value, important, same_keyword(name, "border-block-start"_str) ? 2 : 3, 1, true);
+    } else if (same_keyword(name, "border-top"_str)) {
         border(output, value, important, 0, 1);
     } else if (same_keyword(name, "border-right"_str)) {
         border(output, value, important, 1, 1);
-    } else if (same_keyword(name, "border-bottom"_str) || same_keyword(name, "border-block-end"_str)) {
+    } else if (same_keyword(name, "border-bottom"_str)) {
         border(output, value, important, 2, 1);
     } else if (same_keyword(name, "border-left"_str)) {
         border(output, value, important, 3, 1);
@@ -3437,7 +3566,14 @@ struct Winner {
     unsigned rank {};
     bool in_line {};
     usize order {};
+    unsigned position {};
 
+    auto outranks(const Winner &other) const -> bool {
+        return !other.declaration || (rank != other.rank ? rank > other.rank : in_line != other.in_line ? in_line
+                                                                           : weight != other.weight     ? weight > other.weight
+                                                                           : order != other.order       ? order > other.order
+                                                                                                        : position >= other.position);
+    }
     auto specified() const -> bool { return declaration && declaration->resolved == Resolution::Specified; }
     auto value() const -> ref<str> { return specified() ? declaration->value.as_str() : ""_str; }
 };
@@ -3470,6 +3606,7 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
             slot = Some(Box<Winners>::make());
         winners = &**slot;
     }
+    unsigned position {};
     for (const auto &declaration : declarations) {
         auto *target = winners->target(declaration);
         auto &winner = *target;
@@ -3477,13 +3614,9 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
                               : origin == 2                        ? (declaration.important ? 4 : 3)
                               : origin == 3                        ? (declaration.important ? 5 : 2)
                                                                    : origin;
-        if (winner.declaration) {
-            if (winner.rank != rank ? winner.rank > rank : winner.in_line != in_line ? winner.in_line
-                                                       : winner.weight != weight     ? winner.weight > weight
-                                                                                     : winner.order > order)
-                continue;
-        }
-        winner = { &declaration, weight, rank, in_line, order };
+        const Winner candidate { &declaration, weight, rank, in_line, order, position++ };
+        if (candidate.outranks(winner))
+            winner = candidate;
     }
 }
 
@@ -3858,11 +3991,17 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.normal_line_height = other.normal_line_height;
         style.line_height = metadata.line_factor < 0 ? other.line_height : metadata.line_factor * style.font_size;
         break;
+    case P::OverflowWrap:
+        style.overflow_wrap = other.overflow_wrap;
+        break;
     case P::WhiteSpace:
         style.white_space = other.white_space;
         break;
     case P::Align:
         style.text_align = other.text_align;
+        break;
+    case P::WritingMode:
+        style.writing_mode = other.writing_mode;
         break;
     case P::Direction:
         style.direction = other.direction;
@@ -3882,8 +4021,7 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.clear = other.clear;
         break;
     case P::Content:
-    case P::Custom:
-    case P::Count:
+    default:
         break;
     }
 }
@@ -4115,14 +4253,14 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.border_radius = dimension();
         break;
     case P::Width:
+    case P::Height: {
+        auto &size = property == P::Width ? style.width : style.height;
         if (auto intrinsic = intrinsic_width(value))
-            style.width = *intrinsic;
+            size = *intrinsic;
         else
-            style.width = dimension();
+            size = dimension();
         break;
-    case P::Height:
-        style.height = dimension();
-        break;
+    }
     case P::MaxWidth:
         style.max_width = same_keyword(value, "none"_str) ? None<Length>() : Some(dimension());
         break;
@@ -4295,11 +4433,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         } else
             style.line_height = font_length();
         break;
+    case P::OverflowWrap:
+        style.overflow_wrap = lookup(value, overflow_wrap_modes).unwrap();
+        break;
     case P::WhiteSpace:
         style.white_space = lookup(value, whitespace_modes).unwrap();
         break;
     case P::Align:
         style.text_align = lookup(value, alignments).unwrap();
+        break;
+    case P::WritingMode:
+        style.writing_mode = lookup(value, writing_modes).unwrap();
         break;
     case P::Direction:
         style.direction = lookup(value, directions).unwrap();
@@ -4323,8 +4467,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.clear = lookup(value, clear_sides).unwrap();
         break;
     case P::Content:
-    case P::Custom:
-    case P::Count:
+    default:
         break;
     }
 }
@@ -5065,6 +5208,7 @@ struct StyleCache::State {
 
     void prepare(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width, bool incremental) {
         owner = &document;
+        defaults.font_family = document.is_html_document(document.root()) ? String::make("Times New Roman"_str) : String {};
         width = viewport_width;
         tags.clear();
         classes.clear();
@@ -5297,9 +5441,20 @@ struct StyleCache::State {
             has_root = true;
         }
         apply(P::Color);
-        for (unsigned p {}; p < property_count; ++p) {
+        apply(P::Direction);
+        apply(P::WritingMode);
+        // Logical and physical declarations compete after resolving inherited axes and variables.
+        for (unsigned p = unsigned(P::InlineSize); p < property_count; ++p) {
+            const auto &logical = cascade.element[p];
+            if (!logical.declaration)
+                continue;
+            auto &target = cascade.element[unsigned(physical_property(Property(p), style.writing_mode, style.direction))];
+            if (logical.outranks(target))
+                target = logical;
+        }
+        for (unsigned p {}; p < unsigned(P::InlineSize); ++p) {
             const auto property = Property(p);
-            if (property != P::Size && property != P::Color)
+            if (property != P::Size && property != P::Color && property != P::Direction && property != P::WritingMode)
                 apply(property);
         }
         if (style.overflow_x != Overflow::Visible && style.overflow_y == Overflow::Visible)
@@ -5949,12 +6104,6 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
                                        });
         }
     }
-    if (name->starts_with("border-inline-start-"_str) || name->starts_with("border-inline-end-"_str)) {
-        const bool start = name->starts_with("border-inline-start-"_str);
-        const auto prefix = start ? "border-inline-start-"_str : "border-inline-end-"_str;
-        const auto side = start == (direction == Direction::Rtl) ? "right"_str : "left"_str;
-        return property_value(rstd::format("border-{}-{}", side, part(name, prefix->len(), name->len())).as_str());
-    }
     auto keyword = [](const auto &table, auto value) -> String {
         for (const auto &entry : table)
             if (entry.value == value)
@@ -5972,6 +6121,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         }
         return result;
     };
+    if (name == "writing-mode"_str)
+        return keyword(writing_modes, writing_mode);
     if (name == "float"_str)
         return keyword(float_sides, floating);
     if (name == "clear"_str)
@@ -6048,6 +6199,16 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(values, dimension);
     }
     const auto p = lookup(name, properties);
+    if (p && *p >= P::InlineSize)
+        return property_value(property_name(physical_property(*p, writing_mode, direction)), reference_box);
+    if (p && *p == P::OverflowWrap)
+        return keyword(overflow_wrap_modes, overflow_wrap);
+    if (p && (*p == P::Width || *p == P::Height)) {
+        const bool horizontal = *p == P::Width;
+        if (reference_box)
+            return rstd::format("{}px", horizontal ? reference_box->width : reference_box->height);
+        return dimension(horizontal ? width : height);
+    }
     if (p && *p >= P::ScrollMarginTop && *p <= P::ScrollPaddingLeft)
         return dimension(scroll_edge(scroll_edges(), *p));
     if (p && *p >= P::MaskOrigin && *p <= P::MaskSize) {
