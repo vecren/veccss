@@ -1,4 +1,5 @@
 export module veccss:layout;
+import rstd;
 import :model;
 import :css;
 using namespace rstd::prelude;
@@ -319,9 +320,7 @@ class Layout {
         Option<rstd::sync::Arc<Shadow>> shadow;
         Scalar backdrop_sigma {};
         auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
-        auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma };
-        }
+        auto clone() const -> Draw;
     };
     Size size_;
     struct PasswordMap {
@@ -359,14 +358,7 @@ class Layout {
         Index sticky;
         ScrollPosition(usize index, const auto &position, const Option<Rect> &rect, Index sticky)
             : index(index), origin { position.x, position.y }, clip(rect ? Point { rect->x, rect->y } : Point {}), sticky(sticky) {}
-        void apply(auto &position, Option<Rect> &rect, Point scroll) const {
-            position.x = origin.x + scroll.x;
-            position.y = origin.y + scroll.y;
-            if (rect) {
-                rect->x = clip.x + scroll.x;
-                rect->y = clip.y + scroll.y;
-            }
-        }
+        void apply(auto &position, Option<Rect> &rect, Point scroll) const;
     };
     Vec<ScrollPosition> scrolling_boxes_, scrolling_draws_, scrolling_links_;
     Point root_scroll_ {};
@@ -474,10 +466,7 @@ class ParagraphCache {
     friend class DocumentLayout;
 
   public:
-    void clear() {
-        entries_.clear();
-        bytes_ = {};
-    }
+    void clear();
 };
 
 enum class ImageSizing { Natural,
@@ -527,7 +516,7 @@ class TableCache {
     friend class DocumentLayout;
 
   public:
-    void clear() { cells_.clear(); }
+    void clear();
     // Call StyleCache::update first, including invalidate() for changed text nodes.
     auto layout(const Document &document, const StyleCache &styles, Scalar width, ref<dyn<TextBackend>> text,
                 LayoutOptions options = {}) -> Result<Layout, Error>;

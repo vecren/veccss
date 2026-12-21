@@ -1,0 +1,1173 @@
+module veccss;
+import :ascii;
+import :model;
+import :css;
+import :css.tokenizer;
+import :css.property;
+import :css.values;
+import rstd;
+import licolor;
+
+using namespace rstd::prelude;
+using namespace rstd::literals;
+
+namespace veccss {
+struct Length::Expression {
+    enum class Operation { Sum,
+                           Minimum,
+                           Maximum };
+    Operation operation;
+    Vec<Length> operands;
+
+    static auto combine(Operation op, Scalar left, Scalar right) -> Scalar {
+        if (op == Operation::Minimum)
+            return rstd::cmp::min(left, right);
+        if (op == Operation::Maximum)
+            return rstd::cmp::max(left, right);
+        return left + right;
+    }
+    static auto make(Operation op, Vec<Length> operands) -> Length {
+        if (operands.len() == usize(1))
+            return operands.pop().unwrap();
+        return Length(SharedExpression::make(Expression { op, rstd::move(operands) }));
+    }
+    static auto compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length;
+};
+
+Length::Length(SharedExpression expression)
+    : value(1), unit(LengthUnit::Percent), calculated_(true), expression_(rstd::move(expression)) {}
+
+void Length::copy_expression(const Length &other) {
+    rstd::construct_at(&expression_, other.expression_.clone());
+}
+
+void Length::drop_expression() {
+    expression_.~SharedExpression();
+}
+
+auto Length::same_expression(const Length &other) const -> bool {
+    if (SharedExpression::ptr_eq(expression_, other.expression_))
+        return true;
+    const auto &a = *expression_, &b = *other.expression_;
+    if (a.operation != b.operation || a.operands.len() != b.operands.len())
+        return false;
+    for (usize i {}; i < a.operands.len(); ++i)
+        if (a.operands[i] != b.operands[i])
+            return false;
+    return true;
+}
+
+auto Length::evaluate(Scalar basis, Scalar font) const -> Scalar {
+    const auto &terms = expression_->operands;
+    Scalar result = terms[usize()].used(basis, font);
+    for (usize i(1); i < terms.len(); ++i)
+        result = Expression::combine(expression_->operation, result, terms[i].used(basis, font));
+    return value * result;
+}
+
+auto Length::has_percentage() const -> bool {
+    if (!calculated_)
+        return unit == LengthUnit::Percent;
+    for (const auto &term : expression_->operands)
+        if (term.has_percentage())
+            return true;
+    return false;
+}
+
+auto Length::computed_value() const -> String {
+    if (unit == LengthUnit::Px)
+        return rstd::format("{}px", value);
+    if (unit == LengthUnit::Auto)
+        return String::make("auto"_str);
+    if (unit == LengthUnit::MinContent)
+        return String::make("min-content"_str);
+    if (unit == LengthUnit::MaxContent)
+        return String::make("max-content"_str);
+    if (unit == LengthUnit::FitContent)
+        return String::make("fit-content"_str);
+    if (unit != LengthUnit::Percent || calculated_)
+        return {};
+    if (offset_ < 0)
+        return rstd::format("calc({}% - {}px)", value, -offset_);
+    if (offset_ > 0)
+        return rstd::format("calc({}% + {}px)", value, offset_);
+    return rstd::format("{}%", value);
+}
+} // namespace veccss
+
+namespace veccss::css {
+auto resolution(ref<str> value) -> Resolution {
+    if (same_keyword(value, "inherit"_str))
+        return Resolution::Inherit;
+    if (same_keyword(value, "initial"_str))
+        return Resolution::Initial;
+    if (same_keyword(value, "unset"_str))
+        return Resolution::Unset;
+    return Resolution::Specified;
+}
+
+auto valid_number(Scalar number) -> bool {
+    return __builtin_isfinite(number) && __builtin_fabs(number) <= 16'777'216;
+}
+auto numeric(ref<str> value) -> Option<Decimal> {
+    Tokenizer cursor { value };
+    cursor.take('+') || cursor.take('-');
+    const auto start = cursor.position();
+    while (ascii::digit(cursor.peek()))
+        cursor.advance();
+    const bool integral = cursor.position() != start;
+    if (cursor.take('.')) {
+        const auto fraction = cursor.position();
+        while (ascii::digit(cursor.peek()))
+            cursor.advance();
+        if (!integral && cursor.position() == fraction)
+            return None();
+    } else if (!integral) {
+        return None();
+    }
+    const auto exponent = cursor.checkpoint();
+    if (ascii::lower(cursor.peek()) == 'e') {
+        cursor.advance();
+        cursor.take('+') || cursor.take('-');
+        const auto first = cursor.position();
+        while (ascii::digit(cursor.peek()))
+            cursor.advance();
+        if (cursor.position() == first)
+            cursor.rewind(exponent);
+    }
+    // from_str accepts a leading sign; disallow partial conversions here.
+    auto scalar = rstd::from_str<f64>(cursor.view({}, cursor.position()));
+    if (scalar.is_err())
+        return None();
+    const auto length = scalar.unwrap().to_primitive();
+    if (!valid_number(length))
+        return None();
+    return Some(Decimal { length, cursor.position() });
+}
+auto milliseconds(ref<str> value) -> Option<Scalar> {
+    const auto number = numeric(value);
+    if (!number)
+        return None();
+    auto unit = part(value, number->length, value->len());
+    if (same_keyword(unit, "ms"_str))
+        return Some(Scalar(number->number));
+    if (same_keyword(unit, "s"_str))
+        return Some(number->number * 1000);
+    return None();
+}
+
+auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
+    if (unit->is_empty())
+        return number == 0 ? Some(Length {}) : None<Length>();
+    if (same_keyword(unit, "%"_str))
+        return Some(Length { number, LengthUnit::Percent });
+    if (same_keyword(unit, "em"_str))
+        return Some(Length { number, LengthUnit::Em });
+    // Style resolution has no font metrics yet. CSS Values defines 0.5em as the x-height fallback.
+    if (same_keyword(unit, "ex"_str))
+        return Some(Length { number * 0.5, LengthUnit::Em });
+    if (same_keyword(unit, "rem"_str))
+        return Some(Length { number, LengthUnit::Rem });
+    if (same_keyword(unit, "vh"_str))
+        return Some(Length { number, LengthUnit::Vh });
+    if (same_keyword(unit, "vw"_str))
+        return Some(Length { number, LengthUnit::Vw });
+    if (auto ratio = lookup(unit, physical_units))
+        return Some(Length { number * *ratio });
+    return None();
+}
+auto length(ref<str> value, bool allow_auto) -> Option<Length> {
+    if (allow_auto && same_keyword(value, "auto"_str))
+        return Some(Length { 0, LengthUnit::Auto });
+    const auto number = numeric(value);
+    return number ? dimension(number->number, part(value, number->length, value->len())) : None<Length>();
+}
+auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+    if (input.unit == LengthUnit::Vw)
+        return { input.value * viewport.width / 100, LengthUnit::Px };
+    if (input.unit == LengthUnit::Vh)
+        return { input.value * viewport.height / 100, LengthUnit::Px };
+    if (input.unit == LengthUnit::Em)
+        return { input.value * em_size, LengthUnit::Px };
+    if (input.unit == LengthUnit::Rem)
+        return { input.value * root_em, LengthUnit::Px };
+    return input;
+}
+auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+    return Length::Expression::compute(Length::Expression::Operation::Sum, terms, em_size, root_em, viewport);
+}
+auto as_border_width(ref<str> value) -> Option<Length> {
+    if (auto width = lookup(value, border_widths))
+        return Some(Length { *width });
+    if (auto width = length(value); width && width->value >= 0 && width->unit != LengthUnit::Percent)
+        return width;
+    return None();
+}
+auto nonnegative_number(ref<str> value) -> Option<Scalar> {
+    if (auto amount = numeric(value); amount && amount->length == value->len() && amount->number >= 0)
+        return Some(Scalar(amount->number));
+    return None();
+}
+auto aspect_ratio(ref<str> value) -> Option<AspectRatio> {
+    Tokenizer cursor { value };
+    auto token = cursor.read_components("/"_str, true);
+    bool automatic = same_keyword(token, "auto"_str);
+    if (automatic) {
+        if (cursor.end())
+            return Some(AspectRatio {});
+        cursor.skip_space();
+        token = cursor.read_components("/"_str, true);
+    }
+    auto width = nonnegative_number(token);
+    if (!width)
+        return None();
+    cursor.skip_space();
+    Scalar height = 1;
+    if (cursor.take('/')) {
+        cursor.skip_space();
+        auto denominator = nonnegative_number(cursor.read_components(""_str, true));
+        if (!denominator)
+            return None();
+        height = *denominator;
+        cursor.skip_space();
+    }
+    if (!cursor.end()) {
+        if (automatic || !same_keyword(cursor.read_components(""_str), "auto"_str))
+            return None();
+        automatic = true;
+    }
+    if (*width == 0 || height == 0)
+        return Some(AspectRatio {});
+    const auto ratio = *width / height;
+    if (!rstd::f64(ratio).is_finite())
+        return None();
+    return Some(AspectRatio { ratio, automatic });
+}
+auto object_position(ref<str> value, Property property) -> Option<ObjectPosition> {
+    Tokenizer cursor { value };
+    ref<str> words[] { ""_str, ""_str, ""_str, ""_str };
+    unsigned count {};
+    while (!cursor.end()) {
+        cursor.skip_space();
+        if (cursor.end())
+            break;
+        if (count == 4)
+            return None();
+        words[count++] = cursor.read_components(""_str, true);
+    }
+    if (count == 0 || (count == 3 && property != P::BackgroundPosition) || (count > 2 && property == P::TransformOrigin))
+        return None();
+    auto horizontal = [](ref<str> word) {
+        return same_keyword(word, "left"_str) || same_keyword(word, "right"_str);
+    };
+    auto vertical = [](ref<str> word) {
+        return same_keyword(word, "top"_str) || same_keyword(word, "bottom"_str);
+    };
+    const bool reversed = vertical(words[0]) || (count >= 2 && horizontal(words[1]));
+    ObjectPosition position;
+    unsigned component {};
+    for (unsigned i {}; i < count; ++i) {
+        if (component >= 2)
+            return None();
+        const bool x = (component++ == 0) != reversed;
+        auto &axis = x ? position.x : position.y;
+        const auto word = words[i];
+        if (x ? horizontal(word) : vertical(word)) {
+            axis.from_end = same_keyword(word, x ? "right"_str : "bottom"_str);
+            axis.offset = property == P::TransformOrigin ? Length { 0, LengthUnit::Percent } : Length {};
+            if (count >= 3 && i + 1 < count)
+                if (const auto offset = length(words[i + 1])) {
+                    axis.offset = *offset;
+                    ++i;
+                }
+        } else if (!same_keyword(word, "center"_str)) {
+            const auto offset = length(word);
+            if (!offset || reversed || count >= 3)
+                return None();
+            axis.offset = *offset;
+        }
+    }
+    return Some(rstd::move(position));
+}
+auto background_size(ref<str> value) -> Option<BackgroundSize> {
+    BackgroundSize size;
+    if (auto fit = lookup(value, object_fits); fit && (*fit == ObjectFit::Cover || *fit == ObjectFit::Contain)) {
+        size.fit = *fit;
+        return Some(rstd::move(size));
+    }
+    Tokenizer cursor { value };
+    auto width = length(cursor.read_components(""_str, true), true);
+    if (!width || width->value < 0)
+        return None();
+    size.width = *width;
+    if (cursor.skip_space() && !cursor.end()) {
+        auto height = length(cursor.read_components(""_str, true), true);
+        if (!height || height->value < 0 || !cursor.end())
+            return None();
+        size.height = *height;
+    }
+    return Some(rstd::move(size));
+}
+auto url(Tokenizer &cursor) -> Option<String> {
+    auto name = cursor.identifier();
+    if (!name || !same_keyword(name->as_str(), "url"_str) || !cursor.take('('))
+        return None();
+    auto source = cursor.url_body();
+    cursor.skip_space();
+    if (!source || !cursor.take(')'))
+        return None();
+    return source;
+}
+void fixup_stops(LinearGradient &gradient) {
+    auto &stops = gradient.stops;
+    if (stops.is_empty())
+        return;
+    if (stops[usize()].offset < 0)
+        stops[usize()].offset = 0;
+    if (auto &last = stops[stops.len() - usize(1)]; last.offset < 0)
+        last.offset = 1;
+    usize previous {};
+    for (usize i { 1 }; i < stops.len(); ++i) {
+        if (stops[i].offset < 0)
+            continue;
+        const auto start = stops[previous].offset;
+        stops[i].offset = rstd::cmp::max(stops[i].offset, start);
+        const auto step = (stops[i].offset - start) / Scalar((i - previous).to_primitive());
+        for (auto j = previous + usize(1); j < i; ++j)
+            stops[j].offset = start + step * Scalar((j - previous).to_primitive());
+        previous = i;
+    }
+    const auto end = stops[stops.len() - usize(1)].offset;
+    if (end > 1) {
+        gradient.extent = end;
+        for (auto &stop : stops)
+            stop.offset /= end;
+    }
+}
+
+auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
+    LinearGradient gradient;
+    auto component = trim(cursor.read_components(",)"_str));
+    bool direction = true;
+    if (auto angle = numeric(component); angle &&
+                                         same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
+        const f64 radians(angle->number * 0.017453292519943295);
+        gradient.direction = { radians.sin().to_primitive(), -radians.cos().to_primitive() };
+    } else if (same_keyword(component, "to right"_str))
+        gradient.direction = { 1, 0 };
+    else if (same_keyword(component, "to left"_str))
+        gradient.direction = { -1, 0 };
+    else if (same_keyword(component, "to top"_str))
+        gradient.direction = { 0, -1 };
+    else if (!same_keyword(component, "to bottom"_str))
+        direction = false;
+    if (direction) {
+        if (!cursor.take(','))
+            return None();
+        component = trim(cursor.read_components(",)"_str));
+    }
+    auto &stops = gradient.stops;
+    for (;;) {
+        if (stops.len() >= usize(256))
+            return None();
+        Tokenizer item { component };
+        const auto text = item.read_components(""_str, true);
+        const auto color = parse_color(text);
+        if (!color)
+            return None();
+        Scalar offset = -1;
+        bool pixels {};
+        if (item.skip_space()) {
+            auto position = length(trim(item.read_components(""_str)));
+            if (!position || (position->unit != LengthUnit::Percent && position->unit != LengthUnit::Px) || position->value < 0)
+                return None();
+            pixels = position->unit == LengthUnit::Px;
+            gradient.needs_size |= pixels;
+            offset = pixels ? position->value : position->value / 100;
+        }
+        stops.push({ offset, *color, same_keyword(text, "currentcolor"_str), pixels });
+        if (!cursor.take(','))
+            break;
+        component = trim(cursor.read_components(",)"_str));
+    }
+    if (stops.len() < usize(2) || !cursor.take(')') || !cursor.end())
+        return None();
+    if (!gradient.needs_size)
+        fixup_stops(gradient);
+    return Some(rstd::move(gradient));
+}
+
+auto copy_images(slice<BackgroundImage> source) -> Vec<BackgroundImage> {
+    Vec<BackgroundImage> result;
+    result.reserve(source.len());
+    for (const auto &image : source)
+        result.push(image.clone());
+    return result;
+}
+
+auto background_image(ref<str> value) -> Option<BackgroundImage> {
+    if (same_keyword(value, "none"_str))
+        return Some(BackgroundImage {});
+    Tokenizer cursor { value };
+    const auto start = cursor.checkpoint();
+    auto function = cursor.identifier();
+    if (function && same_keyword(function->as_str(), "linear-gradient"_str) && cursor.take('(')) {
+        auto gradient = linear_gradient(cursor);
+        if (!gradient)
+            return None();
+        return Some(BackgroundImage { String::make(value), Some(rstd::sync::Arc<LinearGradient>::make(gradient.unwrap())) });
+    }
+    cursor.rewind(start);
+    auto source = url(cursor);
+    if (!source || !cursor.end())
+        return None();
+    return Some(BackgroundImage { source.unwrap() });
+}
+auto sequential_weight(ref<str> value) -> Option<unsigned> {
+    if (auto amount = numeric(value); amount && amount->length == value->len() && amount->number >= 1 &&
+                                      amount->number <= 1000 && __builtin_floor(amount->number) == amount->number)
+        return Some(static_cast<unsigned>(amount->number));
+    return None();
+}
+
+auto angle_degrees(ref<str> angle, bool unitless_zero = false) -> Option<Scalar> {
+    auto amount = numeric(angle);
+    if (!amount)
+        return None();
+    const auto unit = part(angle, amount->length, angle->len());
+    auto degrees = amount->number;
+    if (same_keyword(unit, "rad"_str))
+        degrees *= 57.29577951308232;
+    else if (same_keyword(unit, "grad"_str))
+        degrees *= 0.9;
+    else if (same_keyword(unit, "turn"_str))
+        degrees *= 360;
+    else if (!same_keyword(unit, "deg"_str) && !(unitless_zero && !degrees && unit->is_empty()))
+        return None();
+    return Some(Scalar(degrees));
+}
+
+auto oblique_degrees(ref<str> value) -> Option<float> {
+    Tokenizer cursor { value };
+    auto keyword = cursor.identifier();
+    if (!keyword || !same_keyword(keyword->as_str(), "oblique"_str) || !cursor.skip_space())
+        return None();
+    const auto degrees = angle_degrees(trim(cursor.read_components(""_str)));
+    if (!degrees || !(*degrees >= -90 && *degrees <= 90))
+        return None();
+    return Some(float(*degrees));
+}
+
+auto family_name(ref<str> value) -> Option<String> {
+    Tokenizer cursor { value };
+    cursor.skip_space();
+    if (cursor.peek() == '\'' || cursor.peek() == '"') {
+        auto word = cursor.quoted();
+        cursor.skip_space();
+        if (word && !word->is_empty() && cursor.end())
+            return word;
+        return None();
+    }
+    String result;
+    do {
+        auto word = cursor.identifier();
+        if (!word)
+            return None();
+        if (!result.is_empty())
+            result.push_ascii(' ');
+        result.push_str(word->as_str());
+        if (!cursor.skip_space())
+            break;
+    } while (!cursor.end() && cursor.peek() != ',');
+    if (cursor.end())
+        return Some(rstd::move(result));
+    return None();
+}
+
+auto family(ref<str> value) -> Option<FontFamilies> {
+    Tokenizer list { value };
+    FontFamilies names;
+    do {
+        auto parsed = family_name(trim(list.read_components(","_str)));
+        if (!parsed)
+            return None();
+        if (names.first.is_empty())
+            names.first = rstd::move(parsed).unwrap();
+        else
+            names.fallbacks.push(rstd::move(parsed).unwrap());
+    } while (list.take(','));
+    return Some(rstd::move(names));
+}
+
+auto decorations(ref<str> value) -> Option<Decorations> {
+    if (same_keyword(value, "none"_str))
+        return Some(Decorations {});
+    Tokenizer cursor { value };
+    Decorations result;
+    bool any {};
+    while (!cursor.end()) {
+        cursor.skip_space();
+        const auto word = cursor.read_components(""_str, true);
+        if (same_keyword(word, "underline"_str))
+            result.underline = true;
+        else if (same_keyword(word, "line-through"_str))
+            result.strike = true;
+        else if (!same_keyword(word, "overline"_str) && !same_keyword(word, "blink"_str))
+            return None();
+        any = true;
+    }
+    return any ? Some(result) : None<Decorations>();
+}
+
+auto intrinsic_width(ref<str> value) -> Option<Length> {
+    if (same_keyword(value, "min-content"_str))
+        return Some(Length { 0, LengthUnit::MinContent });
+    if (same_keyword(value, "max-content"_str))
+        return Some(Length { 0, LengthUnit::MaxContent });
+    if (same_keyword(value, "fit-content"_str))
+        return Some(Length { 0, LengthUnit::FitContent });
+    return {};
+}
+
+auto valid(Property property, ref<str> value) -> bool {
+    if (value->is_empty())
+        return false;
+    if (resolution(value) != Resolution::Specified)
+        return true;
+    switch (property) {
+    case P::Display:
+        return lookup(value, displays).is_some();
+    case P::Content:
+        return same_keyword(value, "none"_str) || same_keyword(value, "normal"_str);
+    case P::Clear:
+        return lookup(value, clear_sides).is_some();
+    case P::BorderCollapse:
+        return lookup(value, border_collapse).is_some();
+    case P::TableLayout:
+        return lookup(value, table_layout).is_some();
+    case P::BoxSizing:
+        return lookup(value, box_sizing).is_some();
+    case P::Visibility:
+        return lookup(value, visibilities).is_some();
+    case P::PointerEvents:
+        return same_keyword(value, "auto"_str) || same_keyword(value, "none"_str);
+    case P::Position:
+        return lookup(value, positions).is_some();
+    case P::Float:
+        return lookup(value, float_sides).is_some();
+    case P::Order:
+        return integer(value).is_some();
+    case P::ZIndex:
+        return same_keyword(value, "auto"_str) || integer(value).is_some();
+    case P::OverflowX:
+    case P::OverflowY:
+        return lookup(value, overflows).is_some();
+    case P::TextOverflow:
+        return lookup(value, text_overflows).is_some();
+    case P::TransitionProperty:
+        return lookup(value, transition_properties).is_some();
+    case P::TransitionTimingFunction:
+        return lookup(value, timing_functions).is_some();
+    case P::TransitionDuration:
+    case P::TransitionDelay:
+    case P::BoxShadow:
+    case P::TextShadow:
+    case P::BackdropFilter:
+    case P::FeatureSettings:
+    case P::Transform:
+    case P::TransformOrigin:
+    case P::BorderSpacing:
+    case P::Opacity:
+        return false;
+    case P::Top:
+    case P::Right:
+    case P::Bottom:
+    case P::Left:
+        return length(value, true).is_some();
+    case P::FlexDirection:
+        return lookup(value, flex_directions).is_some();
+    case P::FlexWrap:
+        return lookup(value, flex_wrap).is_some();
+    case P::FlexGrow:
+    case P::FlexShrink:
+        return nonnegative_number(value).is_some();
+    case P::GridRow:
+    case P::GridRowEnd:
+    case P::GridColumn:
+    case P::GridColumnEnd:
+    case P::GridAutoRows:
+    case P::GridTemplateRows:
+    case P::GridTemplateColumns:
+        return false;
+    case P::AlignContent:
+    case P::JustifyContent:
+        return lookup(value, justify_contents).is_some();
+    case P::AlignSelf:
+        if (same_keyword(value, "auto"_str))
+            return true;
+        [[fallthrough]];
+    case P::AlignItems:
+        return lookup(value, align_items).is_some();
+    case P::PathData:
+        return same_keyword(value, "none"_str);
+    case P::Fill:
+    case P::Stroke:
+        if (same_keyword(value, "none"_str))
+            return true;
+        [[fallthrough]];
+    case P::Color:
+    case P::Background:
+    case P::BorderTopColor:
+    case P::BorderRightColor:
+    case P::BorderBottomColor:
+    case P::BorderLeftColor: {
+        auto parsed = licolor::css::parse_color(value);
+        return parsed.is_ok() && !parsed->system;
+    }
+    case P::ScrollMarginTop:
+    case P::ScrollMarginRight:
+    case P::ScrollMarginBottom:
+    case P::ScrollMarginLeft:
+    case P::ScrollPaddingTop:
+    case P::ScrollPaddingRight:
+    case P::ScrollPaddingBottom:
+    case P::ScrollPaddingLeft:
+        return false;
+    case P::MarginTop:
+    case P::MarginRight:
+    case P::MarginBottom:
+    case P::MarginLeft:
+        return length(value, true).is_some();
+    case P::Indent:
+        return length(value).is_some();
+    case P::LetterSpacing: {
+        const auto spacing = length(value);
+        return same_keyword(value, "normal"_str) || (spacing && spacing->unit != LengthUnit::Percent);
+    }
+    case P::AspectRatio:
+        return false;
+    case P::ObjectFit:
+        return lookup(value, object_fits).is_some();
+    case P::ObjectPosition:
+        return object_position(value).is_some();
+    case P::ImageRendering:
+        return lookup(value, image_renderings).is_some();
+    case P::Contain: {
+        if (same_keyword(value, "none"_str) || same_keyword(value, "strict"_str) || same_keyword(value, "content"_str))
+            return true;
+        constexpr Keyword<unsigned> types[] {
+            { "size"_str, 1 },
+            { "inline-size"_str, 1 },
+            { "layout"_str, 2 },
+            { "style"_str, 4 },
+            { "paint"_str, 8 },
+        };
+        Tokenizer cursor { value };
+        unsigned mask {};
+        while (cursor.skip_space(), !cursor.end()) {
+            const auto bit = lookup(cursor.read_components(""_str, true), slice<Keyword<unsigned>>::from_array(types));
+            if (!bit || (mask & *bit))
+                return false;
+            mask |= *bit;
+        }
+        return mask != 0;
+    }
+    case P::OutlineStyle:
+        return same_keyword(value, "none"_str) || same_keyword(value, "auto"_str);
+    case P::BackgroundOrigin:
+    case P::BackgroundClip:
+    case P::BackgroundImage:
+    case P::BackgroundRepeat:
+    case P::BackgroundPosition:
+    case P::BackgroundSize:
+    case P::MaskOrigin:
+    case P::MaskClip:
+    case P::MaskImage:
+    case P::MaskRepeat:
+    case P::MaskPosition:
+    case P::MaskSize:
+        return false;
+    case P::MaxWidth:
+    case P::MaxHeight:
+        if (same_keyword(value, "none"_str))
+            return true;
+        [[fallthrough]];
+    case P::Width:
+    case P::Height:
+    case P::MinWidth:
+    case P::MinHeight:
+    case P::FlexBasis:
+    case P::RowGap:
+    case P::ColumnGap:
+    case P::BorderRadius:
+    case P::PaddingTop:
+    case P::PaddingRight:
+    case P::PaddingBottom:
+    case P::PaddingLeft: {
+        if ((property == P::Width || property == P::Height) && intrinsic_width(value))
+            return true;
+        if (property == P::FlexBasis && same_keyword(value, "content"_str))
+            return true;
+        auto parsed = length(value, property == P::Width || property == P::Height || property == P::FlexBasis || property == P::MinWidth || property == P::MinHeight);
+        return parsed && parsed->value >= 0;
+    }
+    case P::BorderTop:
+    case P::BorderRight:
+    case P::BorderBottom:
+    case P::BorderLeft:
+        return as_border_width(value).is_some();
+    case P::BorderTopStyle:
+    case P::BorderRightStyle:
+    case P::BorderBottomStyle:
+    case P::BorderLeftStyle:
+        return lookup(value, border_styles).is_some();
+    case P::Family:
+        return family(value).is_some();
+    case P::Size: {
+        if (lookup(value, font_sizes) || same_keyword(value, "larger"_str) || same_keyword(value, "smaller"_str))
+            return true;
+        auto parsed = length(value);
+        return parsed && parsed->value >= 0;
+    }
+    case P::Weight:
+        return same_keyword(value, "normal"_str) || same_keyword(value, "bold"_str) ||
+               same_keyword(value, "bolder"_str) || same_keyword(value, "lighter"_str) || sequential_weight(value).is_some();
+    case P::Italic:
+        return lookup(value, italic_values).is_some() || oblique_degrees(value).is_some();
+    case P::LineHeight: {
+        if (same_keyword(value, "normal"_str) || nonnegative_number(value))
+            return true;
+        auto parsed = length(value);
+        return parsed && parsed->value >= 0;
+    }
+    case P::OverflowWrap:
+        return lookup(value, overflow_wrap_modes).is_some();
+    case P::WhiteSpace:
+        return lookup(value, whitespace_modes).is_some();
+    case P::Align:
+        return lookup(value, alignments).is_some();
+    case P::WritingMode:
+        return lookup(value, writing_modes).is_some();
+    case P::Direction:
+        return lookup(value, directions).is_some();
+    case P::VerticalAlign:
+        return lookup(value, verticals).is_some() || length(value).is_some();
+    case P::Decoration:
+        return decorations(value).is_some();
+    case P::ListStyle:
+        return lookup(value, marker_styles).is_some();
+    default:
+        return false;
+    }
+}
+
+auto add_term(Vec<Length> &terms, Length term, Scalar factor) -> bool {
+    term.value *= factor;
+    if (term.is_simple()) {
+        for (auto &existing : terms) {
+            if (existing.unit == term.unit && existing.is_simple()) {
+                existing.value += term.value;
+                return valid_number(existing.value);
+            }
+        }
+    }
+    if (!valid_number(term.value))
+        return false;
+    terms.push(rstd::move(term));
+    return true;
+}
+
+auto Calculation::multiply(Scalar factor) -> bool {
+    if (is_number()) {
+        number *= factor;
+        return valid_number(number);
+    }
+    for (auto &term : terms) {
+        term.value *= factor;
+        if (!valid_number(term.value))
+            return false;
+    }
+    return true;
+}
+
+auto Calculation::add(const Calculation &other, Scalar sign) -> bool {
+    if (is_number() != other.is_number())
+        return false;
+    if (is_number()) {
+        number += sign * other.number;
+        return valid_number(number);
+    }
+    for (const auto &term : other.terms)
+        if (!add_term(terms, term, sign))
+            return false;
+    return true;
+}
+
+struct CalculationParser {
+    Tokenizer cursor;
+
+    auto function(unsigned depth, bool parentheses = false) -> Option<Calculation> {
+        using Operation = Length::Expression::Operation;
+        Operation op = Operation::Sum;
+        if (!parentheses) {
+            const auto name = cursor.identifier();
+            if (!name)
+                return None();
+            if (same_keyword(name->as_str(), "min"_str))
+                op = Operation::Minimum;
+            else if (same_keyword(name->as_str(), "max"_str))
+                op = Operation::Maximum;
+            else if (!same_keyword(name->as_str(), "calc"_str))
+                return None();
+        }
+        if (depth > 64 || !cursor.take('('))
+            return None();
+        auto result = sum(depth);
+        if (!result || cursor.take(')'))
+            return result;
+        if (op == Operation::Sum)
+            return None();
+        const bool numeric = result->is_number();
+        Vec<Length> choices;
+        if (!numeric)
+            choices.push(Length::Expression::make(Operation::Sum, rstd::move(result->terms)));
+        while (cursor.take(',')) {
+            auto next = sum(depth);
+            if (!next || numeric != next->is_number())
+                return None();
+            if (numeric)
+                result->number = Length::Expression::combine(op, result->number, next->number);
+            else
+                choices.push(Length::Expression::make(Operation::Sum, rstd::move(next->terms)));
+        }
+        if (!cursor.take(')'))
+            return None();
+        if (!numeric)
+            result->terms.push(Length::Expression::make(op, rstd::move(choices)));
+        return result;
+    }
+    auto operand(unsigned depth) -> Option<Calculation> {
+        cursor.skip_space();
+        if (cursor.peek() == '(' || cursor.starts_identifier())
+            return function(depth + 1, cursor.peek() == '(');
+        const auto token = cursor.read_components("*/,)"_str, true);
+        const auto amount = numeric(token);
+        if (!amount)
+            return None();
+        if (amount->length == token->len())
+            return Some(Calculation { .number = amount->number });
+        const auto term = dimension(amount->number, part(token, amount->length, token->len()));
+        if (!term)
+            return None();
+        Calculation result;
+        result.terms.push(Length(*term));
+        return Some(rstd::move(result));
+    }
+    auto product(unsigned depth) -> Option<Calculation> {
+        auto result = operand(depth);
+        if (!result)
+            return None();
+        for (;;) {
+            const auto end = cursor.checkpoint();
+            cursor.skip_space();
+            const bool divide = cursor.take('/');
+            if (!divide && !cursor.take('*')) {
+                cursor.rewind(end);
+                return result;
+            }
+            auto rhs = operand(depth);
+            if (!rhs)
+                return None();
+            if (rhs->is_number()) {
+                if ((divide && rhs->number == 0) || !result->multiply(divide ? 1 / rhs->number : rhs->number))
+                    return None();
+            } else {
+                if (divide || !result->is_number() || !rhs->multiply(result->number))
+                    return None();
+                result = rstd::move(rhs);
+            }
+        }
+    }
+    auto sum(unsigned depth) -> Option<Calculation> {
+        auto result = product(depth);
+        if (!result)
+            return None();
+        for (;;) {
+            const bool separated = cursor.skip_space();
+            if (cursor.peek() == ')' || cursor.peek() == ',')
+                return result;
+            const bool subtract = cursor.take('-');
+            if (!separated || (!subtract && !cursor.take('+')) || !cursor.skip_space())
+                return None();
+            const auto rhs = product(depth);
+            if (!rhs || !result->add(*rhs, subtract ? -1 : 1))
+                return None();
+        }
+    }
+};
+
+auto calculation(ref<str> value) -> Option<Calculation> {
+    CalculationParser parser { Tokenizer(value) };
+    auto result = parser.function(1);
+    if (!parser.cursor.end())
+        return None();
+    return result;
+}
+
+auto calculated_length(ref<str> value) -> Option<Length> {
+    auto parsed = calculation(value);
+    if (!parsed || parsed->is_number())
+        return None();
+    return Some(Length::Expression::make(Length::Expression::Operation::Sum, rstd::move(parsed->terms)));
+}
+
+auto grid_length(ref<str> value, bool allow_auto) -> Option<Length> {
+    if (auto simple = length(value, allow_auto))
+        return simple->value >= 0 ? rstd::move(simple) : None<Length>();
+    return calculated_length(value);
+}
+
+auto number_or_percent(ref<str> value) -> Option<Scalar> {
+    const auto number = numeric(value);
+    if (!number)
+        return None();
+    const auto suffix = part(value, number->length, value->len());
+    if (suffix->is_empty())
+        return Some(Scalar(number->number));
+    return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
+}
+
+struct TransformStep {
+    TransformMatrix matrix;
+    Vec<Length> x, y;
+};
+
+auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
+    const auto function = cursor.identifier();
+    if (!function || !cursor.take('('))
+        return None();
+    const auto name = function->as_str();
+    auto is = [&](ref<str> keyword) {
+        return same_keyword(name, keyword);
+    };
+    TransformStep step;
+    auto &m = step.matrix.values;
+    auto argument = [&] {
+        return trim(cursor.read_components(",)"_str));
+    };
+    auto translate = [&](Vec<Length> &axis) {
+        const auto token = argument();
+        if (const auto offset = length(token))
+            return add_term(axis, *offset, 1);
+        auto offset = calculation(token);
+        if (!offset || offset->is_number())
+            return false;
+        axis = rstd::move(offset->terms);
+        return true;
+    };
+    if (is("matrix"_str) || is("matrix3d"_str)) {
+        step.matrix.spatial = is("matrix3d"_str);
+        constexpr unsigned planar[] { 0, 1, 4, 5, 12, 13 };
+        for (unsigned i = 0; i < (step.matrix.spatial ? 16u : 6u); ++i) {
+            if (i && !cursor.take(','))
+                return None();
+            auto token = argument();
+            auto value = numeric(token);
+            if (!value || value->length != token->len())
+                return None();
+            m[step.matrix.spatial ? i : planar[i]] = value->number;
+        }
+    } else if (is("rotate"_str) || is("rotatez"_str) || is("rotatex"_str) || is("rotatey"_str)) {
+        const auto degrees = angle_degrees(argument(), true);
+        if (!degrees || !valid_number(*degrees))
+            return None();
+        step.matrix.spatial = !is("rotate"_str);
+        const auto radians = f64(*degrees * 0.017453292519943295);
+        const auto turns = *degrees / 180;
+        const bool half = turns == int(turns);
+        const auto c = half ? (int(turns) % 2 ? -1. : 1.) : radians.cos().to_primitive();
+        const auto s = half ? 0. : radians.sin().to_primitive();
+        const auto a = is("rotatex"_str) ? 1 : is("rotatey"_str) ? 2
+                                                                 : 0;
+        const auto b = (a + 1) % 3;
+        m[a * 5] = m[b * 5] = c;
+        m[a * 4 + b] = s;
+        m[b * 4 + a] = -s;
+    } else if (is("scale"_str) || is("scalex"_str) || is("scaley"_str) || is("scalez"_str) || is("scale3d"_str)) {
+        const auto first = number_or_percent(argument());
+        if (!first)
+            return None();
+        step.matrix.spatial = is("scale3d"_str) || is("scalez"_str);
+        m[is("scaley"_str) ? 5 : is("scalez"_str) ? 10
+                                                  : 0] = *first;
+        if (is("scale"_str) || is("scale3d"_str)) {
+            if (cursor.take(',')) {
+                auto second = number_or_percent(argument());
+                if (!second)
+                    return None();
+                m[5] = *second;
+            } else if (step.matrix.spatial)
+                return None();
+            else
+                m[5] = *first;
+            if (step.matrix.spatial) {
+                if (!cursor.take(','))
+                    return None();
+                auto third = number_or_percent(argument());
+                if (!third)
+                    return None();
+                m[10] = *third;
+            }
+        }
+    } else {
+        const bool horizontal = is("translatex"_str);
+        const bool vertical = is("translatey"_str);
+        const bool spatial = is("translate3d"_str);
+        const bool depth = is("translatez"_str);
+        if (!horizontal && !vertical && !spatial && !depth && !is("translate"_str))
+            return None();
+        if (!depth && !translate(vertical ? step.y : step.x))
+            return None();
+        if (spatial) {
+            if (!cursor.take(',') || !translate(step.y) || !cursor.take(','))
+                return None();
+        } else if (!horizontal && !vertical && !depth && cursor.take(',') && !translate(step.y))
+            return None();
+        if (spatial || depth) {
+            const auto z = length(argument());
+            if (!z || (z->unit != LengthUnit::Px && (z->value != 0 || z->unit == LengthUnit::Percent || z->unit == LengthUnit::Auto || z->is_intrinsic())))
+                return None();
+            step.matrix.spatial = true;
+            m[14] = z->value;
+        }
+    }
+    if (!cursor.take(')'))
+        return None();
+    cursor.skip_space();
+    return Some(rstd::move(step));
+}
+
+auto transform_list(ref<str> value) -> Option<Transform> {
+    Tokenizer cursor(value);
+    Transform result;
+    do {
+        auto step = transform_step(cursor);
+        if (!step)
+            return None();
+        // The layout and hit-test transforms support translations and uniform signed scale.
+        const auto &m = step->matrix.values;
+        if (m[0] != m[5] || m[10] != 1 || m[15] != 1 || m[1] || m[2] || m[3] || m[4] || m[6] || m[7] || m[8] || m[9] || m[11] || m[14])
+            return None();
+        auto offset = [&](Vec<Length> &axis, const Vec<Length> &terms, Scalar pixels) {
+            if (pixels && !add_term(axis, Length { pixels }, result.scale))
+                return false;
+            for (const auto &term : terms)
+                if (!add_term(axis, term, result.scale))
+                    return false;
+            return true;
+        };
+        if (!offset(result.x, step->x, m[12]) || !offset(result.y, step->y, m[13]))
+            return None();
+        result.scale *= m[0];
+        if (!valid_number(result.scale))
+            return None();
+    } while (!cursor.end());
+    return Some(rstd::move(result));
+}
+
+} // namespace veccss::css
+
+namespace veccss {
+using namespace css;
+
+auto Length::Expression::compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+    Vec<Length> pending;
+    Scalar pixels {}, percent {};
+    bool fixed {}, relative {};
+    for (const auto &term : operands) {
+        auto part = term.calculated_ ? compute(term.expression_->operation, term.expression_->operands.as_slice(), em_size, root_em, viewport)
+                                     : computed_length(term, em_size, root_em, viewport);
+        if (term.calculated_) {
+            part.value *= term.value;
+            if (!part.calculated_)
+                part.offset_ *= term.value;
+        }
+        if (part.unit == LengthUnit::Px) {
+            pixels = fixed ? combine(op, pixels, part.value) : part.value;
+            fixed = true;
+        } else if (op == Operation::Sum && !part.calculated_) {
+            percent += part.value;
+            pixels += part.offset_;
+            relative = fixed = true;
+        } else {
+            pending.push(rstd::move(part));
+        }
+    }
+    Length linear { relative ? percent : pixels, relative ? LengthUnit::Percent : LengthUnit::Px, relative ? pixels : 0 };
+    if (pending.is_empty())
+        return linear;
+    if (fixed)
+        pending.push(rstd::move(linear));
+    return make(op, rstd::move(pending));
+}
+
+auto parse_transform_matrix(ref<str> source) -> Option<TransformMatrix> {
+    TransformMatrix result;
+    if (source->is_empty())
+        return Some(result);
+    const auto normalized = css::without_comments(source);
+    const auto text = trim(normalized ? normalized->as_str() : source);
+    if (same_keyword(text, "none"_str))
+        return Some(result);
+    Tokenizer cursor(text);
+    do {
+        auto step = transform_step(cursor);
+        if (!step)
+            return None();
+        auto &matrix = step->matrix;
+        auto offset = [&](const Vec<Length> &terms, Scalar &pixels) {
+            for (const auto &term : terms) {
+                if (!term.is_simple() || term.unit != LengthUnit::Px)
+                    return false;
+                pixels += term.value;
+            }
+            return true;
+        };
+        if (!offset(step->x, matrix.values[12]) || !offset(step->y, matrix.values[13]))
+            return None();
+        const auto before = result;
+        result.spatial |= matrix.spatial;
+        for (unsigned column = 0; column < 4; ++column)
+            for (unsigned row = 0; row < 4; ++row) {
+                Scalar dot {};
+                for (unsigned k = 0; k < 4; ++k)
+                    dot += before.values[k * 4 + row] * matrix.values[column * 4 + k];
+                if (!f64(dot).is_finite())
+                    return None();
+                result.values[column * 4 + row] = dot;
+            }
+    } while (!cursor.end());
+    return Some(result);
+}
+
+auto parse_opacity(ref<str> value) -> Option<Scalar> {
+    return number_or_percent(trim(value));
+}
+
+auto LinearGradient::resolve(Size size) const -> LinearGradient {
+    const auto line = f64(direction.x).abs().to_primitive() * size.width + f64(direction.y).abs().to_primitive() * size.height;
+    LinearGradient result;
+    result.direction = direction;
+    result.stops.reserve(stops.len());
+    for (auto stop : stops) {
+        if (stop.pixels) {
+            stop.offset = line > 0 ? stop.offset / line : 0.;
+            stop.pixels = false;
+        }
+        result.stops.push(rstd::move(stop));
+    }
+    fixup_stops(result);
+    return result;
+}
+
+} // namespace veccss

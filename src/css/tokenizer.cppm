@@ -1,20 +1,20 @@
-export module veccss:css.tokenizer;
+module veccss:css.tokenizer;
 import rstd;
 import rstd.parse;
 
 using namespace rstd::prelude;
 
-export namespace veccss::css {
+namespace veccss::css {
 
-constexpr auto space(unsigned char byte) -> bool {
-    return byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' || byte == '\f';
+using Position = usize;
+
+auto byte_at(ref<str> value, Position i) -> unsigned char { return value->as_bytes()[i].to_primitive(); }
+auto part(ref<str> value, Position first, Position last) -> ref<str> {
+    return value[Range<usize> { first, last }];
 }
-
-constexpr auto digit(unsigned char byte) -> bool { return byte >= '0' && byte <= '9'; }
-
-constexpr auto lower(unsigned char byte) -> unsigned char {
-    return byte >= 'A' && byte <= 'Z' ? static_cast<unsigned char>(byte + ('a' - 'A')) : byte;
-}
+auto trim(ref<str> value) -> ref<str> { return value.trim_ascii(); }
+auto same_keyword(ref<str> value, ref<str> word) -> bool;
+auto integer(ref<str> text) -> Option<int>;
 
 class Tokenizer {
     rstd::parse::TextInput input_;
@@ -40,6 +40,7 @@ class Tokenizer {
     auto take(unsigned char byte) -> bool { return !end() && peek() == byte && cursor_.advance(usize(1)); }
     auto view(usize first, usize last) const -> ref<str> { return input_.text({ first, last }).unwrap(); }
 
+    auto integer_digits(bool negative) -> int;
     auto skip_space() -> bool;
     auto starts_identifier() const -> bool;
     auto identifier() -> Option<String>;

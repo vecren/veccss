@@ -1,6 +1,8 @@
 module veccss;
+import :ascii;
 import :css;
 import :css.tokenizer;
+import rstd;
 import rstd.parse;
 
 using namespace rstd::prelude;
@@ -10,14 +12,14 @@ using rstd::parse::consume_while;
 namespace veccss::css {
 namespace {
 auto ident_char(unsigned char byte) -> bool {
-    const auto ch = lower(byte);
-    return byte >= 0x80 || byte == '_' || byte == '-' || digit(byte) || (ch >= 'a' && ch <= 'z');
+    const auto ch = ascii::lower(byte);
+    return byte >= 0x80 || byte == '_' || byte == '-' || ascii::digit(byte) || (ch >= 'a' && ch <= 'z');
 }
 
 auto hex_digit(unsigned char byte) -> int {
-    if (digit(byte))
+    if (ascii::digit(byte))
         return byte - '0';
-    const auto ch = lower(byte);
+    const auto ch = ascii::lower(byte);
     return ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
 }
 
@@ -44,16 +46,46 @@ auto closing_byte(unsigned char byte) -> unsigned char {
 }
 }
 
+auto same_keyword(ref<str> value, ref<str> word) -> bool {
+    if (value->len() != word->len())
+        return false;
+    for (Position i {}; i < value->len(); ++i)
+        if (ascii::lower(byte_at(value, i)) != byte_at(word, i))
+            return false;
+    return true;
+}
+
+auto Tokenizer::integer_digits(bool negative) -> int {
+    const auto limit = negative ? 2147483648LL : 2147483647LL;
+    long long value {};
+    while (ascii::digit(peek())) {
+        value = rstd::cmp::min(limit, value * 10 + peek() - '0');
+        advance();
+    }
+    return int(negative ? -value : value);
+}
+
+auto integer(ref<str> text) -> Option<int> {
+    Tokenizer cursor { text };
+    const bool negative = cursor.take('-');
+    if (!negative)
+        cursor.take('+');
+    if (!ascii::digit(cursor.peek()))
+        return None();
+    const auto value = cursor.integer_digits(negative);
+    return cursor.end() ? Some(int(value)) : None<int>();
+}
+
 auto Tokenizer::skip_space() -> bool {
     return !consume_while(cursor_, [](u8 byte) {
-                return space(byte.to_primitive());
+                return ascii::space(byte.to_primitive());
             }).is_empty();
 }
 
 auto Tokenizer::starts_identifier() const -> bool {
     const usize offset(peek() == '-' ? 1 : 0);
     const auto byte = peek(offset);
-    return (ident_char(byte) && !digit(byte)) || (byte == '\\' && !newline(peek(offset + usize(1))));
+    return (ident_char(byte) && !ascii::digit(byte)) || (byte == '\\' && !newline(peek(offset + usize(1))));
 }
 
 auto Tokenizer::consume_escape(String *output, bool in_string) -> bool {
@@ -72,7 +104,7 @@ auto Tokenizer::consume_escape(String *output, bool in_string) -> bool {
         char32_t code {};
         for (unsigned count {}; count < 6 && hex_digit(peek()) >= 0; ++count, advance())
             code = (code << 4) + char32_t(hex_digit(peek()));
-        if (space(peek())) {
+        if (ascii::space(peek())) {
             if (take('\r'))
                 take('\n');
             else
@@ -144,9 +176,9 @@ auto Tokenizer::url_body() -> Option<String> {
     if (peek() == '\'' || peek() == '"')
         return quoted();
     String value;
-    while (!end() && !space(peek()) && peek() != ')') {
+    while (!end() && !ascii::space(peek()) && peek() != ')') {
         const auto first = position();
-        while (!end() && !space(peek()) && peek() != ')' && peek() != '\\') {
+        while (!end() && !ascii::space(peek()) && peek() != ')' && peek() != '\\') {
             const auto byte = peek();
             if (byte == '\'' || byte == '"' || byte == '(' || byte < 0x20 || byte == 0x7f)
                 return None();
@@ -165,7 +197,7 @@ auto Tokenizer::read_components(ref<str> stops, bool stop_space) -> ref<str> {
     while (!end()) {
         const auto ch = peek();
         if (closing.is_empty()) {
-            if (stop_space && space(ch))
+            if (stop_space && ascii::space(ch))
                 break;
             if (contains_byte(stops, ch))
                 break;
@@ -236,7 +268,7 @@ static auto escaped_identifier(slice<Unit> identifier) -> Vec<Unit> {
         } else if (c >= 0x80) {
             result.push(Unit(c));
         } else if (c <= 0x1f || c == 0x7f ||
-                   (css::digit(c) && (i == usize() || (i == usize(1) && identifier[usize()] == Unit('-'))))) {
+                   (ascii::digit(c) && (i == usize() || (i == usize(1) && identifier[usize()] == Unit('-'))))) {
             result.push(Unit('\\'));
             if (c >= 16)
                 result.push(Unit(hex[c >> 4]));

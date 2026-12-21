@@ -5,9 +5,43 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 module = "veccss"
+source-groups = ["model", "layout"]
+when = [{ condition = "feature.html5", source-groups = ["html5"] }]
 
-[features.html]
+[source-groups.model]
+sources = [
+  "src/model/attributes.cpp",
+  "src/model/control.cpp",
+  "src/model/form.cpp",
+  "src/model/interaction.cpp",
+  "src/model/shadow.cpp",
+  "src/model/traversal.cpp",
+]
+
+[source-groups.layout]
+sources = [
+  "src/layout/block.cpp",
+  "src/layout/controls.cpp",
+  "src/layout/decoration.cpp",
+  "src/layout/flex.cpp",
+  "src/layout/flow.cpp",
+  "src/layout/fragments.cpp",
+  "src/layout/paint.cpp",
+  "src/layout/paragraph.cpp",
+  "src/layout/paragraph_cache.cpp",
+]
+
+[source-groups.html5]
+sources = ["src/html/dom.cpp", "src/html/serialize.cpp"]
+
+# Static documents and rich text share the web parser and tree builder.
+[features.html4]
 default = false
+
+# Adds streaming, DOM updates, mutation observation and serialization.
+[features.html5]
+default = false
+enables = ["html4"]
 
 [profile.base]
 rtti = false

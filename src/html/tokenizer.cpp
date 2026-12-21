@@ -1,5 +1,8 @@
 module veccss;
 import :html.tokenizer;
+import :html.syntax;
+import :ascii;
+import rstd;
 import rstd.parse;
 
 using namespace rstd::prelude;
@@ -15,13 +18,10 @@ auto peek(const Cursor<u8> &cursor, usize ahead = {}) -> unsigned {
     return value ? value->get().to_primitive() : 256;
 }
 
-auto white(unsigned c) -> bool { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f'; }
-auto lower(unsigned c) -> unsigned { return c >= 'A' && c <= 'Z' ? c + 'a' - 'A' : c; }
-auto letter(unsigned c) -> bool { return lower(c) >= 'a' && lower(c) <= 'z'; }
-auto digit(unsigned c) -> bool { return c >= '0' && c <= '9'; }
+auto letter(unsigned c) -> bool { return ascii::lower(c) >= 'a' && ascii::lower(c) <= 'z'; }
 auto name_byte(u8 byte) -> bool {
     const auto c = byte.to_primitive();
-    return !white(c) && c != '/' && c != '>';
+    return !ascii::space(c) && c != '/' && c != '>';
 }
 
 auto name(ref<str> text) -> String {
@@ -29,7 +29,7 @@ auto name(ref<str> text) -> String {
     auto chars = text->chars();
     while (auto c = chars.next()) {
         const auto value = c->to_primitive();
-        result.push(char32_t(value ? lower(value) : 0xfffd));
+        result.push(char32_t(value ? ascii::lower(value) : 0xfffd));
     }
     return result;
 }
@@ -82,16 +82,16 @@ auto entity_value(ref<str> name) -> const Entity * {
 
 auto numeric_reference(Cursor<u8> &cursor) -> Option<Reference> {
     (void)cursor.take();
-    const bool hex = lower(peek(cursor)) == 'x';
+    const bool hex = ascii::lower(peek(cursor)) == 'x';
     if (hex)
         (void)cursor.take();
     const auto base = hex ? 16u : 10u;
     const auto first = cursor.position();
     unsigned number {};
     for (;;) {
-        const auto c = lower(peek(cursor));
-        const auto value = digit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
-                                                                     : 16;
+        const auto c = ascii::lower(peek(cursor));
+        const auto value = ascii::digit(c) ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                                                            : 16;
         if (value >= base)
             break;
         number = number <= 0x10ffff ? number * base + value : 0x110000;
@@ -147,11 +147,11 @@ auto character_reference(const TextInput &input, Cursor<u8> &cursor, bool attrib
         return numeric_reference(cursor);
     const auto first = cursor.position();
     usize length {};
-    while (length < max_name && (letter(peek(cursor, length)) || digit(peek(cursor, length))))
+    while (length < max_name && (letter(peek(cursor, length)) || ascii::digit(peek(cursor, length))))
         ++length;
     for (; length > usize(); --length) {
         const auto after = peek(cursor, length);
-        if (attribute && (after == '=' || letter(after) || digit(after)))
+        if (attribute && (after == '=' || letter(after) || ascii::digit(after)))
             return None();
         const auto *entry = entity_value(input.text({ first, first + length }).unwrap());
         if (entry && (after == ';' || entry->legacy)) {
@@ -204,7 +204,7 @@ auto decode(ref<str> text, DecodeMode mode = DecodeMode::Text) -> String {
 
 void skip_space(Cursor<u8> &cursor) {
     (void)consume_while(cursor, [](u8 byte) {
-        return white(byte.to_primitive());
+        return ascii::space(byte.to_primitive());
     });
 }
 
@@ -221,7 +221,7 @@ auto read_value(const TextInput &input, Cursor<u8> &cursor) -> String {
     }
     const auto span = consume_until(cursor, [](u8 byte) {
         const auto c = byte.to_primitive();
-        return white(c) || c == '>';
+        return ascii::space(c) || c == '>';
     });
     return decode(input.text(span).unwrap(), DecodeMode::Attribute);
 }
@@ -232,8 +232,10 @@ Tokenizer::Tokenizer(ref<str> input, bool skip_bom) : input_(text_input(input)),
         (void)consume_literal(cursor_, "\uFEFF"_str);
 }
 
+#if LITO_FEAT_HTML5
 Tokenizer::Tokenizer(ref<str> input, Context state, bool final)
     : input_(text_input(input)), cursor_(input_), mode_(state.mode), end_tag_(rstd::move(state.end_tag)), final_(final) {}
+#endif
 
 void Tokenizer::enter_text(TextMode mode, ref<str> end_tag) {
     mode_ = mode;
@@ -245,7 +247,7 @@ auto Tokenizer::starts(ref<str> value, usize offset, bool ignore_case) const -> 
         return false;
     for (auto byte : value->as_bytes()) {
         const auto actual = peek(cursor_, offset++), expected = unsigned(byte.to_primitive());
-        if (actual != expected && (!ignore_case || lower(actual) != lower(expected)))
+        if (actual != expected && (!ignore_case || ascii::lower(actual) != ascii::lower(expected)))
             return false;
     }
     return true;
@@ -255,14 +257,14 @@ auto Tokenizer::at_text_end() const -> bool {
     if (end_tag_.is_empty() || !starts("</"_str) || !starts(end_tag_.as_str(), usize(2), true))
         return false;
     const auto trailing = peek(cursor_, usize(2) + end_tag_.len());
-    return white(trailing) || trailing == '>' || trailing == '/';
+    return ascii::space(trailing) || trailing == '>' || trailing == '/';
 }
 
 auto Tokenizer::read_doctype() -> Token {
     (void)cursor_.advance(usize(9));
     skip_space(cursor_);
     auto span = consume_until(cursor_, [](u8 byte) {
-        return white(byte.to_primitive()) || byte == u8('>');
+        return ascii::space(byte.to_primitive()) || byte == u8('>');
     });
     Token token { TokenKind::Doctype, name(input_.text(span).unwrap()) };
     skip_space(cursor_);
@@ -349,12 +351,12 @@ auto Tokenizer::read_processing_instruction() -> Token {
         return bogus();
     const auto target = consume_while(cursor_, [](u8 byte) {
         const auto c = byte.to_primitive();
-        return c == '-' || c == '_' || letter(c) || digit(c);
+        return c == '-' || c == '_' || letter(c) || ascii::digit(c);
     });
     if (cursor_.is_eof())
         return { TokenKind::Eof };
     const auto delimiter = peek(cursor_);
-    if (!white(delimiter) && delimiter != '>' && delimiter != '?')
+    if (!ascii::space(delimiter) && delimiter != '>' && delimiter != '?')
         return bogus();
     const auto raw_name = input_.text(target).unwrap();
     const auto normalized = name(raw_name);
@@ -459,7 +461,7 @@ auto Tokenizer::read_text(bool foreign) -> Token {
                 escape = Escape::None;
             } else if (escape == Escape::Single && starts("<script"_str, {}, true)) {
                 const auto delimiter = peek(cursor_, usize(7));
-                if (white(delimiter) || delimiter == '/' || delimiter == '>')
+                if (ascii::space(delimiter) || delimiter == '/' || delimiter == '>')
                     escape = Escape::Double;
             }
             (void)cursor_.take();
@@ -487,7 +489,7 @@ auto Tokenizer::read_text(bool foreign) -> Token {
                     count = i - usize(1);
                     break;
                 }
-                if (!letter(c) && !digit(c) && c != '#')
+                if (!letter(c) && !ascii::digit(c) && c != '#')
                     break;
                 --i;
             }

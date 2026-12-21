@@ -1,5 +1,6 @@
 export module veccss:css;
 import :model;
+import rstd;
 using namespace rstd::prelude;
 
 export namespace veccss {
@@ -441,27 +442,10 @@ struct ComputedStyle {
     Vec<BackgroundSize> background_sizes;
     Option<Box<MaskLayer>> mask;
     auto has_mask() const -> bool { return mask && ((*mask)->image.has_url() || (*mask)->image.gradient); }
-    auto background_layer(usize index) const -> BackgroundLayer {
-        BackgroundLayer result;
-        const auto select = [&](auto &field, const auto &values) {
-            if (!values.is_empty())
-                field = values[index % values.len()];
-        };
-        select(result.origin, background_origins);
-        select(result.clip, background_clips);
-        select(result.repeat, background_repeats);
-        select(result.position, background_positions);
-        select(result.size, background_sizes);
-        return result;
-    }
+    auto background_layer(usize index) const -> BackgroundLayer;
     bool focus_outline { true };
     bool contained {};
-    auto has_background_image() const -> bool {
-        for (const auto &image : background_images)
-            if (image.gradient || image.has_url())
-                return true;
-        return false;
-    }
+    auto has_background_image() const -> bool;
     Length text_indent;
     String font_family;
     Vec<String> font_fallbacks;

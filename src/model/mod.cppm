@@ -1,5 +1,5 @@
 export module veccss:model;
-export import rstd;
+import rstd;
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
@@ -200,12 +200,7 @@ struct Node {
     auto public_id() const [[clang::lifetimebound]] -> ref<str>;
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
-    auto has_image() const -> bool {
-        if (is_svg_viewport())
-            return true;
-        return role == ContentRole::Image && (local_image || (!resource.is_empty() &&
-                                                              (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
-    }
+    auto has_image() const -> bool;
     auto progress() const -> Progress { return progress_state ? **progress_state : Progress {}; }
     auto is_replaced_control() const -> bool {
         return role == ContentRole::TextInput || role == ContentRole::TextArea || role == ContentRole::Select || role == ContentRole::Progress;
@@ -274,6 +269,7 @@ class Document {
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
+    static auto is_option(const Node &node) -> bool;
     void options_removed(NodeId parent, NodeId child);
     void attribute_changed(NodeId id, ref<str> name, ref<str> previous = ""_str);
     auto supports_selection_type(ref<str> type) const -> bool;

@@ -1,11 +1,13 @@
-export module veccss:html.tokenizer;
+module veccss:html.tokenizer;
+import :html.syntax;
+import rstd;
 import :model;
 import rstd.parse;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
-export namespace veccss::html::detail {
+namespace veccss::html::detail {
 enum class TokenKind {
     StartTag,
     EndTag,
@@ -29,19 +31,16 @@ enum class ForeignMode { Html,
                          IntegrationPoint,
                          Foreign };
 
-enum class TextMode {
-    Data,
-    Rcdata,
-    RawText,
-    PlainText,
-};
-
 class Tokenizer {
     rstd::parse::TextInput input_;
     rstd::parse::Cursor<u8> cursor_;
     TextMode mode_ { TextMode::Data };
     String end_tag_;
+#if LITO_FEAT_HTML5
     bool final_ { true };
+#else
+    static constexpr bool final_ = true;
+#endif
     auto read_next(ForeignMode mode) -> Result<Token, Error>;
 
     auto starts(ref<str> value, usize offset = {}, bool ignore_case = false) const -> bool;
@@ -56,6 +55,7 @@ class Tokenizer {
 
   public:
     explicit Tokenizer(ref<str> input, bool skip_bom = true);
+#if LITO_FEAT_HTML5
     struct Context {
         TextMode mode { TextMode::Data };
         String end_tag;
@@ -63,6 +63,7 @@ class Tokenizer {
     Tokenizer(ref<str> input, Context state, bool final);
     auto release() -> Context { return { mode_, rstd::move(end_tag_) }; }
     auto position() const -> usize { return cursor_.position(); }
+#endif
     void enter_text(TextMode mode, ref<str> end_tag = ""_str);
     auto next(ForeignMode mode) -> Result<Token, Error>;
 };
