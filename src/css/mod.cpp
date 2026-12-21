@@ -989,6 +989,8 @@ enum class Property {
     BorderBottomColor,
     BorderLeftColor,
     BorderRadius,
+    BoxShadow,
+    TextShadow,
     Width,
     Height,
     MaxWidth,
@@ -1041,6 +1043,7 @@ enum class Property {
     Weight,
     Italic,
     LineHeight,
+    LetterSpacing,
     WhiteSpace,
     OverflowWrap,
     Align,
@@ -1174,6 +1177,8 @@ constexpr Keyword<Property> properties[] {
     { "border-bottom-color"_str, P::BorderBottomColor },
     { "border-left-color"_str, P::BorderLeftColor },
     { "border-radius"_str, P::BorderRadius },
+    { "box-shadow"_str, P::BoxShadow },
+    { "text-shadow"_str, P::TextShadow },
     { "width"_str, P::Width },
     { "height"_str, P::Height },
     { "max-width"_str, P::MaxWidth },
@@ -1258,6 +1263,7 @@ constexpr Keyword<Property> properties[] {
     { "font-weight"_str, P::Weight },
     { "font-style"_str, P::Italic },
     { "line-height"_str, P::LineHeight },
+    { "letter-spacing"_str, P::LetterSpacing },
     { "white-space"_str, P::WhiteSpace },
     { "overflow-wrap"_str, P::OverflowWrap },
     { "word-wrap"_str, P::OverflowWrap },
@@ -1270,6 +1276,7 @@ constexpr Keyword<Property> properties[] {
 };
 constexpr Keyword<Display> displays[] {
     { "none"_str, Display::None },
+    { "contents"_str, Display::Contents },
     { "inline"_str, Display::Inline },
     { "inline-block"_str, Display::InlineBlock },
     { "block"_str, Display::Block },
@@ -1493,7 +1500,7 @@ constexpr Keyword<Scalar> physical_units[] {
 };
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::Fill || property == P::Stroke ||
+    return property == P::Color || property == P::Fill || property == P::Stroke || property == P::TextShadow ||
            property == P::ImageRendering || property == P::PointerEvents ||
            property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
@@ -1993,6 +2000,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, timing_functions).is_some();
     case P::TransitionDuration:
     case P::TransitionDelay:
+    case P::BoxShadow:
+    case P::TextShadow:
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
@@ -2059,6 +2068,10 @@ auto valid(Property property, ref<str> value) -> bool {
         return length(value, true).is_some();
     case P::Indent:
         return length(value).is_some();
+    case P::LetterSpacing: {
+        const auto spacing = length(value);
+        return same_keyword(value, "normal"_str) || (spacing && spacing->unit != LengthUnit::Percent);
+    }
     case P::AspectRatio:
         return false;
     case P::ObjectFit:
@@ -2183,6 +2196,12 @@ struct Transform {
 
 using BackgroundLayers = rstd::sync::Arc<Vec<BackgroundLayer>>;
 
+struct SpecifiedShadow {
+    Length lengths[4];
+    Option<Color> color;
+    bool inset {};
+};
+
 struct Declaration {
     Property property;
     String value;
@@ -2202,6 +2221,7 @@ struct Declaration {
     String name;
     Vec<BackgroundImage> images;
     Option<BackgroundLayers> layers;
+    Vec<SpecifiedShadow> shadows;
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);
@@ -2508,74 +2528,205 @@ auto number_or_percent(ref<str> value) -> Option<Scalar> {
     return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
 }
 
+struct TransformStep {
+    TransformMatrix matrix;
+    Vec<Length> x, y;
+};
+
+auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
+    const auto function = cursor.identifier();
+    if (!function || !cursor.take('('))
+        return None();
+    const auto name = function->as_str();
+    auto is = [&](ref<str> keyword) {
+        return same_keyword(name, keyword);
+    };
+    TransformStep step;
+    auto &m = step.matrix.values;
+    auto argument = [&] {
+        return trim(cursor.read_components(",)"_str));
+    };
+    auto translate = [&](Vec<Length> &axis) {
+        const auto token = argument();
+        if (const auto offset = length(token))
+            return add_term(axis, *offset, 1);
+        auto offset = calculation(token);
+        if (!offset || offset->is_number())
+            return false;
+        axis = rstd::move(offset->terms);
+        return true;
+    };
+    if (is("matrix"_str) || is("matrix3d"_str)) {
+        step.matrix.spatial = is("matrix3d"_str);
+        constexpr unsigned planar[] { 0, 1, 4, 5, 12, 13 };
+        for (unsigned i = 0; i < (step.matrix.spatial ? 16u : 6u); ++i) {
+            if (i && !cursor.take(','))
+                return None();
+            auto token = argument();
+            auto value = numeric(token);
+            if (!value || value->length != token->len())
+                return None();
+            m[step.matrix.spatial ? i : planar[i]] = value->number;
+        }
+    } else if (is("rotate"_str) || is("rotatez"_str) || is("rotatex"_str) || is("rotatey"_str)) {
+        const auto degrees = angle_degrees(argument(), true);
+        if (!degrees || !valid_number(*degrees))
+            return None();
+        step.matrix.spatial = !is("rotate"_str);
+        const auto radians = f64(*degrees * 0.017453292519943295);
+        const auto turns = *degrees / 180;
+        const bool half = turns == int(turns);
+        const auto c = half ? (int(turns) % 2 ? -1. : 1.) : radians.cos().to_primitive();
+        const auto s = half ? 0. : radians.sin().to_primitive();
+        const auto a = is("rotatex"_str) ? 1 : is("rotatey"_str) ? 2
+                                                                 : 0;
+        const auto b = (a + 1) % 3;
+        m[a * 5] = m[b * 5] = c;
+        m[a * 4 + b] = s;
+        m[b * 4 + a] = -s;
+    } else if (is("scale"_str) || is("scalex"_str) || is("scaley"_str) || is("scalez"_str) || is("scale3d"_str)) {
+        const auto first = number_or_percent(argument());
+        if (!first)
+            return None();
+        step.matrix.spatial = is("scale3d"_str) || is("scalez"_str);
+        m[is("scaley"_str) ? 5 : is("scalez"_str) ? 10
+                                                  : 0] = *first;
+        if (is("scale"_str) || is("scale3d"_str)) {
+            if (cursor.take(',')) {
+                auto second = number_or_percent(argument());
+                if (!second)
+                    return None();
+                m[5] = *second;
+            } else if (step.matrix.spatial)
+                return None();
+            else
+                m[5] = *first;
+            if (step.matrix.spatial) {
+                if (!cursor.take(','))
+                    return None();
+                auto third = number_or_percent(argument());
+                if (!third)
+                    return None();
+                m[10] = *third;
+            }
+        }
+    } else {
+        const bool horizontal = is("translatex"_str);
+        const bool vertical = is("translatey"_str);
+        const bool spatial = is("translate3d"_str);
+        const bool depth = is("translatez"_str);
+        if (!horizontal && !vertical && !spatial && !depth && !is("translate"_str))
+            return None();
+        if (!depth && !translate(vertical ? step.y : step.x))
+            return None();
+        if (spatial) {
+            if (!cursor.take(',') || !translate(step.y) || !cursor.take(','))
+                return None();
+        } else if (!horizontal && !vertical && !depth && cursor.take(',') && !translate(step.y))
+            return None();
+        if (spatial || depth) {
+            const auto z = length(argument());
+            if (!z || (z->unit != LengthUnit::Px && (z->value != 0 || z->unit == LengthUnit::Percent || z->unit == LengthUnit::Auto || z->is_intrinsic())))
+                return None();
+            step.matrix.spatial = true;
+            m[14] = z->value;
+        }
+    }
+    if (!cursor.take(')'))
+        return None();
+    cursor.skip_space();
+    return Some(rstd::move(step));
+}
+
 auto transform_list(ref<str> value) -> Option<Transform> {
     Tokenizer cursor(value);
     Transform result;
-    auto translate = [&](Vec<Length> &axis) {
-        const auto token = trim(cursor.read_components(",)"_str));
-        if (const auto offset = length(token))
-            return add_term(axis, *offset, result.scale);
-        const auto offset = calculation(token);
-        if (!offset || offset->is_number())
-            return false;
-        for (const auto &term : offset->terms)
-            if (!add_term(axis, term, result.scale))
-                return false;
-        return true;
-    };
     do {
-        const auto name = cursor.identifier();
-        if (!name || !cursor.take('('))
+        auto step = transform_step(cursor);
+        if (!step)
             return None();
-        if (same_keyword(name->as_str(), "rotate"_str) || same_keyword(name->as_str(), "rotatez"_str)) {
-            // Uniform signed scales can represent every half turn without swapping axes.
-            const auto degrees = angle_degrees(trim(cursor.read_components(")"_str)), true);
-            if (!degrees || !valid_number(*degrees))
-                return None();
-            const auto turns = *degrees / 180;
-            if (turns != int(turns))
-                return None();
-            if (int(turns) % 2)
-                result.scale = -result.scale;
-        } else if (same_keyword(name->as_str(), "scale"_str)) {
-            const auto factor = number_or_percent(trim(cursor.read_components(",)"_str)));
-            if (!factor || *factor == 0)
-                return None();
-            if (cursor.take(',')) {
-                const auto y = number_or_percent(trim(cursor.read_components(")"_str)));
-                if (!y || *factor != *y)
-                    return None();
-            }
-            result.scale *= *factor;
-            if (!valid_number(result.scale) || result.scale == 0)
-                return None();
-        } else {
-            const bool horizontal = same_keyword(name->as_str(), "translatex"_str);
-            const bool vertical = same_keyword(name->as_str(), "translatey"_str);
-            const bool spatial = same_keyword(name->as_str(), "translate3d"_str);
-            const bool depth = same_keyword(name->as_str(), "translatez"_str);
-            if (!horizontal && !vertical && !spatial && !depth && !same_keyword(name->as_str(), "translate"_str))
-                return None();
-            if (!depth && !translate(vertical ? result.y : result.x))
-                return None();
-            if (spatial) {
-                if (!cursor.take(',') || !translate(result.y) || !cursor.take(','))
-                    return None();
-            } else if (!horizontal && !vertical && !depth && cursor.take(',') && !translate(result.y)) {
-                return None();
-            }
-            if (spatial || depth) {
-                // The two-dimensional transform can only represent a zero Z translation.
-                const auto z = length(trim(cursor.read_components(")"_str)));
-                if (!z || z->value != 0 || z->unit == LengthUnit::Percent || z->unit == LengthUnit::Auto || z->is_intrinsic())
-                    return None();
-            }
-        }
-        if (!cursor.take(')'))
+        // The layout and hit-test transforms support translations and uniform signed scale.
+        const auto &m = step->matrix.values;
+        if (m[0] != m[5] || m[10] != 1 || m[15] != 1 || m[1] || m[2] || m[3] || m[4] || m[6] || m[7] || m[8] || m[9] || m[11] || m[14])
             return None();
-        cursor.skip_space();
+        auto offset = [&](Vec<Length> &axis, const Vec<Length> &terms, Scalar pixels) {
+            if (pixels && !add_term(axis, Length { pixels }, result.scale))
+                return false;
+            for (const auto &term : terms)
+                if (!add_term(axis, term, result.scale))
+                    return false;
+            return true;
+        };
+        if (!offset(result.x, step->x, m[12]) || !offset(result.y, step->y, m[13]))
+            return None();
+        result.scale *= m[0];
+        if (!valid_number(result.scale))
+            return None();
     } while (!cursor.end());
     return Some(rstd::move(result));
+}
+
+auto parse_shadows(Declaration &result, ref<str> value) -> bool {
+    const bool box = result.property == P::BoxShadow;
+    if (same_keyword(value, "none"_str)) {
+        result.value = String::make("none"_str);
+        return true;
+    }
+    Tokenizer list { value };
+    do {
+        Tokenizer cursor { trim(list.read_components(","_str)) };
+        SpecifiedShadow shadow;
+        Option<ref<str>> color;
+        String lengths;
+        unsigned count {};
+        bool complete {};
+        while (cursor.skip_space(), !cursor.end()) {
+            const auto token = cursor.read_components(""_str, true);
+            auto term = length(token);
+            const bool expression = !term && token->contains("("_str);
+            if (expression) {
+                if (auto sum = calculation(token); sum && !sum->is_number())
+                    term = Some(Length::Expression::make(Length::Expression::Operation::Sum, rstd::move(sum->terms)));
+            }
+            if (term) {
+                if (complete || count == (box ? 4u : 3u) || term->has_percentage() || (count == 2 && !expression && term->value < 0))
+                    return false;
+                if (count)
+                    lengths.push_ascii(' ');
+                if (!expression && term->unit == LengthUnit::Px)
+                    lengths.push_str(term->computed_value().as_str());
+                else
+                    lengths.push_str(token);
+                shadow.lengths[count++] = term.unwrap();
+                continue;
+            }
+            complete = count != 0;
+            if (box && !shadow.inset && same_keyword(token, "inset"_str))
+                shadow.inset = true;
+            else if (!color) {
+                if (!same_keyword(token, "currentcolor"_str)) {
+                    shadow.color = parse_color(token);
+                    if (!shadow.color)
+                        return false;
+                }
+                color = Some(ref<str>(token));
+            } else
+                return false;
+        }
+        if (count < 2)
+            return false;
+        if (!result.shadows.is_empty())
+            result.value.push_str(", "_str);
+        if (color) {
+            result.value.push_str(*color);
+            result.value.push_ascii(' ');
+        }
+        result.value.push_str(lengths.as_str());
+        if (shadow.inset)
+            result.value.push_str(" inset"_str);
+        result.shadows.push(rstd::move(shadow));
+    } while (list.take(','));
+    return list.end();
 }
 
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
@@ -2598,6 +2749,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         cursor.skip_space();
         if (string && cursor.take(')') && cursor.end())
             output.push({ .property = property, .value = rstd::move(string).unwrap(), .important = important, .resolved = Resolution::Specified, .quoted = true });
+    } else if (property == P::BoxShadow || property == P::TextShadow) {
+        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+        if (parse_shadows(result, value))
+            output.push(rstd::move(result));
     } else if (property == P::AspectRatio) {
         if (auto ratio = aspect_ratio(value))
             output.push({ .property = property, .value = String::make(value), .important = important, .ratio = *ratio });
@@ -2692,13 +2847,14 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
     } else if ((property == P::Width || property == P::Height || property == P::MaxWidth ||
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
                 property == P::RowGap || property == P::ColumnGap || property == P::FlexBasis ||
-                property == P::Size || property == P::LineHeight || property == P::BorderRadius || property == P::Indent ||
+                property == P::Size || property == P::LineHeight || property == P::LetterSpacing ||
+                property == P::BorderRadius || property == P::Indent ||
                 (property >= P::Top && property <= P::Left) || (property >= P::ScrollMarginTop && property <= P::PaddingLeft)) &&
                value->contains("("_str)) {
         auto sum = calculation(value);
         if (!sum || (sum->is_number() && property != P::LineHeight))
             return;
-        if (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft)
+        if (property == P::LetterSpacing || (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft))
             for (const auto &term : sum->terms)
                 if (term.has_percentage())
                     return;
@@ -4040,6 +4196,12 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BorderRadius:
         style.border_radius = other.border_radius;
         break;
+    case P::BoxShadow:
+        style.box_shadows = other.box_shadows.clone();
+        break;
+    case P::TextShadow:
+        style.text_shadows = other.text_shadows.clone();
+        break;
     case P::Width:
         style.width = other.width;
         break;
@@ -4187,6 +4349,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.oblique = other.oblique;
         style.oblique_angle = other.oblique_angle;
         break;
+    case P::LetterSpacing:
+        style.letter_spacing = other.letter_spacing;
+        break;
     case P::LineHeight:
         metadata.line_factor = other_metadata.line_factor;
         style.normal_line_height = other.normal_line_height;
@@ -4236,7 +4401,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
             auto result = computed_sum(declaration.terms.as_slice(), em_size, root_em, viewport);
             const bool signed_length = (property >= P::MarginTop && property <= P::MarginLeft) ||
                                        (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft) ||
-                                       (property >= P::Top && property <= P::Left) || property == P::Indent;
+                                       (property >= P::Top && property <= P::Left) || property == P::Indent ||
+                                       property == P::LetterSpacing;
             if (!signed_length && result.unit == LengthUnit::Px)
                 result.value = rstd::cmp::max(0., result.value);
             return result;
@@ -4468,6 +4634,20 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderRadius:
         style.border_radius = dimension();
         break;
+    case P::BoxShadow:
+    case P::TextShadow: {
+        const auto px = [&](const Length &term) {
+            const Length terms[] { term };
+            return computed_sum(slice<Length>::from_array(terms), em_size, root_em, viewport).value;
+        };
+        auto &shadows = property == P::BoxShadow ? style.box_shadows : style.text_shadows;
+        shadows.reserve(declaration.shadows.len());
+        for (const auto &shadow : declaration.shadows) {
+            const auto &v = shadow.lengths;
+            shadows.push({ { px(v[0]), px(v[1]) }, rstd::cmp::max(0., px(v[2])), px(v[3]), shadow.color, shadow.inset });
+        }
+        break;
+    }
     case P::Width:
     case P::Height: {
         auto &size = property == P::Width ? style.width : style.height;
@@ -4639,6 +4819,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.oblique = style.oblique_angle.is_some() || same_keyword(value, "oblique"_str);
         style.italic = style.oblique_angle ? *style.oblique_angle != 0 : !same_keyword(value, "normal"_str);
         break;
+    case P::LetterSpacing:
+        style.letter_spacing = same_keyword(value, "normal"_str) ? 0 : dimension().used(0, style.font_size);
+        break;
     case P::LineHeight:
         style.normal_line_height = same_keyword(value, "normal"_str);
         if (style.normal_line_height)
@@ -4731,6 +4914,45 @@ auto supports_condition(ref<str> condition) -> bool {
     const auto normalized = css::without_comments(condition);
     Tokenizer cursor { normalized ? normalized->as_str() : condition };
     return feature_condition(cursor, 0, true).unwrap_or(false);
+}
+
+auto parse_transform_matrix(ref<str> source) -> Option<TransformMatrix> {
+    TransformMatrix result;
+    if (source->is_empty())
+        return Some(result);
+    const auto normalized = css::without_comments(source);
+    const auto text = trim(normalized ? normalized->as_str() : source);
+    if (same_keyword(text, "none"_str))
+        return Some(result);
+    Tokenizer cursor(text);
+    do {
+        auto step = transform_step(cursor);
+        if (!step)
+            return None();
+        auto &matrix = step->matrix;
+        auto offset = [&](const Vec<Length> &terms, Scalar &pixels) {
+            for (const auto &term : terms) {
+                if (!term.is_simple() || term.unit != LengthUnit::Px)
+                    return false;
+                pixels += term.value;
+            }
+            return true;
+        };
+        if (!offset(step->x, matrix.values[12]) || !offset(step->y, matrix.values[13]))
+            return None();
+        const auto before = result;
+        result.spatial |= matrix.spatial;
+        for (unsigned column = 0; column < 4; ++column)
+            for (unsigned row = 0; row < 4; ++row) {
+                Scalar dot {};
+                for (unsigned k = 0; k < 4; ++k)
+                    dot += before.values[k * 4 + row] * matrix.values[column * 4 + k];
+                if (!f64(dot).is_finite())
+                    return None();
+                result.values[column * 4 + row] = dot;
+            }
+    } while (!cursor.end());
+    return Some(result);
 }
 
 auto parse_opacity(ref<str> value) -> Option<Scalar> {
@@ -5283,7 +5505,7 @@ struct StyleCache::State {
     struct Flags {
         LineHeight line;
         Vec<Variable> variables;
-        NodeId variable_parent { no_node };
+        NodeId variable_parent { no_node }, box_parent { no_node };
         rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {}, ancestry {};
         NodeId parent { no_node }, previous { no_node };
         NodeId shadow { no_node };
@@ -5831,10 +6053,22 @@ struct StyleCache::State {
         info.variable_parent = parent_id != no_node && flags[usize(parent_id)].variables.is_empty()
                                    ? flags[usize(parent_id)].variable_parent
                                    : parent_id;
+        info.box_parent = parent.display == Display::Contents ? flags[usize(parent_id)].box_parent : parent_id;
+        const auto &box_parent = info.box_parent == no_node ? defaults : styles[usize(info.box_parent)];
         auto &metadata = info.line;
         const auto before = style.opacity;
         const bool had_transition = style.transition.includes_opacity() && style.transition.duration_ms + style.transition.delay_ms > 0;
         compute(cascade, style, metadata, parent, parent_flags, info.variable_parent, info.variables, !has_root && node.kind == NodeKind::Element && node.parent == document.root());
+        if (style.display == Display::Contents && node.kind == NodeKind::Element) {
+            const auto tag = node.name.as_str();
+            if (node.parent == document.root())
+                style.display = Display::Block;
+            else if (node.role != ContentRole::Normal ||
+                     (node.is_html() && (tag == "wbr"_str || tag == "meter"_str || tag == "audio"_str ||
+                                         tag == "video"_str || tag == "canvas"_str || tag == "object"_str ||
+                                         tag == "embed"_str || tag == "input"_str)))
+                style.display = Display::None;
+        }
         const bool rendered = node.kind == NodeKind::Document ||
                               (style.display != Display::None && parent_id != no_node && flags[usize(parent_id)].rendered);
         if (node.kind == NodeKind::Element && info.rendered && info.generation == node.generation) {
@@ -5872,7 +6106,7 @@ struct StyleCache::State {
             style.display = Display::None;
         else if (node.is_text())
             style.vertical_align = parent.vertical_align;
-        else if (out_of_flow(style.position) || style.floating != FloatSide::None || parent.is_flex() || parent.is_grid())
+        else if (out_of_flow(style.position) || style.floating != FloatSide::None || box_parent.is_flex() || box_parent.is_grid())
             style.display = style.blockified();
         // An inline descendant cannot remove an ancestor's propagated decoration.
         style.underline |= parent.underline;
@@ -6507,6 +6741,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return vertical_shift != Length {} ? dimension(vertical_shift) : keyword(verticals, vertical_align);
     if (name == "text-indent"_str)
         return dimension(text_indent);
+    if (name == "letter-spacing"_str)
+        return letter_spacing == 0 ? String::make("normal"_str) : rstd::format("{}px", letter_spacing);
     if (name == "transform"_str) {
         if (!transformed || !reference_box)
             return String::make("none"_str);
@@ -6663,6 +6899,24 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
     };
     if (name == "color"_str || name == "background-color"_str)
         return serialize_color(name == "color"_str ? color : background);
+    if (name == "box-shadow"_str || name == "text-shadow"_str) {
+        const bool box = name == "box-shadow"_str;
+        const auto &shadows = box ? box_shadows : text_shadows;
+        if (shadows.is_empty())
+            return String::make("none"_str);
+        String result;
+        for (const auto &shadow : shadows) {
+            if (!result.is_empty())
+                result.push_str(", "_str);
+            result.push_str(serialize_color(shadow.color ? *shadow.color : color).as_str());
+            result.push_str(rstd::format(" {}px {}px {}px", shadow.offset.x, shadow.offset.y, shadow.blur).as_str());
+            if (box)
+                result.push_str(rstd::format(" {}px", shadow.spread).as_str());
+            if (shadow.inset)
+                result.push_str(" inset"_str);
+        }
+        return result;
+    }
     if (name == "d"_str) {
         if (svg_path.is_empty())
             return String::make("none"_str);

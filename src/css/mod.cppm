@@ -6,6 +6,7 @@ export namespace veccss {
 enum class StyleOrigin { UserAgent,
                          Author };
 enum class Display { None,
+                     Contents,
                      Inline,
                      InlineBlock,
                      InlineFlex,
@@ -338,6 +339,16 @@ struct Transition {
     }
 };
 
+struct Shadow {
+    Point offset;
+    Scalar blur {}, spread {};
+    Option<Color> color;
+    bool inset {};
+    auto operator==(const Shadow &other) const -> bool {
+        return offset.x == other.offset.x && offset.y == other.offset.y && blur == other.blur && spread == other.spread &&
+               color == other.color && inset == other.inset;
+    }
+};
 struct ComputedStyle {
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
     auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
@@ -404,6 +415,7 @@ struct ComputedStyle {
     }
     BorderStyle border_style[4] {};
     Length border_radius;
+    Vec<Shadow> box_shadows, text_shadows;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
     Option<Length> max_width, max_height;
     Length min_width { 0, LengthUnit::Auto }, min_height { 0, LengthUnit::Auto };
@@ -443,7 +455,7 @@ struct ComputedStyle {
     Length text_indent;
     String font_family;
     Vec<String> font_fallbacks;
-    Scalar font_size { 16 }, line_height {};
+    Scalar font_size { 16 }, line_height {}, letter_spacing {};
     bool normal_line_height { true };
     unsigned font_weight { 400 };
     bool italic {}, underline {}, strike {};
@@ -615,6 +627,12 @@ struct OpacitySample {
     auto operator==(const OpacitySample &) const -> bool = default;
 };
 auto parse_opacity(ref<str> value) -> Option<Scalar>;
+
+struct TransformMatrix {
+    Scalar values[16] { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    bool spatial {};
+};
+auto parse_transform_matrix(ref<str> source) -> Option<TransformMatrix>;
 
 struct OpacityChange {
     NodeHandle target;

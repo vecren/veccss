@@ -14,6 +14,8 @@ struct TextStyle {
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     slice<String> font_fallbacks;
     Scalar line_height {};
+    slice<Shadow> shadows;
+    Scalar letter_spacing {};
     auto operator==(const TextStyle &) const -> bool = default;
 };
 struct TextSpan {
@@ -115,6 +117,7 @@ struct ParagraphLayout {
     // Size, clip and the backend data stay in paragraph coordinates.
     Scalar paint_scale { 1 };
     Scalar average_char_width {}, max_char_width {}, zero_width {};
+    Option<Rect> ink;
 };
 
 struct TextBackend {
@@ -161,6 +164,14 @@ struct RoundedClip {
     Rect bounds;
     Scalar radius {};
     auto contains(Point point) const -> bool;
+};
+struct PaintedShadow {
+    RoundedClip box, caster;
+    Rect ink;
+    Option<Rect> clip;
+    Color color;
+    Scalar sigma;
+    bool inset;
 };
 struct PaintSink {
     template <class Self, class Delegate = void>
@@ -266,6 +277,7 @@ class Layout {
         Index rounded_clip { no_node }, overflow_clip { no_node };
     };
     enum class Kind { Fill,
+                      Shadow,
                       Background,
                       Border,
                       Segment,
@@ -296,9 +308,10 @@ class Layout {
         Scalar scale { 1 };
         Index rounded_clip { no_node };
         usize masked_draws {};
+        Option<rstd::sync::Arc<Shadow>> shadow;
         auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone() };
         }
     };
     Size size_;
@@ -405,6 +418,7 @@ class Layout {
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
     using BorderPaint = dyn<rstd::Fn<void(const SolidBorder &)>>;
+    using ShadowPaint = dyn<rstd::Fn<void(const PaintedShadow &)>>;
     using SnapBackground = dyn<rstd::Fn<Rect(Rect)>>;
     enum class MaskOp { BeginLayer,
                         BeginMask,
@@ -418,7 +432,7 @@ class Layout {
     };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
                Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {},
-               Option<ref<SnapBackground>> snap_background = {}) const;
+               Option<ref<SnapBackground>> snap_background = {}, Option<ref<ShadowPaint>> shadows = {}) const;
 };
 
 // Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.
@@ -427,6 +441,7 @@ class ParagraphCache {
         TextRequest request;
         Vec<String> strings;
         Vec<TextSpan> spans;
+        Vec<Vec<Shadow>> shadows;
         Vec<InlineImage> images;
         Vec<LinkRange> links;
         Vec<InlineRange> inlines;
