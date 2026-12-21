@@ -104,6 +104,10 @@ struct ParserMutation {
     bool character_data {};
     Option<String> previous_text;
 };
+struct ParserChange {
+    NodeId target;
+    bool children {};
+};
 struct MergedAttributes {
     NodeHandle target;
     usize first;
@@ -126,6 +130,8 @@ class DocumentParser {
     auto advance() -> Result<NodeId, Error>;
     void observe(NodeId target, ParserObservation direct, ParserObservation subtree);
     auto take_mutations() -> Vec<ParserMutation>;
+    // Tree changes since the previous publication, independent of MutationObserver registrations.
+    auto take_changes() -> Vec<ParserChange>;
     // Consume before modifying the nodes published by advance or write.
     auto take_merged_attributes() -> Vec<MergedAttributes>;
     // Without an executor, defer the inserted input until advance().

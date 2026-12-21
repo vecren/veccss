@@ -957,6 +957,10 @@ enum class Property {
     Transform,
     TransformOrigin,
     Opacity,
+    TransitionProperty,
+    TransitionDuration,
+    TransitionDelay,
+    TransitionTimingFunction,
     FlexDirection,
     FlexWrap,
     FlexGrow,
@@ -1136,6 +1140,10 @@ constexpr Keyword<Property> properties[] {
     { "transform"_str, P::Transform },
     { "transform-origin"_str, P::TransformOrigin },
     { "opacity"_str, P::Opacity },
+    { "transition-property"_str, P::TransitionProperty },
+    { "transition-duration"_str, P::TransitionDuration },
+    { "transition-delay"_str, P::TransitionDelay },
+    { "transition-timing-function"_str, P::TransitionTimingFunction },
     { "flex-direction"_str, P::FlexDirection },
     { "flex-wrap"_str, P::FlexWrap },
     { "flex-grow"_str, P::FlexGrow },
@@ -1327,6 +1335,21 @@ constexpr Keyword<Overflow> overflows[] {
 constexpr Keyword<TextOverflow> text_overflows[] {
     { "clip"_str, TextOverflow::Clip },
     { "ellipsis"_str, TextOverflow::Ellipsis },
+};
+constexpr Keyword<TransitionProperty> transition_properties[] {
+    { "all"_str, TransitionProperty::All },
+    { "none"_str, TransitionProperty::None },
+    { "opacity"_str, TransitionProperty::Opacity },
+    { "transform"_str, TransitionProperty::Transform },
+};
+constexpr Keyword<TimingFunction> timing_functions[] {
+    { "ease"_str, TimingFunction::Ease },
+    { "linear"_str, TimingFunction::Linear },
+    { "ease-in"_str, TimingFunction::EaseIn },
+    { "ease-out"_str, TimingFunction::EaseOut },
+    { "ease-in-out"_str, TimingFunction::EaseInOut },
+    { "step-start"_str, TimingFunction::StepStart },
+    { "step-end"_str, TimingFunction::StepEnd },
 };
 constexpr Keyword<FlexDirection> flex_directions[] {
     { "row"_str, FlexDirection::Row },
@@ -1532,6 +1555,18 @@ auto numeric(ref<str> value) -> Option<Decimal> {
         return None();
     return Some(Decimal { length, cursor.position() });
 }
+auto milliseconds(ref<str> value) -> Option<Scalar> {
+    const auto number = numeric(value);
+    if (!number)
+        return None();
+    auto unit = part(value, number->length, value->len());
+    if (same_keyword(unit, "ms"_str))
+        return Some(Scalar(number->number));
+    if (same_keyword(unit, "s"_str))
+        return Some(number->number * 1000);
+    return None();
+}
+
 auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
     if (unit->is_empty())
         return number == 0 ? Some(Length {}) : None<Length>();
@@ -1952,6 +1987,12 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, overflows).is_some();
     case P::TextOverflow:
         return lookup(value, text_overflows).is_some();
+    case P::TransitionProperty:
+        return lookup(value, transition_properties).is_some();
+    case P::TransitionTimingFunction:
+        return lookup(value, timing_functions).is_some();
+    case P::TransitionDuration:
+    case P::TransitionDelay:
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
@@ -2588,6 +2629,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         for (const auto &axis : { origin->x, origin->y })
             result.terms.push(axis.from_end ? Length { 100, LengthUnit::Percent } : Length(axis.offset));
         output.push(rstd::move(result));
+    } else if (property == P::TransitionDuration || property == P::TransitionDelay) {
+        auto time = milliseconds(value);
+        if (time && (property == P::TransitionDelay || *time >= 0))
+            output.push({ .property = property, .value = String::make(value), .important = important, .number = time });
     } else if (property == P::Opacity) {
         const auto opacity = parse_opacity(value);
         if (!opacity)
@@ -3064,9 +3109,39 @@ void grid_shorthand(Vec<Declaration> &output, ref<str> name, ref<str> value, boo
         output.truncate(first);
 }
 
+void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool important) {
+    if (resolution(value) != Resolution::Specified) {
+        for (auto key : { P::TransitionProperty, P::TransitionDuration, P::TransitionDelay, P::TransitionTimingFunction })
+            declare(output, key, value, important);
+        return;
+    }
+    Option<ref<str>> property, duration, delay, timing;
+    for (auto item : words(value)) {
+        if (!property && lookup(item, transition_properties))
+            property = Some(item);
+        else if (!timing && lookup(item, timing_functions))
+            timing = Some(item);
+        else if (auto ms = milliseconds(item); ms && !delay) {
+            if (duration)
+                delay = Some(item);
+            else if (*ms >= 0)
+                duration = Some(item);
+            else
+                return;
+        } else
+            return;
+    }
+    declare(output, P::TransitionProperty, property.unwrap_or("all"_str), important);
+    declare(output, P::TransitionDuration, duration.unwrap_or("0s"_str), important);
+    declare(output, P::TransitionDelay, delay.unwrap_or("0s"_str), important);
+    declare(output, P::TransitionTimingFunction, timing.unwrap_or("ease"_str), important);
+}
+
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (auto property = lookup(name, properties)) {
         declare(output, *property, value, important);
+    } else if (same_keyword(name, "transition"_str)) {
+        transition_shorthand(output, value, important);
     } else if (grid_placement(name)) {
         grid_shorthand(output, name, value, important);
     } else if (same_keyword(name, "flex"_str)) {
@@ -3859,6 +3934,18 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Opacity:
         style.opacity = other.opacity;
         break;
+    case P::TransitionDelay:
+        style.transition.delay_ms = other.transition.delay_ms;
+        break;
+    case P::TransitionDuration:
+        style.transition.duration_ms = other.transition.duration_ms;
+        break;
+    case P::TransitionTimingFunction:
+        style.transition.timing = other.transition.timing;
+        break;
+    case P::TransitionProperty:
+        style.transition.property = other.transition.property;
+        break;
     case P::FlexDirection:
         style.flex.direction = other.flex.direction;
         break;
@@ -4254,6 +4341,18 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::Opacity:
         style.opacity = *declaration.number;
+        break;
+    case P::TransitionDelay:
+        style.transition.delay_ms = *declaration.number;
+        break;
+    case P::TransitionDuration:
+        style.transition.duration_ms = *declaration.number;
+        break;
+    case P::TransitionTimingFunction:
+        style.transition.timing = lookup(value, timing_functions).unwrap();
+        break;
+    case P::TransitionProperty:
+        style.transition.property = lookup(value, transition_properties).unwrap();
         break;
     case P::FlexDirection:
         style.flex.direction = lookup(value, flex_directions).unwrap();
@@ -5169,6 +5268,7 @@ struct StyleCache::State {
         unsigned origin;
         usize order;
         NodeHandle scope;
+        rstd::uint64_t ancestors {};
     };
     using Bucket = Vec<Candidate>;
     using IndexMap = rstd::collections::HashMap<String, Bucket>;
@@ -5184,11 +5284,13 @@ struct StyleCache::State {
         LineHeight line;
         Vec<Variable> variables;
         NodeId variable_parent { no_node };
-        rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {};
+        rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {}, ancestry {};
         NodeId parent { no_node }, previous { no_node };
         NodeId shadow { no_node };
         bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, checked_radio {};
         Option<bool> validity;
+        Scalar base_opacity { 1 };
+        bool rendered {};
     };
     const Document *owner {};
     rstd::uint64_t radio_revision {};
@@ -5200,13 +5302,14 @@ struct StyleCache::State {
     IndexMap tags, classes, ids;
     Bucket universal;
     unsigned adjacent {};
-    bool first_child {}, last_child {}, empty_selector {}, indexed_children {};
+    bool first_child {}, last_child {}, empty_selector {};
     bool validity_selector {};
     bool focus_selector {}, within_selector {}, hover_selector {}, active_selector {}, focus_visible {};
     Vec<NodeHandle> focus_chain, within_chain, hover_chain, active_chain;
-    Vec<const Compound *> filtered_siblings;
+    Vec<const Compound *> forward_siblings, reverse_siblings, filtered_siblings;
     RelativeAnchors anchors;
     Vec<ComputedStyle> styles;
+    Vec<OpacityChange> opacity_changes;
     Vec<Option<StyleDeclaration>> inline_styles;
     struct OpacityEffect {
         const Document *owner;
@@ -5270,7 +5373,7 @@ struct StyleCache::State {
             }
             for (const auto &predicate : part.predicates) {
                 if (predicate.kind == Function::Nth) {
-                    indexed_children = true;
+                    (predicate.from_end || predicate.only ? reverse_siblings : forward_siblings).push(&part);
                     if (!predicate.arguments.is_empty())
                         filtered_siblings.push(&part);
                 }
@@ -5280,9 +5383,30 @@ struct StyleCache::State {
         }
     }
 
+    static auto token_bits(const IndexMap &map, ref<str> token) -> rstd::uint64_t {
+        const auto hash = rstd::hash::hash_one(map.hasher(), token).to_primitive();
+        return (rstd::uint64_t(1) << (hash & 63)) | (rstd::uint64_t(1) << ((hash >> 6) & 63));
+    }
+
     void index(Candidate candidate) {
         const auto &parts = candidate.selector->compounds;
         dependencies(*candidate.selector);
+        // A sibling combinator does not require its left operand to be an ancestor.
+        for (usize i { 1 }; i < parts.len(); ++i) {
+            if (parts[i].relation != Relation::Child && parts[i].relation != Relation::Descendant)
+                continue;
+            for (const auto &condition : parts[i - usize(1)].conditions) {
+                if (condition.match == Match::Class)
+                    candidate.ancestors |= token_bits(classes, condition.name.as_str());
+                else if (condition.match == Match::Id)
+                    candidate.ancestors |= token_bits(ids, condition.name.as_str());
+                else if (condition.match == Match::Tag) {
+                    auto tag = condition.name.clone();
+                    tag.as_mut_str()->make_ascii_lowercase();
+                    candidate.ancestors |= token_bits(tags, tag.as_str());
+                }
+            }
+        }
         const Condition *key {};
         for (const auto &condition : parts[parts.len() - usize(1)].conditions) {
             if (condition.match == Match::Id || condition.match == Match::Class || condition.match == Match::Tag)
@@ -5335,7 +5459,7 @@ struct StyleCache::State {
         scopes.clear();
         applicability.clear();
         adjacent = 0;
-        first_child = last_child = empty_selector = indexed_children = false;
+        first_child = last_child = empty_selector = false;
         validity_selector = focus_selector = within_selector = hover_selector = active_selector = false;
         if (!incremental) {
             focus_chain.clear();
@@ -5343,6 +5467,8 @@ struct StyleCache::State {
             hover_chain.clear();
             active_chain.clear();
         }
+        forward_siblings.clear();
+        reverse_siblings.clear();
         filtered_siblings.clear();
         usize order {};
         for (const auto &sheet : sheets) {
@@ -5366,9 +5492,13 @@ struct StyleCache::State {
         }
     }
 
-    void match_rules(const Document &document, NodeId id, Cascade &cascade, RelativeMatches &relative) const {
+    void match_rules(const Document &document, NodeId id, Cascade &cascade, RelativeMatches &relative) {
+        auto &ancestry = flags[usize(id)].ancestry;
+        const auto ancestors = ancestry;
         auto consider = [&](const Bucket &bucket) {
             for (const auto &entry : bucket) {
+                if ((ancestors & entry.ancestors) != entry.ancestors)
+                    continue;
                 const auto &parts = entry.selector->compounds;
                 const bool host = parts.len() == usize(1) && parts[usize()].host;
                 if (entry.origin == 0) {
@@ -5385,6 +5515,7 @@ struct StyleCache::State {
             }
         };
         auto lookup = [&](const IndexMap &map, ref<str> name) {
+            ancestry |= token_bits(map, name);
             if (auto bucket = map.get(name))
                 consider(**bucket);
         };
@@ -5646,6 +5777,8 @@ struct StyleCache::State {
         const auto &node = document.node(id);
         flags[usize(id)].shadow = node.host != no_node ? id : node.parent == no_node ? no_node
                                                                                      : flags[usize(node.parent)].shadow;
+        const auto tree_parent = node.parent_or_host();
+        flags[usize(id)].ancestry = tree_parent == no_node ? 0 : flags[usize(tree_parent)].ancestry;
         auto parent_id = document.assigned_slot(id);
         if (parent_id == no_node)
             parent_id = node.parent_or_host();
@@ -5699,7 +5832,22 @@ struct StyleCache::State {
                                    ? flags[usize(parent_id)].variable_parent
                                    : parent_id;
         auto &metadata = info.line;
+        const auto before = style.opacity;
+        const bool had_transition = style.transition.includes_opacity() && style.transition.duration_ms + style.transition.delay_ms > 0;
         compute(cascade, style, metadata, parent, parent_flags, info.variable_parent, info.variables, !has_root && node.kind == NodeKind::Element && node.parent == document.root());
+        const bool rendered = node.kind == NodeKind::Document ||
+                              (style.display != Display::None && parent_id != no_node && flags[usize(parent_id)].rendered);
+        if (node.kind == NodeKind::Element && info.rendered && info.generation == node.generation) {
+            const auto &transition = style.transition;
+            const bool allowed = rendered && transition.includes_opacity();
+            if (info.base_opacity != style.opacity || (had_transition && !allowed)) {
+                const bool start = allowed && transition.duration_ms + transition.delay_ms > 0 && before != style.opacity;
+                if (start || had_transition)
+                    opacity_changes.push({ document.handle(id), before, style.opacity, transition, !start });
+            }
+        }
+        info.base_opacity = style.opacity;
+        info.rendered = rendered;
         if (!opacity_effects.is_empty()) {
             auto effect = opacity_effects.get_mut(id);
             if (effect && (*effect)->owner == &document && (*effect)->target == document.handle(id)) {
@@ -5798,6 +5946,8 @@ struct StyleCache::State {
                 info.last = last == id;
                 previous = id;
             }
+            if (info.generation != node.generation)
+                info.rendered = false;
             info.parent = parent;
             info.parent_version = version;
             info.generation = node.generation;
@@ -5877,9 +6027,25 @@ struct StyleCache::State {
             if (!document.contains(parent))
                 continue;
             invalidate_relatives(document, parent, true);
-            if (empty_selector || indexed_children || parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str) {
+            if (empty_selector || parent == document.root() || document.node(parent).name.as_str() == "fieldset"_str) {
                 const auto host = document.node(parent).host;
                 invalidate(host == no_node ? parent : host);
+            } else if (!forward_siblings.is_empty() || !reverse_siblings.is_empty()) {
+                // An append preserves forward positions throughout the unchanged prefix.
+                NodeId previous = no_node;
+                bool shifted = false;
+                for (auto child : document.node(parent).children) {
+                    const auto &node = document.node(child);
+                    if (node.kind != NodeKind::Element)
+                        continue;
+                    const auto &info = flags[usize(child)];
+                    shifted |= info.parent != parent || info.previous != previous || info.generation != node.generation ||
+                               info.parent_version != flags[usize(parent)].children_version;
+                    previous = child;
+                    if (shifted)
+                        invalidate_anchor(document, child, forward_siblings);
+                    invalidate_anchor(document, child, reverse_siblings);
+                }
             }
             for (auto p = parent; p != no_node; p = document.node(p).parent)
                 if (document.node(p).role == ContentRole::Select)
@@ -5988,6 +6154,7 @@ struct StyleCache::State {
 
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width,
                 Option<Scalar> viewport_height, bool detached) -> usize {
+        opacity_changes.clear();
         // A retained layout can outlive the StyleCache that produced it.
         if (!detached) {
             static rstd::sync::atomic::Atomic<u64> next { u64(1) };
@@ -6147,6 +6314,8 @@ auto StyleCache::set_animated_opacity(const Document &document, NodeId id, Optio
     invalidate(id);
     return true;
 }
+auto StyleCache::opacity_changes() const -> slice<OpacityChange> { return state_->opacity_changes.as_slice(); }
+
 auto StyleCache::underlying_opacity(NodeId id) const -> Scalar {
     if (auto effect = state_->opacity_effects.get(id);
         effect && state_->owner == (*effect)->owner && state_->owner->handle(id) == (*effect)->target)
@@ -6200,6 +6369,8 @@ auto keyword(const auto &table, auto value) -> String {
     return {};
 }
 } // namespace
+
+auto Transition::easing() const -> String { return keyword(timing_functions, timing); }
 
 auto LinearGradient::resolve(Size size) const -> LinearGradient {
     const auto line = f64(direction.x).abs().to_primitive() * size.width + f64(direction.y).abs().to_primitive() * size.height;
@@ -6474,6 +6645,12 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return rstd::format("{}", font_weight);
     if (name == "opacity"_str)
         return rstd::format("{}", opacity);
+    if (name == "transition-property"_str)
+        return keyword(transition_properties, transition.property);
+    if (name == "transition-timing-function"_str)
+        return transition.easing();
+    if (name == "transition-duration"_str || name == "transition-delay"_str)
+        return rstd::format("{}s", (name == "transition-duration"_str ? transition.duration_ms : transition.delay_ms) / 1000);
     if (name == "order"_str)
         return rstd::format("{}", order);
     if (name == "z-index"_str)

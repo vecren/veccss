@@ -316,6 +316,28 @@ struct SvgPaint {
     Kind kind { Kind::None };
     Color color {};
 };
+enum class TransitionProperty { All,
+                                None,
+                                Opacity,
+                                Transform };
+enum class TimingFunction { Ease,
+                            Linear,
+                            EaseIn,
+                            EaseOut,
+                            EaseInOut,
+                            StepStart,
+                            StepEnd };
+
+struct Transition {
+    TransitionProperty property { TransitionProperty::All };
+    TimingFunction timing { TimingFunction::Ease };
+    Scalar duration_ms {}, delay_ms {};
+    auto easing() const -> String;
+    auto includes_opacity() const -> bool {
+        return property == TransitionProperty::All || property == TransitionProperty::Opacity;
+    }
+};
+
 struct ComputedStyle {
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
     auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
@@ -357,6 +379,7 @@ struct ComputedStyle {
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
     TextOverflow text_overflow { TextOverflow::Clip };
     Scalar opacity { 1 };
+    Transition transition;
     bool transformed {};
     Length translate_x, translate_y;
     Scalar scale { 1 };
@@ -593,6 +616,13 @@ struct OpacitySample {
 };
 auto parse_opacity(ref<str> value) -> Option<Scalar>;
 
+struct OpacityChange {
+    NodeHandle target;
+    Scalar from, to;
+    Transition transition;
+    bool cancel;
+};
+
 class StyleCache {
     struct State;
     Box<State> state_;
@@ -614,6 +644,7 @@ class StyleCache {
     auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
     auto set_animated_opacity(const Document &, NodeId, Option<OpacitySample>) -> bool;
     auto underlying_opacity(NodeId) const -> Scalar;
+    auto opacity_changes() const [[clang::lifetimebound]] -> slice<OpacityChange>;
     void clear();
     // Returns the number of nodes whose styles were recomputed.
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},

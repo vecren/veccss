@@ -752,6 +752,7 @@ class TreeBuilder {
     };
     rstd::collections::HashMap<NodeId, Observations> observed_;
     Vec<ParserMutation> mutations_;
+    Vec<ParserChange> changes_;
     Vec<MergedAttributes> merged_attributes_;
     usize old_text_bytes_ {};
     rstd::collections::HashSet<usize> metadata_nodes_;
@@ -909,7 +910,19 @@ class TreeBuilder {
                 break;
     }
 
+    void changed(NodeId target, bool children) {
+        if (!pause_scripts_)
+            return;
+        if (!changes_.is_empty()) {
+            const auto &previous = changes_[changes_.len() - usize(1)];
+            if (previous.target == target && previous.children == children)
+                return;
+        }
+        changes_.push({ target, children });
+    }
+
     auto mutation(NodeId target, bool character_data = false) -> ParserMutation * {
+        changed(target, !character_data);
         if (observed_.is_empty() || in_inert_template())
             return nullptr;
         ParserMutation event { target };
@@ -946,7 +959,7 @@ class TreeBuilder {
     }
 
     void child_change(NodeId id, bool added = true, bool appended = true) {
-        if (observed_.is_empty())
+        if (!pause_scripts_ && observed_.is_empty())
             return;
         auto &tree = result_.tree;
         const auto parent = tree.node(id).parent;
@@ -1274,7 +1287,7 @@ class TreeBuilder {
             const auto copy = copy_format(format);
             if (copy == no_node)
                 return;
-            if (!observed_.is_empty() && !result_.tree.node(block_id).children.is_empty())
+            if (!result_.tree.node(block_id).children.is_empty())
                 if (auto record = mutation(block_id))
                     record->removed = result_.tree.node(block_id).children.clone();
             if (!result_.tree.move_children(block_id, copy)) {
@@ -1361,7 +1374,10 @@ class TreeBuilder {
         };
         if (!registry_.allows_shadow(name(host)))
             return None();
-        return result_.tree.attach_shadow(host, same_ascii(*mode, "open"_str) ? ShadowMode::Open : ShadowMode::Closed, options);
+        auto root = result_.tree.attach_shadow(host, same_ascii(*mode, "open"_str) ? ShadowMode::Open : ShadowMode::Closed, options);
+        if (root)
+            changed(host, false);
+        return root;
     }
 
     // A template's first non-metadata start tag chooses its insertion mode.
@@ -1513,6 +1529,7 @@ class TreeBuilder {
                 for (const auto &change : merged_attributes_)
                     if (change.target == target)
                         return Route::Ignore;
+                changed(id, false);
                 merged_attributes_.push({ target, first });
             }
             return Route::Ignore;
@@ -1912,6 +1929,7 @@ class TreeBuilder {
         else
             observed_.remove(target);
     }
+    auto take_changes() -> Vec<ParserChange> { return rstd::exchange(changes_, Vec<ParserChange> {}); }
     auto take_mutations() -> Vec<ParserMutation> {
         old_text_bytes_ = {};
         return rstd::exchange(mutations_, Vec<ParserMutation> {});
@@ -2080,6 +2098,7 @@ auto DocumentParser::blocked() const -> bool { return state_->blocked != no_node
 void DocumentParser::observe(NodeId target, ParserObservation direct, ParserObservation subtree) {
     state_->builder.observe(target, direct, subtree);
 }
+auto DocumentParser::take_changes() -> Vec<ParserChange> { return state_->builder.take_changes(); }
 auto DocumentParser::take_mutations() -> Vec<ParserMutation> { return state_->builder.take_mutations(); }
 auto DocumentParser::take_merged_attributes() -> Vec<MergedAttributes> {
     return state_->builder.take_merged_attributes();

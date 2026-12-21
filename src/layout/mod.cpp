@@ -3051,7 +3051,10 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
         return Ok(content + outer);
     };
     // A percentage depending on the parent's intrinsic width cannot size the parent.
-    const bool cyclic = measure == WidthMeasure::Contribution && format.width.unit == LengthUnit::Percent && !node.is_replaced();
+    const bool cyclic = measure == WidthMeasure::Contribution && format.width.unit == LengthUnit::Percent &&
+                        (!node.is_replaced() || node.is_replaced_control());
+    if (cyclic && node.is_replaced_control() && mode == IntrinsicWidth::MinContent)
+        return measured_width(content_size(format.width, 0, format.font_size, extra, format.border_box));
     const bool specified = measure != WidthMeasure::Content && !cyclic && format.width.unit != LengthUnit::Auto && !format.width.is_intrinsic();
     if (measure == WidthMeasure::Contribution && format.width.unit == LengthUnit::MaxContent)
         mode = IntrinsicWidth::MaxContent;
