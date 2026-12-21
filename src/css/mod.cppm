@@ -45,9 +45,13 @@ constexpr auto out_of_flow(BoxPosition position) -> bool {
     return position == BoxPosition::Absolute || position == BoxPosition::Fixed;
 }
 enum class Overflow { Visible,
+                      Clip,
                       Hidden,
                       Scroll,
                       Auto };
+constexpr auto scrollable(Overflow overflow) -> bool {
+    return overflow != Overflow::Visible && overflow != Overflow::Clip;
+}
 enum class TextOverflow { Clip,
                           Ellipsis };
 enum class Visibility { Visible,
@@ -339,6 +343,11 @@ struct Transition {
     }
 };
 
+struct FontFeature {
+    Index tag;
+    Index value;
+    auto operator==(const FontFeature &) const -> bool = default;
+};
 struct Shadow {
     Point offset;
     Scalar blur {}, spread {};
@@ -416,6 +425,7 @@ struct ComputedStyle {
     BorderStyle border_style[4] {};
     Length border_radius;
     Vec<Shadow> box_shadows, text_shadows;
+    Option<Scalar> backdrop_blur;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
     Option<Length> max_width, max_height;
     Length min_width { 0, LengthUnit::Auto }, min_height { 0, LengthUnit::Auto };
@@ -455,6 +465,7 @@ struct ComputedStyle {
     Length text_indent;
     String font_family;
     Vec<String> font_fallbacks;
+    Vec<FontFeature> font_features;
     Scalar font_size { 16 }, line_height {}, letter_spacing {};
     bool normal_line_height { true };
     unsigned font_weight { 400 };

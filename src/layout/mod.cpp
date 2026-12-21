@@ -480,7 +480,7 @@ struct ImageSize {
 auto text_style(const ComputedStyle &style) -> TextStyle {
     const auto color = style.visibility == Visibility::Visible ? style.color : Color {};
     const auto shadows = style.visibility == Visibility::Visible ? style.text_shadows.as_slice() : slice<Shadow> {};
-    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing };
+    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing, style.font_features.as_slice() };
 }
 
 auto byte_index(const String &text) -> Index { return static_cast<Index>(text.len().to_primitive()); }
@@ -788,6 +788,10 @@ ParagraphCache::Entry::Entry(const TextRequest &input, const rstd::sync::Arc<Par
         for (const auto &name : style.font_fallbacks)
             strings.push(name.clone());
         style.font_fallbacks = strings.as_slice()[Range<usize> { first, strings.len() }];
+        if (!style.font_features.is_empty()) {
+            font_features.push(Vec<FontFeature>::from(style.font_features));
+            style.font_features = font_features[font_features.len() - usize(1)].as_slice();
+        }
         if (!style.shadows.is_empty()) {
             shadows.push(Vec<Shadow>::from(style.shadows));
             style.shadows = shadows[shadows.len() - usize(1)].as_slice();
@@ -841,6 +845,8 @@ void ParagraphCache::remember(NodeId owner, const TextRequest &request, const rs
     };
     auto add_style = [&](const TextStyle &style) {
         add(style.font_family);
+        if (!style.font_features.is_empty())
+            bytes += usize(sizeof(Vec<FontFeature>)) + style.font_features.len() * usize(sizeof(FontFeature));
         if (!style.shadows.is_empty())
             bytes += usize(sizeof(Vec<Shadow>)) + style.shadows.len() * usize(sizeof(Shadow));
         for (const auto &name : style.font_fallbacks)
@@ -997,7 +1003,7 @@ class DocumentLayout {
         const bool indexed = !format.z_auto && (positioned || (parent != no_node &&
                                                                (style(parent).is_flex() || style(parent).is_grid())));
         const bool isolated = root || indexed || format.position == BoxPosition::Fixed || format.position == BoxPosition::Sticky ||
-                              format.transformed || format.opacity < 1 || format.has_mask();
+                              format.transformed || format.backdrop_blur || format.opacity < 1 || format.has_mask();
         if (!isolated && !positioned)
             return None();
         const auto index = contexts_.len();
@@ -1267,7 +1273,21 @@ class DocumentLayout {
                 translate(group.begin, group.end, position.offset({}));
                 return false;
             });
-        const auto radius = inner_radius(owner.bounds, port, corner_radius(owner.bounds, style(id)));
+        clip_overflow(owner, contents, end, port);
+    }
+
+    void clip_overflow(Layout::Box &owner, FragmentMark contents, FragmentMark end, Rect port) {
+        const auto &format = style(owner.id);
+        if (format.overflow_x == Overflow::Visible) {
+            port.x = -max_extent;
+            port.width = max_extent * 2;
+        } else if (format.overflow_y == Overflow::Visible) {
+            port.y = -max_extent;
+            port.height = max_extent * 2;
+        }
+        const auto radius = format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible
+                                ? 0.
+                                : inner_radius(owner.bounds, port, corner_radius(owner.bounds, format));
         if (radius > 0) {
             owner.overflow_clip = Index(result_.rounded_clips_.len().to_primitive());
             result_.rounded_clips_.push({ { {}, radius } });
@@ -1310,6 +1330,8 @@ class DocumentLayout {
         }
         if (result_.is_scroll_container(box.id, format))
             apply_overflow(box.id, inset(box.bounds, border), flow.begin, end, flow.height + padding.vertical());
+        else if (box.id != result_.viewport_overflow_ && (format.overflow_x == Overflow::Clip || format.overflow_y == Overflow::Clip))
+            clip_overflow(box, flow.begin, end, inset(box.bounds, border));
         apply_transform(start, end, format, box.bounds);
     }
 
@@ -1494,6 +1516,8 @@ class DocumentLayout {
             const auto &mask = **style.mask;
             result_.draws_.push({ .kind = Layout::Kind::Mask, .color = style.color, .source = mask.image.source.clone(), .repeat = mask.geometry.repeat, .rendering = style.image_rendering, .gradient = mask.image.gradient.clone() });
         }
+        if (style.backdrop_blur && *style.backdrop_blur > 0)
+            result_.draws_.push({ .kind = Layout::Kind::Backdrop, .backdrop_sigma = *style.backdrop_blur });
         if (!shared)
             reserve_shadows(style, false);
         if (&style != canvas_background_)
@@ -1540,6 +1564,11 @@ class DocumentLayout {
             const BackgroundBoxes boxes { bounds, border, padding };
             mask.bounds = boxes.area(layer.clip);
             position_layer(mask, layer, (*style.mask)->image.source.as_str(), boxes.area(layer.origin), style.font_size);
+        }
+        if (style.backdrop_blur && *style.backdrop_blur > 0) {
+            auto &draw = result_.draws_[index++];
+            draw.bounds = bounds;
+            draw.radius = radius;
         }
         if (!shared)
             for (const auto &shadow : style.box_shadows) {
@@ -2324,8 +2353,8 @@ class DocumentLayout {
             const Size size { max(0., result_.boxes_[begin.boxes].bounds.width + margin.horizontal()), max(0., *extent) };
             Option<Scalar> baseline;
             if (node.is_replaced_control() || format.display == Display::InlineGrid ||
-                (format.display == Display::InlineBlock && format.overflow_x == Overflow::Visible &&
-                 format.overflow_y == Overflow::Visible)) {
+                (format.display == Display::InlineBlock && !scrollable(format.overflow_x) &&
+                 !scrollable(format.overflow_y))) {
                 const auto &box = result_.boxes_[begin.boxes];
                 if (auto line = format.display == Display::InlineGrid && !node.is_replaced_control() ? box.first_baseline : box.last_baseline)
                     baseline = Some(*line + margin.top);
@@ -2728,7 +2757,7 @@ class DocumentLayout {
         if (flushed.is_err())
             return Err(flushed.unwrap_err());
         if (overlap) {
-            if (margins && format.position == BoxPosition::Static && !format.transformed && format.opacity == 1)
+            if (margins && format.position == BoxPosition::Static && !format.transformed && !format.backdrop_blur && format.opacity == 1)
                 margins->overlap = true;
             else
                 paint_start = Some(FragmentMark(flow_start));
@@ -3055,7 +3084,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto natural_height = laid_out.unwrap();
     auto content_height = definite_height.unwrap_or(Scalar(natural_height));
     if (placement.table_cell ||
-        (ratio_height && format.min_height.unit == LengthUnit::Auto && format.overflow_y == Overflow::Visible))
+        (ratio_height && format.min_height.unit == LengthUnit::Auto && !scrollable(format.overflow_y)))
         content_height = max(content_height, natural_height);
     const bool center_button = button && !format.is_flex() && !format.is_grid() && !format.is_table();
     const BlockFlow flow { contents, mark(), natural_height, center_button };
@@ -3099,8 +3128,9 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (canvas_background_ && node.parent == document_.root())
         canvas_origin_ = Some(BackgroundBoxes { decorated, border, padding });
     update_decoration(first_draw, decorated, border, padding, format, outer.shared_borders);
-    if ((format.position != BoxPosition::Static || format.transformed) && positioned_.len() > first_absolute) {
-        auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), format.transformed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
+    const bool contains_fixed = format.transformed || (format.backdrop_blur && node.parent != document_.root());
+    if ((format.position != BoxPosition::Static || contains_fixed) && positioned_.len() > first_absolute) {
+        auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), contains_fixed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
         if (!placed)
             return Err(placed.unwrap_err());
     }
@@ -3137,7 +3167,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     const auto outer = contents ? 0. : extra + margin.horizontal();
     if (measure == WidthMeasure::MinimumContribution) {
         if ((format.width.unit == LengthUnit::Auto || format.width.unit == LengthUnit::Percent) &&
-            (format.min_width.unit != LengthUnit::Auto || format.overflow_x != Overflow::Visible))
+            (format.min_width.unit != LengthUnit::Auto || scrollable(format.overflow_x)))
             return Ok(content_size(format.min_width, 0, format.font_size, extra, format.border_box) + outer);
         measure = WidthMeasure::Contribution;
         mode = IntrinsicWidth::MinContent;
@@ -3583,7 +3613,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             const auto automatic = image.automatic_width(cross, vertical_limits, format.font_size);
             if (!definite)
                 item.basis = automatic;
-            if (format.min_width.unit == LengthUnit::Auto && format.overflow_x == Overflow::Visible && image.natural) {
+            if (format.min_width.unit == LengthUnit::Auto && !scrollable(format.overflow_x) && image.natural) {
                 auto minimum = automatic;
                 if (format.width.unit != LengthUnit::Auto && !format.width.is_intrinsic())
                     minimum = min(minimum, content_size(format.width, width, format.font_size, horizontal, format.border_box));
@@ -3619,7 +3649,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             item.cross = measurement.result_.boxes_[item.begin.boxes].bounds.width + margin.horizontal();
             if (!definite)
                 item.basis = max(0., *measured - item.extras);
-            if (!node.is_replaced() && format.min_height.unit == LengthUnit::Auto && format.overflow_y == Overflow::Visible) {
+            if (!node.is_replaced() && format.min_height.unit == LengthUnit::Auto && !scrollable(format.overflow_y)) {
                 auto cap = item.limits.upper;
                 if (format.height.unit != LengthUnit::Auto && !format.height.is_intrinsic() &&
                     (height || format.height.unit != LengthUnit::Percent))
@@ -3630,7 +3660,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         if (!valid_extent(item.basis))
             return Err(Error::Limit);
         item.target = item.limits.clamp(item.basis);
-        if (row && !node.is_replaced() && format.min_width.unit == LengthUnit::Auto && format.overflow_x == Overflow::Visible) {
+        if (row && !node.is_replaced() && format.min_width.unit == LengthUnit::Auto && !scrollable(format.overflow_x)) {
             item.minimum_cap = item.limits.upper;
             if (format.width.unit != LengthUnit::Auto && !format.width.is_intrinsic())
                 item.minimum_cap = min(item.minimum_cap, content_size(format.width, width, format.font_size, horizontal, format.border_box));
@@ -4005,7 +4035,7 @@ auto DocumentLayout::measure_cell(TableGrid::Cell &part, Scalar width, Option<Sc
         const auto &format = style(*child);
         if ((node.role != ContentRole::Normal && node.role != ContentRole::LineBreak) ||
             !node.link.is_empty() || out_of_flow(format.position) || format.position == BoxPosition::Sticky || !format.z_auto ||
-            format.transformed || format.opacity < 1 ||
+            format.transformed || format.backdrop_blur || format.opacity < 1 ||
             format.overflow_y != Overflow::Visible || format.overflow_x != Overflow::Visible ||
             format.has_background_image() || format.has_mask() || (format.before && (*format.before)->is_box()) ||
             (format.after && (*format.after)->is_box()) || format.is_table() || &format == canvas_background_)
@@ -4719,7 +4749,7 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
             break;
         id = parent;
         const auto &ancestor = styles[usize(id)];
-        if (out_of_flow(position) && !ancestor.transformed && !ancestor.contained &&
+        if (out_of_flow(position) && !ancestor.transformed && !ancestor.backdrop_blur && !ancestor.contained &&
             (position == BoxPosition::Fixed || ancestor.position == BoxPosition::Static))
             continue;
         position = ancestor.position;
@@ -4975,7 +5005,8 @@ static auto border_segment(Rect bounds, unsigned side, Scalar start, Scalar end)
 
 void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<FramePaint>> frames,
                    Option<ref<BorderPaint>> borders, Option<ClipPaint> clips, Option<ref<MaskPaint>> masks,
-                   Option<ref<SnapBackground>> snap_background, Option<ref<ShadowPaint>> shadows) const {
+                   Option<ref<SnapBackground>> snap_background, Option<ref<ShadowPaint>> shadows,
+                   Option<ref<BackdropPaint>> backdrops) const {
     Index active = no_node;
     Vec<Index> pending;
     auto set_clip = [&](Index next) {
@@ -5041,6 +5072,10 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
                 sink->fill(bounds, color, radius);
         };
         switch (draw.kind) {
+        case Kind::Backdrop:
+            if (backdrops)
+                (**backdrops)({ { draw.bounds, draw.radius * scale }, draw.clip, draw.backdrop_sigma * scale, draw.opacity });
+            break;
         case Kind::Shadow: {
             if (!shadows || !draw.color.alpha)
                 break;

@@ -991,6 +991,7 @@ enum class Property {
     BorderRadius,
     BoxShadow,
     TextShadow,
+    BackdropFilter,
     Width,
     Height,
     MaxWidth,
@@ -1039,6 +1040,7 @@ enum class Property {
     BorderBottomStyle,
     BorderLeftStyle,
     Family,
+    FeatureSettings,
     Size,
     Weight,
     Italic,
@@ -1177,6 +1179,7 @@ constexpr Keyword<Property> properties[] {
     { "border-bottom-color"_str, P::BorderBottomColor },
     { "border-left-color"_str, P::BorderLeftColor },
     { "border-radius"_str, P::BorderRadius },
+    { "backdrop-filter"_str, P::BackdropFilter },
     { "box-shadow"_str, P::BoxShadow },
     { "text-shadow"_str, P::TextShadow },
     { "width"_str, P::Width },
@@ -1259,6 +1262,7 @@ constexpr Keyword<Property> properties[] {
     { "border-block-start-color"_str, P::BorderBlockStartColor },
     { "border-block-end-color"_str, P::BorderBlockEndColor },
     { "font-family"_str, P::Family },
+    { "font-feature-settings"_str, P::FeatureSettings },
     { "font-size"_str, P::Size },
     { "font-weight"_str, P::Weight },
     { "font-style"_str, P::Italic },
@@ -1336,6 +1340,7 @@ constexpr Keyword<Visibility> visibilities[] {
 constexpr Keyword<Overflow> overflows[] {
     { "visible"_str, Overflow::Visible },
     { "hidden"_str, Overflow::Hidden },
+    { "clip"_str, Overflow::Clip },
     { "scroll"_str, Overflow::Scroll },
     { "auto"_str, Overflow::Auto },
 };
@@ -2002,6 +2007,8 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::TransitionDelay:
     case P::BoxShadow:
     case P::TextShadow:
+    case P::BackdropFilter:
+    case P::FeatureSettings:
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
@@ -2222,6 +2229,7 @@ struct Declaration {
     Vec<BackgroundImage> images;
     Option<BackgroundLayers> layers;
     Vec<SpecifiedShadow> shadows;
+    Vec<FontFeature> features;
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);
@@ -2666,6 +2674,37 @@ auto transform_list(ref<str> value) -> Option<Transform> {
     return Some(rstd::move(result));
 }
 
+auto parse_features(Declaration &result, ref<str> value) -> bool {
+    if (same_keyword(value, "normal"_str))
+        return true;
+    Tokenizer cursor { value };
+    do {
+        cursor.skip_space();
+        auto name = cursor.quoted();
+        if (!name || name->len() != usize(4))
+            return false;
+        Index tag {};
+        for (const auto byte : name->as_str()->as_bytes()) {
+            auto ch = byte.to_primitive();
+            if (ch < 32 || ch > 126)
+                return false;
+            tag = (tag << 8) | ch;
+        }
+        const auto setting = trim(cursor.read_components(","_str));
+        Index enabled = 1;
+        if (same_keyword(setting, "off"_str))
+            enabled = 0;
+        else if (!setting->is_empty() && !same_keyword(setting, "on"_str)) {
+            const auto n = integer(setting);
+            if (!n || *n < 0)
+                return false;
+            enabled = Index(*n);
+        }
+        result.features.push({ tag, enabled });
+    } while (cursor.take(','));
+    return cursor.end();
+}
+
 auto parse_shadows(Declaration &result, ref<str> value) -> bool {
     const bool box = result.property == P::BoxShadow;
     if (same_keyword(value, "none"_str)) {
@@ -2749,6 +2788,37 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         cursor.skip_space();
         if (string && cursor.take(')') && cursor.end())
             output.push({ .property = property, .value = rstd::move(string).unwrap(), .important = important, .resolved = Resolution::Specified, .quoted = true });
+    } else if (property == P::FeatureSettings) {
+        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+        if (parse_features(result, value))
+            output.push(rstd::move(result));
+    } else if (property == P::BackdropFilter) {
+        Declaration result { property, String::make(value), important };
+        if (!same_keyword(value, "none"_str)) {
+            Tokenizer cursor { value };
+            auto function = cursor.identifier();
+            if (!function || !same_keyword(function->as_str(), "blur"_str) || !cursor.take('('))
+                return;
+            const auto arg = trim(cursor.read_components(")"_str));
+            if (!cursor.take(')') || !cursor.end())
+                return;
+            if (arg->is_empty()) {
+                result.terms.push(Length {});
+            } else if (auto term = length(arg)) {
+                if (term->unit == LengthUnit::Percent || term->value < 0)
+                    return;
+                result.terms.push(Length(*term));
+            } else {
+                auto calc = calculation(arg);
+                if (!calc || calc->is_number())
+                    return;
+                for (const auto &term : calc->terms)
+                    if (term.unit == LengthUnit::Percent)
+                        return;
+                result.terms = rstd::move(calc->terms);
+            }
+        }
+        output.push(rstd::move(result));
     } else if (property == P::BoxShadow || property == P::TextShadow) {
         Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
         if (parse_shadows(result, value))
@@ -2990,7 +3060,7 @@ void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned f
 }
 
 void font(Vec<Declaration> &output, ref<str> value, bool important) {
-    constexpr Property fields[] { P::Italic, P::Weight, P::Size, P::LineHeight, P::Family };
+    constexpr Property fields[] { P::Italic, P::Weight, P::Size, P::LineHeight, P::Family, P::FeatureSettings };
     if (resolution(value) != Resolution::Specified) {
         for (auto field : fields)
             declare(output, field, value, important);
@@ -3029,7 +3099,7 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
     auto families = cursor.view(cursor.position(), value->len());
     if (resolution(families) != Resolution::Specified)
         return;
-    const ref<str> values[] { italic, weight, size, height, families };
+    const ref<str> values[] { italic, weight, size, height, families, "normal"_str };
     const auto before = output.len();
     for (unsigned i {}; i < sizeof(fields) / sizeof(*fields); ++i)
         declare(output, fields[i], values[i], important);
@@ -4196,6 +4266,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BorderRadius:
         style.border_radius = other.border_radius;
         break;
+    case P::BackdropFilter:
+        style.backdrop_blur = other.backdrop_blur;
+        break;
     case P::BoxShadow:
         style.box_shadows = other.box_shadows.clone();
         break;
@@ -4333,6 +4406,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BorderBottomStyle:
     case P::BorderLeftStyle:
         style.border_style[border_index(property)] = other.border_style[border_index(property)];
+        break;
+    case P::FeatureSettings:
+        style.font_features = other.font_features.clone();
         break;
     case P::Family:
         style.font_family = other.font_family.clone();
@@ -4634,6 +4710,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderRadius:
         style.border_radius = dimension();
         break;
+    case P::BackdropFilter:
+        style.backdrop_blur = same_keyword(value, "none"_str) ? None<Scalar>() : Some(dimension().used(0, style.font_size));
+        break;
     case P::BoxShadow:
     case P::TextShadow: {
         const auto px = [&](const Length &term) {
@@ -4781,6 +4860,23 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderLeftStyle:
         style.border_style[border_index(property)] = lookup(value, border_styles).unwrap();
         break;
+    case P::FeatureSettings: {
+        auto &features = style.font_features;
+        features = declaration.features.clone();
+        if (features.len() > usize(1)) {
+            rstd::slice_::sort_by_key(features.as_mut_slice().as_mut_ref(), [](const FontFeature &f) {
+                return u32(f.tag);
+            });
+            usize count {};
+            for (auto feature : features) {
+                if (count != usize() && features[count - usize(1)].tag == feature.tag)
+                    --count;
+                features[count++] = feature;
+            }
+            features.truncate(count);
+        }
+        break;
+    }
     case P::Family: {
         auto names = family(value).unwrap();
         style.font_family = rstd::move(names.first);
@@ -5259,7 +5355,25 @@ void serialize_quoted(String &result, ref<str> value) {
     result.push_ascii('"');
 }
 
+void serialize_features(String &result, slice<FontFeature> features) {
+    if (features.is_empty())
+        return result.push_str("normal"_str);
+    for (usize i {}; i < features.len(); ++i) {
+        if (i != usize())
+            result.push_str(", "_str);
+        const auto &feature = features[i];
+        String tag;
+        for (int shift = 24; shift >= 0; shift -= 8)
+            tag.push_ascii((feature.tag >> shift) & 255);
+        serialize_quoted(result, tag.as_str());
+        if (feature.value != 1)
+            result.push_str(rstd::format(" {}", feature.value).as_str());
+    }
+}
+
 void serialize_value(String &result, const Declaration &declaration) {
+    if (declaration.property == P::FeatureSettings && declaration.resolved == Resolution::Specified)
+        return serialize_features(result, declaration.features.as_slice());
     if (declaration.property == P::PathData && declaration.quoted) {
         result.push_str("path("_str);
         serialize_quoted(result, declaration.value.as_str());
@@ -5927,10 +6041,14 @@ struct StyleCache::State {
             if (property != P::Size && property != P::Color && property != P::Direction && property != P::WritingMode)
                 apply(property);
         }
-        if (style.overflow_x != Overflow::Visible && style.overflow_y == Overflow::Visible)
-            style.overflow_y = Overflow::Auto;
-        if (style.overflow_y != Overflow::Visible && style.overflow_x == Overflow::Visible)
-            style.overflow_x = Overflow::Auto;
+        if (scrollable(style.overflow_x) || scrollable(style.overflow_y)) {
+            const auto compute = [](Overflow value) {
+                return value == Overflow::Visible ? Overflow::Auto : value == Overflow::Clip ? Overflow::Hidden
+                                                                                             : value;
+            };
+            style.overflow_x = compute(style.overflow_x);
+            style.overflow_y = compute(style.overflow_y);
+        }
         style.border_color = style.color;
         const auto first_color = style.border_color_at(0);
         if (first_color == style.border_color_at(1) && first_color == style.border_color_at(2) &&
@@ -6741,6 +6859,11 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return vertical_shift != Length {} ? dimension(vertical_shift) : keyword(verticals, vertical_align);
     if (name == "text-indent"_str)
         return dimension(text_indent);
+    if (name == "font-feature-settings"_str) {
+        String result;
+        serialize_features(result, font_features.as_slice());
+        return result;
+    }
     if (name == "letter-spacing"_str)
         return letter_spacing == 0 ? String::make("normal"_str) : rstd::format("{}px", letter_spacing);
     if (name == "transform"_str) {
@@ -6899,6 +7022,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
     };
     if (name == "color"_str || name == "background-color"_str)
         return serialize_color(name == "color"_str ? color : background);
+    if (name == "backdrop-filter"_str)
+        return backdrop_blur ? rstd::format("blur({}px)", *backdrop_blur) : String::make("none"_str);
     if (name == "box-shadow"_str || name == "text-shadow"_str) {
         const bool box = name == "box-shadow"_str;
         const auto &shadows = box ? box_shadows : text_shadows;

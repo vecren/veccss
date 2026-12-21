@@ -16,6 +16,7 @@ struct TextStyle {
     Scalar line_height {};
     slice<Shadow> shadows;
     Scalar letter_spacing {};
+    slice<FontFeature> font_features;
     auto operator==(const TextStyle &) const -> bool = default;
 };
 struct TextSpan {
@@ -165,6 +166,12 @@ struct RoundedClip {
     Scalar radius {};
     auto contains(Point point) const -> bool;
 };
+struct PaintedBackdrop {
+    RoundedClip box;
+    Option<Rect> clip;
+    Scalar sigma;
+    Scalar opacity;
+};
 struct PaintedShadow {
     RoundedClip box, caster;
     Rect ink;
@@ -278,6 +285,7 @@ class Layout {
     };
     enum class Kind { Fill,
                       Shadow,
+                      Backdrop,
                       Background,
                       Border,
                       Segment,
@@ -309,9 +317,10 @@ class Layout {
         Index rounded_clip { no_node };
         usize masked_draws {};
         Option<rstd::sync::Arc<Shadow>> shadow;
+        Scalar backdrop_sigma {};
         auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
         auto clone() const -> Draw {
-            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone() };
+            return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma };
         }
     };
     Size size_;
@@ -384,9 +393,9 @@ class Layout {
 
   public:
     auto is_scroll_container(NodeId id, const ComputedStyle &style) const -> bool {
-        return id != viewport_overflow_ && (style.overflow_x != Overflow::Visible || style.overflow_y != Overflow::Visible);
+        return id != viewport_overflow_ && (scrollable(style.overflow_x) || scrollable(style.overflow_y));
     }
-    auto allows_vertical_scroll() const -> bool { return viewport_overflow_y_ != Overflow::Hidden; }
+    auto allows_vertical_scroll() const -> bool { return viewport_overflow_y_ != Overflow::Hidden && viewport_overflow_y_ != Overflow::Clip; }
     auto scroll_width() const -> Scalar { return scroll_extent_.x; }
     auto scroll_height() const -> Scalar { return scroll_extent_.y; }
     auto has_fixed() const -> bool { return has_fixed_; }
@@ -418,6 +427,7 @@ class Layout {
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
     using BorderPaint = dyn<rstd::Fn<void(const SolidBorder &)>>;
+    using BackdropPaint = dyn<rstd::Fn<void(const PaintedBackdrop &)>>;
     using ShadowPaint = dyn<rstd::Fn<void(const PaintedShadow &)>>;
     using SnapBackground = dyn<rstd::Fn<Rect(Rect)>>;
     enum class MaskOp { BeginLayer,
@@ -432,7 +442,8 @@ class Layout {
     };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
                Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {},
-               Option<ref<SnapBackground>> snap_background = {}, Option<ref<ShadowPaint>> shadows = {}) const;
+               Option<ref<SnapBackground>> snap_background = {}, Option<ref<ShadowPaint>> shadows = {},
+               Option<ref<BackdropPaint>> backdrops = {}) const;
 };
 
 // Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.
@@ -442,6 +453,7 @@ class ParagraphCache {
         Vec<String> strings;
         Vec<TextSpan> spans;
         Vec<Vec<Shadow>> shadows;
+        Vec<Vec<FontFeature>> font_features;
         Vec<InlineImage> images;
         Vec<LinkRange> links;
         Vec<InlineRange> inlines;
