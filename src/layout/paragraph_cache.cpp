@@ -106,12 +106,6 @@ void ParagraphCache::remember(NodeId owner, const TextRequest &request, const rs
     }
 }
 
-void ParagraphCache::keep(NodeId owner) {
-    if (auto entries = entries_.get_mut(owner))
-        for (auto &entry : **entries)
-            entry->used = true;
-}
-
 void ParagraphCache::finish() {
     entries_.retain([&](NodeId, Variants &entries) {
         for (auto i = entries.len(); i > usize();) {

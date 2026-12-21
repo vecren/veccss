@@ -94,6 +94,7 @@ struct TextRequest {
     bool primary_font_metrics {};
     slice<TextLineBand> line_bands;
     OverflowWrap overflow_wrap { OverflowWrap::Normal };
+    bool trailing_empty_line {};
 
     auto emergency_wrap() const -> bool {
         return overflow_wrap == OverflowWrap::Anywhere ||
@@ -320,9 +321,12 @@ class Layout {
         Option<rstd::sync::Arc<Shadow>> shadow;
         Scalar backdrop_sigma {};
         auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
+#if LITO_FEAT_INCREMENTAL_STYLE
         auto clone() const -> Draw;
+#endif
     };
     Size size_;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     struct PasswordMap {
         NodeId editor;
         Vec<usize> offsets;
@@ -330,6 +334,8 @@ class Layout {
         auto source_index(Index display) const -> Option<Index>;
     };
     Vec<PasswordMap> passwords_;
+    Option<usize> caret_draw_;
+#endif
     Vec<Draw> draws_;
     Vec<Box> boxes_;
     struct ClipNode {
@@ -378,10 +384,11 @@ class Layout {
     void index_bounds(usize first);
     Vec<LinkBox> links_;
     Vec<LinkOccurrence> link_occurrences_;
-    Option<usize> caret_draw_;
     auto collect_hits(Point point, Vec<NodeId> *all) const -> Option<NodeId>;
     friend class DocumentLayout;
+#if LITO_FEAT_INCREMENTAL_STYLE
     friend class TableCache;
+#endif
 
   public:
     auto is_scroll_container(NodeId id, const ComputedStyle &style) const -> bool {
@@ -413,9 +420,11 @@ class Layout {
     auto geometry(NodeId id) const -> Option<BoxGeometry>;
     auto hit_test(Point point) const -> Option<NodeId>;
     auto hit_test_all(Point point) const -> Vec<NodeId>;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     auto text_offset(NodeId id, Point point) const -> Option<Index>;
     auto text_range(NodeId id, Point point, bool word) const -> Option<TextRange>;
     auto caret() const -> Option<Rect>;
+#endif
     // Content box, visible clip and cumulative opacity in parent document coordinates.
     using FramePaint = dyn<rstd::Fn<void(NodeHandle, Rect, Rect, Scalar)>>;
     using BorderPaint = dyn<rstd::Fn<void(const SolidBorder &)>>;
@@ -461,7 +470,9 @@ class ParagraphCache {
     usize bytes_ {};
     auto lookup(NodeId, const TextRequest &) -> Option<rstd::sync::Arc<ParagraphLayout>>;
     void remember(NodeId, const TextRequest &, const rstd::sync::Arc<ParagraphLayout> &);
+#if LITO_FEAT_INCREMENTAL_STYLE
     void keep(NodeId);
+#endif
     void finish();
     friend class DocumentLayout;
 
@@ -483,20 +494,27 @@ struct LayoutOptions {
     Option<ref<ImageSizingQuery>> image_sizing;
     Option<ref<SvgSize>> svg_size;
     bool inline_boxes { true };
+    // Suppress editing geometry and popups even in a build with interactive controls.
+    bool static_controls {};
     Scalar viewport_height {};
     NodeId canvas_background { no_node };
     NodeId viewport_overflow { no_node };
     NodeId focus { no_node };
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     TextRange selection;
     NodeId open_select { no_node };
     NodeId highlighted_option { no_node };
+#endif
     Scalar scroll_y {};
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     Option<ref<str>> editing_text;
+#endif
     ParagraphCache *paragraphs {};
     slice<ScrollOffset> scroll_offsets {};
     Scalar scroll_x {};
 };
 
+#if LITO_FEAT_INCREMENTAL_STYLE
 // Retains local table cell fragments. Clear when fonts or the text backend change.
 class TableCache {
     struct Cell {
@@ -521,6 +539,7 @@ class TableCache {
     auto layout(const Document &document, const StyleCache &styles, Scalar width, ref<dyn<TextBackend>> text,
                 LayoutOptions options = {}) -> Result<Layout, Error>;
 };
+#endif
 
 auto layout(const Document &document, slice<ComputedStyle> styles, Scalar width, ref<dyn<TextBackend>> text,
             LayoutOptions options = {})

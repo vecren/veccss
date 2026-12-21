@@ -95,9 +95,6 @@ auto DocumentLayout::ordered_children(NodeId id, Vec<NodeId> &buffer) const -> s
 DocumentLayout::DocumentLayout(const Document &document, slice<ComputedStyle> styles, ref<dyn<TextBackend>> text, LayoutOptions options)
     : document_(document), styles_(styles), text_(text), options_(options) {}
 
-DocumentLayout::DocumentLayout(const Document &document, const StyleCache &styles, ref<dyn<TextBackend>> text, LayoutOptions options, TableCache &tables)
-    : document_(document), styles_(styles.styles()), text_(text), options_(options), tables_(&tables), style_cache_(&styles) {}
-
 auto DocumentLayout::run(Scalar width) -> Result<Layout, Error> {
     auto result = layout_document(width);
     if (options_.paragraphs) {
@@ -144,7 +141,12 @@ auto DocumentLayout::layout_document(Scalar width) -> Result<Layout, Error> {
         update_background({}, canvas_origin_.unwrap_or(BackgroundBoxes { area }), *canvas_background_, 0, Some(Rect(area)));
     }
     stack(width, viewport.unwrap_or(*height));
-    if (!document_.top_layer().is_empty() || options_.open_select != no_node) {
+    bool has_overlay = !document_.top_layer().is_empty();
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    const bool popup = !options_.static_controls && options_.open_select != no_node;
+    has_overlay |= popup;
+#endif
+    if (has_overlay) {
         // Overlay placement depends on both the scrolled anchor and the space left in the viewport.
         if (!result_.set_root_scroll({ options_.scroll_x, options_.scroll_y }))
             return Err(Error::InvalidInput);
@@ -188,10 +190,15 @@ auto DocumentLayout::layout_document(Scalar width) -> Result<Layout, Error> {
         return None<Layout::NodeBounds>();
     });
     result_.index_bounds({});
-    const auto before_controls = result_.boxes_.len();
-    if (auto placed = controls(width); !placed)
-        return Err(placed.unwrap_err());
-    result_.index_bounds(before_controls);
+    focus_outline();
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    if (popup) {
+        const auto before = result_.boxes_.len();
+        if (auto placed = select_popup(width); !placed)
+            return Err(placed.unwrap_err());
+        result_.index_bounds(before);
+    }
+#endif
     for (auto &box : result_.boxes_) {
         const auto &format = style(box.id);
         box.pointer_events = format.pointer_events && format.visibility == Visibility::Visible;

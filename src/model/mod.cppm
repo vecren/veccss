@@ -50,6 +50,7 @@ struct TextRange {
     auto operator==(const TextRange &) const -> bool = default;
 };
 
+#if LITO_FEAT_INTERACTIVE_CONTROLS
 struct TextControlSelection {
     Index start {}, end {};
     bool backward {};
@@ -58,6 +59,7 @@ struct TextControlSelection {
 };
 enum class ControlValueSource { Script,
                                 User };
+#endif
 
 enum class NodeKind { Document,
                       DocumentType,
@@ -172,17 +174,9 @@ struct Node {
     int list_start { 1 };
     Option<int> list_value;
     Index column_span { 1 }, row_span { 1 };
-    Option<String> control_value;
-    TextControlSelection text_selection;
-    Option<Box<String>> custom_validity;
-    Option<bool> control_checked;
-    bool dirty_checked {};
-    bool form_associated {};
     bool image_broken {};
     bool pending_script {};
     bool force_async {};
-    Option<NodeId> control_selection;
-    Option<bool> detached_selected;
     rstd::uint64_t generation {};
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
@@ -266,13 +260,35 @@ class Document {
     Vec<rstd::rc::Weak<NodeIterator::Position>> iterators_;
     usize prune_iterators_ { 32 };
     void before_removal(NodeId parent, NodeId child = no_node);
+    struct ControlState {
+        Option<NodeId> selected;
+        Option<bool> detached_selected;
+        Option<bool> checked;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+        bool dirty_checked {};
+        bool form_associated {};
+        Option<String> value;
+        TextControlSelection text_selection;
+        String custom_validity;
+#endif
+    };
+    // A clone can insert into the same table while borrowing the source state.
+    rstd::collections::HashMap<NodeId, Box<ControlState>> controls_;
+    auto control_state(NodeId id) const [[clang::lifetimebound]] -> const ControlState &;
+    auto edit_control(NodeId id) [[clang::lifetimebound]] -> ControlState &;
+    static auto normalized_lines(ref<str> value, bool multiline) -> String;
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
     static auto is_option(const Node &node) -> bool;
     void options_removed(NodeId parent, NodeId child);
     void attribute_changed(NodeId id, ref<str> name, ref<str> previous = ""_str);
+    auto in_datalist(NodeId id) const -> bool;
+    auto image_button(NodeId id) const -> bool;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     auto supports_selection_type(ref<str> type) const -> bool;
+    void update_control_input(NodeId id, ref<str> name, ref<str> previous);
+#endif
     void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
     void reconcile_inserted(NodeId id);
@@ -385,23 +401,14 @@ class Document {
     auto is_password(NodeId id) const -> bool;
     auto label_control(NodeId id) const -> NodeId;
     auto form_owner(NodeId id) const -> NodeId;
-    void set_form_associated(NodeId id, bool associated);
     auto form_controls(NodeId form) const -> Vec<NodeId>;
     auto form_elements(NodeId container) const -> Vec<NodeId>;
     auto submit_button(NodeId id) const -> bool;
     auto will_validate(NodeId id) const -> bool;
     auto value_missing(NodeId id) const -> bool;
     auto validity(NodeId id) const -> Option<bool>;
-    void set_custom_validity(NodeId id, ref<str> message);
-    struct FormEntry {
-        String name, value;
-        bool empty_file {};
-    };
-    auto form_entries(NodeId form, NodeId submitter = no_node) const -> Result<Vec<FormEntry>, Error>;
-    void reset_control(NodeId id);
     auto control_disabled(NodeId id) const -> bool;
     auto control_checked(NodeId id) const -> bool;
-    void set_control_checked(NodeId id, bool checked, bool dirty = true);
     auto radio_group(NodeId id) const -> Vec<NodeId>;
     auto radio_revision() const -> rstd::uint64_t { return radio_revision_; }
     auto option_select(NodeId option) const -> NodeId;
@@ -417,17 +424,32 @@ class Document {
     auto text_columns(NodeId id) const -> unsigned;
     auto text_rows(NodeId id) const -> unsigned;
     auto selected_option(NodeId id) const -> NodeId;
-    auto set_selected_option(NodeId id, NodeId option) -> bool;
     auto option_selected(NodeId option) const -> bool;
-    auto set_option_selected(NodeId option, bool selected) -> bool;
     auto option_label(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto option_text(NodeId option) const [[clang::lifetimebound]] -> ref<str>;
     auto control_value(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     auto control_text(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
+    void copy_control_state(NodeId target, const Document &source, NodeId id);
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    auto form_associated(NodeId id) const -> bool;
+    auto custom_validity(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
+    auto text_selection(NodeId id) const -> TextControlSelection;
+    void set_form_associated(NodeId id, bool associated);
+    void set_control_checked(NodeId id, bool checked, bool dirty = true);
+    auto set_selected_option(NodeId id, NodeId option) -> bool;
+    auto set_option_selected(NodeId option, bool selected) -> bool;
+    void set_custom_validity(NodeId id, ref<str> message);
+    struct FormEntry {
+        String name, value;
+        bool empty_file {};
+    };
+    auto form_entries(NodeId form, NodeId submitter = no_node) const -> Result<Vec<FormEntry>, Error>;
+    void reset_control(NodeId id);
     auto normalize_control_input(NodeId id, ref<str> value) const -> String;
     auto set_control_value(NodeId id, ref<str> value, ControlValueSource source = ControlValueSource::Script) -> bool;
     auto supports_text_selection(NodeId id) const -> bool;
     auto set_text_selection(NodeId id, TextRange range, bool backward = false) -> bool;
+#endif
     void set_hint(NodeId node, ref<str> css);
     void set_table_hints(NodeId table, TableHints hints);
     auto table_hint(NodeId id) const -> Option<ref<str>>;

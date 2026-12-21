@@ -57,10 +57,18 @@ void assign(Vec<Declaration> &output, ref<str> name, ref<str> value, bool import
 auto feature_condition(Tokenizer &cursor, unsigned depth, bool allow_declaration) -> Option<bool>;
 auto declarations(Tokenizer &cursor, bool in_rule) -> Vec<Declaration>;
 auto inline_declarations(ref<str> source) -> Vec<Declaration>;
+auto inline_properties(ref<str> text) -> Vec<Declaration>;
+
+#if LITO_FEAT_CSSOM
+auto put_property(Vec<Declaration> &entries, Declaration &&entry, bool replace) -> bool;
+auto property_declarations(ref<str> name, ref<str> value, bool important) -> Vec<Declaration>;
+auto grid_implicit_edge(const Declaration &edge) -> bool;
 auto serialize_declarations(slice<Declaration> entries) -> String;
+#endif
 
 } // namespace veccss::css
 
+#if LITO_FEAT_CSSOM
 namespace veccss {
 struct StyleDeclaration::State {
     String source;
@@ -68,8 +76,8 @@ struct StyleDeclaration::State {
 
     explicit State(ref<str> text);
     auto get(css::Property property) const -> const css::Declaration *;
-    auto put(css::Declaration entry, bool replace) -> bool;
     auto edit(ref<str> name, ref<str> value, bool important) -> bool;
     auto read(ref<str> name, String *value) const -> bool;
 };
 } // namespace veccss
+#endif

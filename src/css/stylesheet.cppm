@@ -2,6 +2,7 @@ module veccss:css.stylesheet;
 import :model;
 import :css;
 import :css.selector;
+import :css.tokenizer;
 import :css.declaration;
 import rstd;
 
@@ -10,7 +11,9 @@ using namespace rstd::prelude;
 namespace veccss::css {
 struct SelectorList {
     Vec<Selector> selectors;
+#if LITO_FEAT_CSSOM
     String text;
+#endif
 };
 
 struct Rule {
@@ -18,6 +21,10 @@ struct Rule {
     Vec<Declaration> declarations;
     MediaQuery query;
 };
+
+auto read_style_rule(Tokenizer &cursor, ref<str> prelude, MediaQuery query) -> Option<Rule>;
+
+#if LITO_FEAT_CSSOM
 struct SheetRule {
     StyleSheet::RuleType type;
     usize style_index {};
@@ -32,6 +39,7 @@ struct SheetRule {
         return edited ? **edited : rule.prelude;
     }
 };
+#endif
 
 } // namespace veccss::css
 
@@ -45,8 +53,26 @@ struct StyleSheet::State {
         Vec<FontFace> faces;
     };
     rstd::sync::Arc<Contents> contents;
+#if LITO_FEAT_CSSOM
     Vec<css::SheetRule> order;
+#endif
 
+    void for_each_rule(const auto &visit) const {
+#if LITO_FEAT_CSSOM
+        for (const auto &entry : order) {
+            for (usize i {}; i < entry.count; ++i) {
+                const auto &rule = entry.rule(contents->rules.as_slice(), i);
+                visit(rule, entry.prelude(rule));
+            }
+        }
+#else
+        for (const auto &rule : contents->rules)
+            visit(rule, rule.prelude);
+#endif
+    }
+
+#if LITO_FEAT_CSSOM && LITO_FEAT_INCREMENTAL_STYLE
     auto collect_insertions(const State &before, Vec<const css::Selector *> &added) const -> bool;
+#endif
 };
 } // namespace veccss

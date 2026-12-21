@@ -103,11 +103,15 @@ void DocumentLayout::stack(Scalar width, Scalar height) {
     draws.reserve(result_.draws_.len());
     boxes.reserve(result_.boxes_.len());
     links.reserve(result_.links_.len());
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     const auto caret = result_.caret_draw_;
+#endif
     auto append = [&](FragmentMark begin, FragmentMark end, bool fixed, Index sticky, Scalar opacity) {
         for (auto i = begin.draws; i < end.draws; ++i) {
+#if LITO_FEAT_INTERACTIVE_CONTROLS
             if (caret && *caret == i)
                 result_.caret_draw_ = Some(draws.len());
+#endif
             auto &draw = result_.draws_[i];
             if (draw.kind != Layout::Kind::Mask)
                 draw.opacity *= opacity;
@@ -366,8 +370,12 @@ void DocumentLayout::order_foreground(usize first, usize first_context) {
         ++first;
     if (first == draws.len())
         return;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
     const auto caret = result_.caret_draw_;
     const bool remap = first_context < contexts_.len() || (caret && *caret >= first);
+#else
+    const bool remap = first_context < contexts_.len();
+#endif
     Vec<usize> offsets;
     Vec<Layout::Draw> content;
     auto write = first;
@@ -385,8 +393,10 @@ void DocumentLayout::order_foreground(usize first, usize first_context) {
             if (index >= first)
                 index = write + offsets[index - first];
         };
+#if LITO_FEAT_INTERACTIVE_CONTROLS
         if (caret && *caret >= first)
             translate_index(*result_.caret_draw_);
+#endif
         for (auto i = first_context; i < contexts_.len(); ++i) {
             auto &context = contexts_[i];
             translate_index(context.begin.draws);

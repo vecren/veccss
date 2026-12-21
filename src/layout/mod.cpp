@@ -10,10 +10,6 @@ using rstd::cmp::min;
 namespace veccss {
 using namespace layout_detail;
 
-auto Layout::Draw::clone() const -> Draw {
-    return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma };
-}
-
 void Layout::ScrollPosition::apply(auto &position, Option<Rect> &rect, Point scroll) const {
     position.x = origin.x + scroll.x;
     position.y = origin.y + scroll.y;
@@ -275,43 +271,4 @@ auto Layout::hit_test_all(Point point) const -> Vec<NodeId> {
     return hits;
 }
 
-auto Layout::caret() const -> Option<Rect> {
-    if (caret_draw_)
-        return Some(Rect(draws_[*caret_draw_].bounds));
-    return None();
-}
-
-auto Layout::text_offset(NodeId id, Point point) const -> Option<Index> {
-    if (auto range = text_range(id, point, false))
-        return Some(Index(range->begin));
-    return None();
-}
-
-auto Layout::text_range(NodeId id, Point point, bool word) const -> Option<TextRange> {
-    if (id == no_node)
-        return None();
-    for (const auto &draw : draws_) {
-        if (draw.editor != id || !draw.paragraph || draw.scale == 0)
-            continue;
-        const auto &line = **draw.paragraph;
-        if (!line.hit)
-            return Some(TextRange {});
-        auto offset = line.hit(line, draw.transform().unmap(point));
-        if (!offset)
-            return None();
-        for (const auto &map : passwords_) {
-            if (map.editor != id)
-                continue;
-            auto source = map.source_index(*offset);
-            if (!source)
-                return None();
-            return Some(TextRange { *source, *source });
-        }
-        if (word && line.word)
-            if (auto range = line.word(line, *offset))
-                return range;
-        return Some(TextRange { *offset, *offset });
-    }
-    return None();
-}
 } // namespace veccss

@@ -7,8 +7,40 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
-namespace {
-auto normalized_lines(ref<str> value, bool multiline) -> String {
+auto Document::control_state(NodeId id) const -> const ControlState & {
+    static const ControlState empty;
+    if (controls_.is_empty())
+        return empty;
+    if (auto state = controls_.get(id))
+        return ***state;
+    return empty;
+}
+
+auto Document::edit_control(NodeId id) -> ControlState & {
+    if (auto state = controls_.get_mut(id))
+        return ***state;
+    auto state = Box<ControlState>::make();
+    auto &result = *state;
+    controls_.insert(NodeId(id), rstd::move(state));
+    return result;
+}
+
+void Document::copy_control_state(NodeId target, const Document &source, NodeId id) {
+    if (source.controls_.is_empty() || !contains(target))
+        return;
+    const auto &from = source.control_state(id);
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    if (from.value)
+        set_control_value(target, from.value->as_str());
+    if (from.checked)
+        set_control_checked(target, *from.checked, from.dirty_checked);
+#else
+    if (from.checked)
+        edit_control(target).checked = Some(bool(*from.checked));
+#endif
+}
+
+auto Document::normalized_lines(ref<str> value, bool multiline) -> String {
     String text;
     const auto bytes = value->as_bytes();
     usize start {};
@@ -27,6 +59,7 @@ auto normalized_lines(ref<str> value, bool multiline) -> String {
     return text;
 }
 
+namespace {
 auto progress_number(ref<str> value, Scalar fallback) -> Scalar {
     const auto text = value.trim_ascii();
     const auto bytes = text->as_bytes();
@@ -97,18 +130,6 @@ auto Document::is_password(NodeId id) const -> bool {
            names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "password"_str);
 }
 
-auto Document::supports_selection_type(ref<str> type) const -> bool {
-    for (auto excluded : { "hidden"_str, "email"_str, "date"_str, "month"_str, "week"_str, "time"_str, "datetime-local"_str, "number"_str, "range"_str, "color"_str, "checkbox"_str, "radio"_str, "file"_str, "submit"_str, "image"_str, "reset"_str, "button"_str })
-        if (names_equal(type, excluded))
-            return false;
-    return true;
-}
-
-auto Document::supports_text_selection(NodeId id) const -> bool {
-    return node(id).role == ContentRole::TextArea ||
-           (node(id).role == ContentRole::TextInput && supports_selection_type(unqualified_attribute(id, "type"_str).unwrap_or(""_str)));
-}
-
 auto Document::control_disabled(NodeId id) const -> bool {
     if (usize(id) >= nodes_.len())
         return false;
@@ -141,7 +162,7 @@ auto Document::control_disabled(NodeId id) const -> bool {
 }
 
 auto Document::control_checked(NodeId id) const -> bool {
-    const auto &current = node(id).control_checked;
+    const auto &current = control_state(id).checked;
     return current ? *current : unqualified_attribute(id, "checked"_str).is_some();
 }
 
@@ -159,19 +180,11 @@ void Document::update_text_controls(NodeId id) {
             text.push_str(node(child).text.as_str());
     auto &field = nodes_[usize(id)];
     field.text = normalized_lines(text.as_str(), true);
-    if (!field.control_value)
-        set_text_selection(id, field.text_selection.directed(), field.text_selection.backward);
-}
-
-void Document::reset_control(NodeId id) {
-    auto &item = nodes_[usize(id)];
-    item.control_value = None();
-    if (control_kind(id) == ControlKind::Text)
-        set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
-    item.control_checked = None();
-    item.dirty_checked = false;
-    item.control_selection = None();
-    reconcile_radio(id);
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    const auto &state = control_state(id);
+    if (!state.value)
+        set_text_selection(id, state.text_selection.directed(), state.text_selection.backward);
+#endif
 }
 
 auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
@@ -214,32 +227,27 @@ void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
         item.force_async = false;
     if (is_option(item) && names_equal(name, "selected"_str)) {
         if (const auto owner = option_select(id); owner != no_node) {
-            auto &selection = nodes_[usize(owner)].control_selection;
             if (attribute(id, "selected"_str) && !attribute(owner, "multiple"_str)) {
-                selection = Some(NodeId(id));
+                edit_control(owner).selected = Some(NodeId(id));
                 selection_changed_ = true;
-            } else if (selection && *selection == id) {
-                selection = None();
+            } else if (const auto &selection = control_state(owner).selected; selection && *selection == id) {
+                edit_control(owner).selected = None();
             }
         }
     }
     if (item.role != ContentRole::TextInput)
         return;
-    if (names_equal(name, "type"_str)) {
-        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
-        if (names_equal(type, "url"_str) && !names_equal(previous, type) && item.control_value)
-            item.control_value = Some(String::make(item.control_value->as_str().trim_ascii()));
-        if (!supports_selection_type(previous) && supports_selection_type(type))
-            item.text_selection = {};
-        else
-            set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
-    } else if (names_equal(name, "value"_str) && !item.control_value) {
-        set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
-    }
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    update_control_input(id, name, previous);
+#endif
     if (names_equal(name, "checked"_str)) {
-        if (item.dirty_checked)
+        const auto &state = control_state(id);
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+        if (state.dirty_checked)
             return;
-        item.control_checked = None();
+#endif
+        if (state.checked)
+            edit_control(id).checked = None();
     } else if (!names_equal(name, "name"_str) && !names_equal(name, "type"_str) && !names_equal(name, "form"_str)) {
         return;
     }
@@ -252,7 +260,7 @@ void Document::reconcile_radio(NodeId id) {
     ++radio_revision_;
     for (auto peer : radio_group(id))
         if (peer != id && control_checked(peer))
-            nodes_[usize(peer)].control_checked = Some(false);
+            edit_control(peer).checked = Some(false);
 }
 
 void Document::options_removed(NodeId parent, NodeId child) {
@@ -261,9 +269,9 @@ void Document::options_removed(NodeId parent, NodeId child) {
     const auto owner = containing_select(parent);
     if (owner == no_node)
         return;
-    auto &current = nodes_[usize(owner)].control_selection;
-    if (!current)
+    if (!control_state(owner).selected)
         return;
+    auto &current = edit_control(owner).selected;
     if (*current != no_node) {
         if (host_including_contains(child, *current))
             current = None();
@@ -289,23 +297,15 @@ void Document::reconcile_inserted(NodeId id) {
         const auto owner = option_select(*item);
         if (owner == no_node || owner == id || host_including_contains(id, owner))
             continue;
-        auto &current = nodes_[usize(owner)].control_selection;
-        if (auto selected = nodes_[usize(*item)].detached_selected.take()) {
-            if (*selected)
-                current = Some(NodeId(*item));
+        if (control_state(*item).detached_selected) {
+            if (edit_control(*item).detached_selected.take().unwrap())
+                edit_control(owner).selected = Some(NodeId(*item));
             continue;
         }
+        const auto &current = control_state(owner).selected;
         if (current && (*current == no_node || attribute(*item, "selected"_str)))
-            current = None();
+            edit_control(owner).selected = None();
     }
-}
-
-void Document::set_control_checked(NodeId id, bool checked, bool dirty) {
-    auto &item = nodes_[usize(id)];
-    item.control_checked = Some(bool(checked));
-    item.dirty_checked = dirty;
-    if (checked)
-        reconcile_radio(id);
 }
 
 auto Document::containing_select(NodeId id) const -> NodeId {
@@ -398,7 +398,7 @@ auto Document::select_options(NodeId id) const -> Vec<NodeId> {
 auto Document::selected_option(NodeId id) const -> NodeId {
     if (control_kind(id) != ControlKind::Select)
         return no_node;
-    const auto &current = node(id).control_selection;
+    const auto &current = control_state(id).selected;
     if (current && (*current == no_node || option_select(*current) == id))
         return *current;
     auto selected = no_node;
@@ -416,47 +416,18 @@ auto Document::selected_option(NodeId id) const -> NodeId {
     return (selected != no_node || multiple || select_size(id) > 1) ? selected : first;
 }
 
-auto Document::set_selected_option(NodeId id, NodeId option) -> bool {
-    if (control_kind(id) != ControlKind::Select || (option != no_node && option_select(option) != id))
-        return false;
-    selection_changed_ = true;
-    nodes_[usize(id)].control_selection = Some(NodeId(option));
-    return true;
-}
-
 auto Document::option_selected(NodeId option) const -> bool {
     if (!contains(option) || !is_option(node(option)))
         return false;
     const auto owner = option_select(option);
     if (owner != no_node) {
-        if (!node(owner).control_selection && unqualified_attribute(owner, "multiple"_str))
+        if (!control_state(owner).selected && unqualified_attribute(owner, "multiple"_str))
             return unqualified_attribute(option, "selected"_str).is_some();
         return selected_option(owner) == option;
     }
-    if (const auto &selected = node(option).detached_selected)
+    if (const auto &selected = control_state(option).detached_selected)
         return *selected;
     return attribute(option, "selected"_str).is_some();
-}
-
-auto Document::set_option_selected(NodeId option, bool selected) -> bool {
-    if (!contains(option) || !is_option(node(option)))
-        return false;
-    const auto owner = option_select(option);
-    if (owner == no_node) {
-        nodes_[usize(option)].detached_selected = Some(bool(selected));
-        selection_changed_ = true;
-        return true;
-    }
-    if ((selected_option(owner) == option) == selected)
-        return true;
-    if (selected)
-        return set_selected_option(owner, option);
-    // Deselecting an option runs the select reset algorithm. selectedIndex = -1 does not.
-    if (!attribute(owner, "multiple"_str) && select_size(owner) <= 1)
-        for (auto item : select_options(owner))
-            if (!control_disabled(item))
-                return set_selected_option(owner, item);
-    return set_selected_option(owner, no_node);
 }
 
 auto Document::option_text(NodeId option) const -> ref<str> {
@@ -509,8 +480,10 @@ auto Document::control_value(NodeId id) const -> ref<str> {
         const auto option = selected_option(id);
         return option == no_node ? ""_str : control_value(option);
     }
-    if (target.control_value)
-        return target.control_value->as_str();
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    if (const auto &value = control_state(id).value)
+        return value->as_str();
+#endif
     if (target.role == ContentRole::TextArea)
         return target.text.as_str();
     if (auto value = unqualified_attribute(id, "value"_str)) {
@@ -536,54 +509,4 @@ auto Document::control_text(NodeId id) const -> ref<str> {
     return value->is_empty() ? attribute(id, "placeholder"_str).unwrap_or(""_str) : value;
 }
 
-auto Document::normalize_control_input(NodeId id, ref<str> value) const -> String {
-    return control_kind(id) == ControlKind::Text ? normalized_lines(value, node(id).role == ContentRole::TextArea)
-                                                 : String::make(value);
-}
-
-auto Document::set_control_value(NodeId id, ref<str> value, ControlValueSource source) -> bool {
-    if (node(id).role == ContentRole::Select) {
-        const auto previous = selected_option(id);
-        for (auto option : select_options(id)) {
-            if (control_value(option) == value) {
-                set_selected_option(id, option);
-                return previous != option;
-            }
-        }
-        set_selected_option(id, no_node);
-        return previous != no_node;
-    }
-    if (source == ControlValueSource::Script && node(id).role == ContentRole::TextInput &&
-        names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "url"_str))
-        value = value.trim_ascii();
-    auto next = normalize_control_input(id, value);
-    const bool changed = next.as_str() != control_value(id);
-    auto &field = nodes_[usize(id)];
-    if (changed && control_kind(id) == ControlKind::Text) {
-        const auto end = unsigned(next.len().to_primitive());
-        field.text_selection = { end, end };
-    }
-    field.control_value = Some(rstd::move(next));
-    return changed;
-}
-
-auto Document::set_text_selection(NodeId id, TextRange range, bool backward) -> bool {
-    if (control_kind(id) != ControlKind::Text)
-        return false;
-    const auto value = control_value(id);
-    auto clamp = [&](unsigned at) {
-        auto pos = rstd::cmp::min(usize(at), value->len());
-        while (!value->is_char_boundary(pos))
-            --pos;
-        return unsigned(pos.to_primitive());
-    };
-    auto &selection = nodes_[usize(id)].text_selection;
-    const auto start = clamp(rstd::cmp::min(range.begin, range.end));
-    const auto end = clamp(rstd::cmp::max(range.begin, range.end));
-    const TextControlSelection next { start, end, backward || range.begin > range.end };
-    if (selection == next)
-        return false;
-    selection = next;
-    return true;
-}
 } // namespace veccss

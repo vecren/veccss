@@ -12,6 +12,12 @@ using namespace rstd::literals;
 namespace veccss::layout_detail {
 inline constexpr Index max_depth = 256;
 
+inline constexpr auto password_mark = "\u2022"_str;
+inline constexpr auto mark_bytes = Index(password_mark->len().to_primitive());
+
+inline constexpr Color control_accent { 33, 103, 196, 255 };
+inline constexpr Color disabled_text_color { 128, 128, 128, 255 };
+
 struct GridLayout;
 
 struct FloatContext {
@@ -163,8 +169,10 @@ class DocumentLayout {
     slice<ComputedStyle> styles_;
     ref<dyn<TextBackend>> text_;
     LayoutOptions options_;
+#if LITO_FEAT_INCREMENTAL_STYLE
     TableCache *tables_ {};
     const StyleCache *style_cache_ {};
+#endif
     const ComputedStyle *canvas_background_ {};
 
     struct BackgroundBoxes {
@@ -293,10 +301,17 @@ class DocumentLayout {
 
     auto control_metrics(NodeId id, bool measure_width, bool prepare = false) -> Result<ControlMetrics, Error>;
     auto shape_control_line(TextRequest request, NodeId editor = no_node) -> Result<ControlLine, Error>;
-    void draw_control_line(ControlLine text, Point origin, Scalar width, Scalar extent, Scalar line_height);
+    void draw_control_line(ControlLine text, Rect area, Scalar line_height);
     auto prepare_control_text(NodeId id, Option<Scalar> width) -> Result<ControlLine, Error>;
     auto control(NodeId id, Point origin, Scalar width, Scalar extent, ControlMetrics &metrics) -> Result<Scalar, Error>;
-    auto controls(Scalar width) -> Result<empty, Error>;
+    void emit_control_line(ControlLine &&text, Rect area, Scalar top, Scalar scroll);
+    void focus_outline();
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    void prepare_editor(NodeId id, TextRequest &request, bool &placeholder) const;
+    void map_password(NodeId id, TextRequest &request, Vec<usize> offsets);
+    void draw_focused_control(ControlLine &&text, Rect area, Scalar line_height, bool multiline, Scalar top, Scalar scroll);
+    auto select_popup(Scalar width) -> Result<empty, Error>;
+#endif
 
     auto block(NodeId id, Point origin, Scalar width, Link link, Index depth, int list_number = 1,
                Placement placement = {}, BlockFlow *deferred = nullptr) -> Result<Scalar, Error>;
@@ -365,6 +380,12 @@ class DocumentLayout {
     rstd::collections::HashMap<NodeId, TableGrid> nested_tables_;
     auto measure_cell(TableGrid::Cell &part, Scalar width, Option<Scalar> height, Link link, Index depth, const BoxEdges *shared)
         -> Result<Scalar, Error>;
+    auto layout_cell(TableGrid::Cell &part, Scalar width, Option<Scalar> height, Link link, Index depth, const BoxEdges *shared)
+        -> Result<Scalar, Error>;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    auto cached_cell(TableGrid::Cell &part, Scalar width, Option<Scalar> height, Index depth, const BoxEdges *shared,
+                     rstd::uint64_t revision) -> Result<Scalar, Error>;
+#endif
     auto table_grid(NodeId id, Index depth) -> Result<TableGrid, Error>;
     auto measure_columns(TableGrid &grid, Index depth) -> Result<empty, Error>;
     void collapse_borders(NodeId id, TableGrid &grid);
@@ -380,7 +401,9 @@ class DocumentLayout {
 
   public:
     DocumentLayout(const Document &document, slice<ComputedStyle> styles, ref<dyn<TextBackend>> text, LayoutOptions options);
+#if LITO_FEAT_INCREMENTAL_STYLE
     DocumentLayout(const Document &document, const StyleCache &styles, ref<dyn<TextBackend>> text, LayoutOptions options, TableCache &tables);
+#endif
     auto run(Scalar width) -> Result<Layout, Error>;
 };
 } // namespace veccss

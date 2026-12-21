@@ -93,6 +93,7 @@ struct RelativeMatch {
     NodeId anchor, shadow;
     bool result;
 };
+#if LITO_FEAT_INCREMENTAL_STYLE
 struct RelativeAnchors {
     struct Test {
         const Selector *selector;
@@ -110,8 +111,11 @@ struct RelativeAnchors {
     void observe(NodeId id, const Selector &selector, NodeId shadow, bool result, bool exhausted);
     auto changed(const Document &document, NodeId id, bool sibling, rstd::uint64_t revision) -> bool;
 };
+#endif
 struct RelativeMatches {
-    RelativeAnchors &anchors;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    RelativeAnchors *anchors {};
+#endif
     rstd::collections::HashMap<const Selector *, RelativeMatch> cache;
 };
 
@@ -119,7 +123,9 @@ auto parse_selector_list(ref<str> source) -> Vec<Selector>;
 auto supports_selector(Tokenizer &cursor) -> bool;
 auto matches_subject(const Selector &selector, const Document &doc, NodeId id, NodeId shadow,
                      RelativeMatches &relative) -> bool;
+#if LITO_FEAT_INCREMENTAL_STYLE
 auto could_match_anchor(const Compound &anchor, const Document &document, NodeId id) -> bool;
+#endif
 auto edge_child(const Document &doc, NodeId parent, bool last) -> NodeId;
 auto focus_parent(const Document &doc, NodeId id, bool within) -> NodeId;
 

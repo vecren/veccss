@@ -143,10 +143,7 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             target.set_attribute_ns(result, attr.namespace_uri(), attr.name.as_str(), attr.value.as_str());
         if (source.node(id).pending_script)
             target.set_pending_script(result, true);
-        if (const auto &value = source.node(id).control_value)
-            target.set_control_value(result, value->as_str());
-        if (const auto &checked = source.node(id).control_checked)
-            target.set_control_checked(result, *checked, source.node(id).dirty_checked);
+        target.copy_control_state(result, source, id);
         update_element(target, result);
         return result;
     };

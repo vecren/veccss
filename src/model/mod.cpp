@@ -27,6 +27,7 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         while (auto item = cursor.next())
             free_.push(NodeId(*item));
         for (auto i = start; i < free_.len(); ++i) {
+            controls_.remove(free_[i]);
             option_texts_.remove(free_[i]);
             if (slots_.remove(free_[i]))
                 slots_dirty_ = true;
@@ -43,9 +44,11 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         shadow_roots_.retain([&](NodeId id) {
             return contains(id);
         });
-        for (auto &item : nodes_)
-            if (item.control_selection && *item.control_selection != no_node && !contains(*item.control_selection))
-                item.control_selection = None();
+        for (auto state : controls_.values_mut()) {
+            auto &selected = (*state)->selected;
+            if (selected && *selected != no_node && !contains(*selected))
+                selected = None();
+        }
     }
     return free_.len() - before;
 }
@@ -434,7 +437,7 @@ auto Document::move_before(NodeId parent, NodeId child, NodeId reference) -> Res
             const auto &element = node(*item);
             if (is_option(element) && option_select(*item) == old_owner) {
                 const bool selected = old_owner == no_node ? option_selected(*item) : *item == old_choice;
-                nodes_[usize(*item)].detached_selected = Some(bool(selected));
+                edit_control(*item).detached_selected = Some(bool(selected));
                 moving_options = true;
                 selection_changed_ = true;
             }
@@ -444,10 +447,10 @@ auto Document::move_before(NodeId parent, NodeId child, NodeId reference) -> Res
     }
     // An implicit first option stays selected when an unselected option moves before it.
     if (moving_options && new_choice != no_node)
-        nodes_[usize(new_owner)].control_selection = Some(NodeId(new_choice));
+        edit_control(new_owner).selected = Some(NodeId(new_choice));
     reparent(parent, child, reference, true);
-    if (old_choice != no_node && option_select(old_choice) != old_owner)
-        nodes_[usize(old_owner)].control_selection = None();
+    if (old_choice != no_node && option_select(old_choice) != old_owner && control_state(old_owner).selected)
+        edit_control(old_owner).selected = None();
     Vec<NodeId> updates;
     if (has_selected_content_) {
         if (moving_options && old_owner != no_node && selected_option(old_owner) != old_choice)

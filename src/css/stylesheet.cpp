@@ -242,6 +242,8 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
     return Some(rstd::move(face));
 }
 
+} // namespace
+
 auto read_style_rule(Tokenizer &cursor, ref<str> prelude, MediaQuery query) -> Option<Rule> {
     auto selectors = parse_selector_list(prelude);
     if (selectors.is_empty()) {
@@ -249,11 +251,29 @@ auto read_style_rule(Tokenizer &cursor, ref<str> prelude, MediaQuery query) -> O
         cursor.take('}');
         return None();
     }
-    return Some(Rule { { rstd::move(selectors), String::make(trim(prelude)) }, declarations(cursor, true), query });
+    SelectorList list { rstd::move(selectors) };
+#if LITO_FEAT_CSSOM
+    list.text = String::make(trim(prelude));
+#endif
+    return Some(Rule { rstd::move(list), declarations(cursor, true), query });
 }
 
+namespace {
+struct RuleOrder {
+#if LITO_FEAT_CSSOM
+    Vec<SheetRule> entries;
+
+    void add(unsigned depth, RuleType type, usize first = {}, usize count = {}) {
+        if (!depth)
+            entries.push({ type, first, count });
+    }
+#else
+    constexpr void add(unsigned, RuleType, usize = {}, usize = {}) {}
+#endif
+};
+
 void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQuery query, unsigned depth,
-                Vec<SheetRule> *order = nullptr, Vec<String> *imports = nullptr) {
+                RuleOrder &order, Vec<String> *imports = nullptr) {
     Tokenizer cursor { source };
     while (cursor.skip_space(), !cursor.end()) {
         const auto prelude = cursor.read_components("{;}"_str);
@@ -262,8 +282,8 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
                 const auto before = imports->len();
                 if (cursor.peek() == '}' || !read_import(*imports, prelude))
                     imports = nullptr;
-                else if (order && imports->len() != before)
-                    order->push({ StyleSheet::RuleType::Import });
+                else if (imports->len() != before)
+                    order.add(depth, RuleType::Import);
             }
             cursor.advance();
             continue;
@@ -279,41 +299,37 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
             if (depth < 16 && name && same_keyword(name->as_str(), "media"_str)) {
                 if (auto nested = media_conditions(condition, query)) {
                     const auto first = rules.len();
-                    read_rules(rules, faces, content, *nested, depth + 1);
-                    if (order)
-                        order->push({ StyleSheet::RuleType::Media, first, rules.len() - first });
+                    read_rules(rules, faces, content, *nested, depth + 1, order);
+                    order.add(depth, RuleType::Media, first, rules.len() - first);
                 }
             } else if (depth < 16 && name && same_keyword(name->as_str(), "supports"_str)) {
                 if (auto supported = feature_condition(condition, 0, false)) {
                     const auto first = rules.len();
                     if (*supported)
-                        read_rules(rules, faces, content, query, depth + 1);
-                    if (order)
-                        order->push({ StyleSheet::RuleType::Supports, first, rules.len() - first });
+                        read_rules(rules, faces, content, query, depth + 1, order);
+                    order.add(depth, RuleType::Supports, first, rules.len() - first);
                 }
             } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
                 condition.skip_space();
                 if (condition.end())
                     if (auto face = read_font_face(content, query)) {
-                        if (order)
-                            order->push({ StyleSheet::RuleType::FontFace });
+                        order.add(depth, RuleType::FontFace);
                         faces.push(face.unwrap());
                     }
             }
             continue;
         }
         if (auto rule = read_style_rule(cursor, prelude, query)) {
-            if (order)
-                order->push({ StyleSheet::RuleType::Style, rules.len(), usize(1) });
+            order.add(depth, RuleType::Style, rules.len(), usize(1));
             rules.push(rstd::move(rule).unwrap());
         }
     }
 }
 
-auto parse_rules(ref<str> source, Vec<String> &imports, Vec<FontFace> &faces, Vec<SheetRule> &order) -> Vec<Rule> {
+auto parse_rules(ref<str> source, Vec<String> &imports, Vec<FontFace> &faces, RuleOrder &order) -> Vec<Rule> {
     const auto normalized = css::without_comments(source);
     Vec<Rule> rules;
-    read_rules(rules, faces, normalized ? normalized->as_str() : source, {}, 0, &order, &imports);
+    read_rules(rules, faces, normalized ? normalized->as_str() : source, {}, 0, order, &imports);
     return rules;
 }
 
@@ -344,31 +360,6 @@ auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) c
     return Some((italic == slanted ? 0u : 3000u) + order * 1000 + diff);
 }
 
-auto StyleSheet::State::collect_insertions(const State &before, Vec<const Selector *> &added) const -> bool {
-    if (!rstd::sync::Arc<Contents>::ptr_eq(contents, before.contents) || order.len() < before.order.len())
-        return false;
-    const auto same = [](const auto &a, const auto &b) {
-        return a && b ? &**a == &**b : !a && !b;
-    };
-    // CSSOM keeps existing rules in order, including when inserting between them.
-    usize previous {};
-    for (const auto &entry : order) {
-        if (previous < before.order.len()) {
-            const auto &old = before.order[previous];
-            if (entry.type == old.type && entry.style_index == old.style_index && entry.count == old.count &&
-                same(entry.inserted, old.inserted) && same(entry.edited, old.edited)) {
-                ++previous;
-                continue;
-            }
-        }
-        if (!entry.inserted)
-            return false;
-        for (const auto &selector : entry.prelude(**entry.inserted).selectors)
-            added.push(&selector);
-    }
-    return previous == before.order.len();
-}
-
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}
 StyleSheet::~StyleSheet() = default;
 StyleSheet::StyleSheet(StyleSheet &&) noexcept = default;
@@ -376,79 +367,6 @@ auto StyleSheet::operator=(StyleSheet &&) noexcept -> StyleSheet & = default;
 auto StyleSheet::source() const -> const Source & { return state_->contents->source; }
 auto StyleSheet::imports() const -> slice<String> { return state_->contents->imports.as_slice(); }
 auto StyleSheet::font_faces() const -> slice<FontFace> { return state_->contents->faces.as_slice(); }
-auto StyleSheet::rule_count() const -> usize { return state_->order.len(); }
-auto StyleSheet::rule_type(usize index) const -> Option<RuleType> {
-    if (index >= rule_count())
-        return None();
-    return Some(RuleType(state_->order[index].type));
-}
-auto StyleSheet::selector_text(usize index) const -> Option<ref<str>> {
-    if (index >= rule_count() || state_->order[index].type != RuleType::Style)
-        return None();
-    const auto &entry = state_->order[index];
-    return Some(entry.prelude(entry.rule(state_->contents->rules.as_slice())).text.as_str());
-}
-
-void StyleSheet::detach_rules() {
-    // The index retains selector and declaration pointers until the next style update.
-    if (state_.get_mut())
-        return;
-    State next { state_->contents.clone() };
-    next.order.reserve(rule_count());
-    for (const auto &entry : state_->order)
-        next.order.push({ entry.type, entry.style_index, entry.count, entry.inserted.clone(), entry.edited.clone() });
-    state_ = rstd::sync::Arc<State>::make(rstd::move(next));
-}
-
-auto StyleSheet::insert_rule(usize index, ref<str> text) -> Result<empty, RuleError> {
-    if (index > rule_count())
-        return Err(RuleError::Index);
-    const auto normalized = css::without_comments(text);
-    Tokenizer cursor { normalized ? normalized->as_str() : text };
-    cursor.skip_space();
-    if (cursor.peek() == '@')
-        return Err(RuleError::Unsupported);
-    const auto prelude = cursor.read_components("{;}"_str);
-    if (!cursor.take('{'))
-        return Err(RuleError::Syntax);
-    auto rule = read_style_rule(cursor, prelude, {});
-    cursor.skip_space();
-    if (!rule || !cursor.end())
-        return Err(RuleError::Syntax);
-    if (index < rule_count() && state_->order[index].type == RuleType::Import)
-        return Err(RuleError::Hierarchy);
-    detach_rules();
-    state_.get_mut().unwrap()->order.insert(index, { RuleType::Style, {}, usize(1), Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
-    return Ok(empty {});
-}
-
-auto StyleSheet::delete_rule(usize index) -> Result<empty, RuleError> {
-    if (index >= rule_count())
-        return Err(RuleError::Index);
-    if (state_->order[index].type != RuleType::Style)
-        return Err(RuleError::Unsupported);
-    detach_rules();
-    (void)state_.get_mut().unwrap()->order.remove(index);
-    return Ok(empty {});
-}
-
-auto StyleSheet::set_selector_text(usize index, ref<str> selector) -> bool {
-    const auto previous = selector_text(index);
-    if (!previous)
-        return false;
-    const auto normalized = css::without_comments(selector);
-    const auto text = trim(normalized ? normalized->as_str() : selector);
-    if (text == *previous)
-        return false;
-    auto parsed = parse_selector_list(text);
-    if (parsed.is_empty())
-        return false;
-    auto entry = rstd::sync::Arc<SelectorList>::make(SelectorList { rstd::move(parsed), String::make(text) });
-    detach_rules();
-    state_.get_mut().unwrap()->order[index].edited = Some(rstd::move(entry));
-    return true;
-}
-
 auto StyleSheet::shares_contents(const StyleSheet &other) const -> bool {
     return rstd::sync::Arc<State::Contents>::ptr_eq(state_->contents, other.state_->contents);
 }
@@ -463,7 +381,7 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
     -> Result<StyleSheet, Error> {
     Vec<String> imports;
     Vec<FontFace> faces;
-    Vec<SheetRule> order;
+    RuleOrder order;
     auto rules = parse_rules(css, imports, faces, order);
     if (resolve_url) {
         auto resolve = *resolve_url;
@@ -494,23 +412,11 @@ auto StyleSheet::parse(ref<str> css, StyleOrigin origin, Option<ref<ResolveUrl>>
         rstd::move(rules),
         rstd::move(imports),
         rstd::move(faces) });
-    return Ok(StyleSheet(rstd::sync::Arc<State>::make(State { rstd::move(contents), rstd::move(order) })));
-}
-
-auto StyleSheet::style_rule_text(usize index) const -> String {
-    auto selector = selector_text(index);
-    if (!selector)
-        return {};
-    const auto &rule = state_->order[index].rule(state_->contents->rules.as_slice());
-    const auto body = serialize_declarations(rule.declarations.as_slice());
-    auto result = String::make(*selector);
-    result.push_str(" { "_str);
-    if (!body.is_empty()) {
-        result.push_str(body.as_str());
-        result.push_ascii(' ');
-    }
-    result.push_ascii('}');
-    return result;
+    State state { rstd::move(contents) };
+#if LITO_FEAT_CSSOM
+    state.order = rstd::move(order.entries);
+#endif
+    return Ok(StyleSheet(rstd::sync::Arc<State>::make(rstd::move(state))));
 }
 
 } // namespace veccss

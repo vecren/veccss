@@ -6,30 +6,18 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
-void Document::set_form_associated(NodeId id, bool associated) {
-    nodes_[usize(id)].form_associated = associated;
-    hover_path_.clear();
-}
-
 namespace {
-auto listed_control(const Node &node) -> bool {
+auto listed_control(const Document &tree, NodeId id) -> bool {
+    const auto &node = tree.node(id);
     if (!node.is_html())
         return false;
     const auto name = node.name.as_str();
-    return node.form_associated || name == "button"_str || name == "fieldset"_str || name == "input"_str || name == "object"_str ||
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    if (tree.form_associated(id))
+        return true;
+#endif
+    return name == "button"_str || name == "fieldset"_str || name == "input"_str || name == "object"_str ||
            name == "output"_str || name == "select"_str || name == "textarea"_str;
-}
-
-auto in_datalist(const Document &tree, NodeId id) -> bool {
-    for (auto p = tree.node(id).parent; p != no_node; p = tree.node(p).parent)
-        if (tree.node(p).is_html() && tree.node(p).name.as_str() == "datalist"_str)
-            return true;
-    return false;
-}
-
-auto image_button(const Document &tree, NodeId id) -> bool {
-    return tree.node(id).role == ContentRole::TextInput &&
-           tree.names_equal(tree.unqualified_attribute(id, "type"_str).unwrap_or(""_str), "image"_str);
 }
 
 auto form_by_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
@@ -38,7 +26,7 @@ auto form_by_id(const Document &tree, NodeId root, ref<str> name) -> NodeId {
 }
 
 auto resolve_form(const Document &tree, NodeId id, const auto &lookup) -> NodeId {
-    if (!tree.contains(id) || !listed_control(tree.node(id)))
+    if (!tree.contains(id) || !listed_control(tree, id))
         return no_node;
     if (auto form = tree.unqualified_attribute(id, "form"_str);
         form && tree.node(tree.tree_root(id, true)).kind == NodeKind::Document)
@@ -50,6 +38,18 @@ auto resolve_form(const Document &tree, NodeId id, const auto &lookup) -> NodeId
 }
 } // namespace
 
+auto Document::in_datalist(NodeId id) const -> bool {
+    for (auto p = node(id).parent; p != no_node; p = node(p).parent)
+        if (node(p).is_html() && node(p).name.as_str() == "datalist"_str)
+            return true;
+    return false;
+}
+
+auto Document::image_button(NodeId id) const -> bool {
+    return node(id).role == ContentRole::TextInput &&
+           names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "image"_str);
+}
+
 auto Document::label_control(NodeId id) const -> NodeId {
     if (!contains(id) || !node(id).is_html() || node(id).name.as_str() != "label"_str)
         return no_node;
@@ -58,7 +58,11 @@ auto Document::label_control(NodeId id) const -> NodeId {
             return false;
         const auto kind = control_kind(candidate);
         const auto name = node(candidate).name.as_str();
-        return (kind != ControlKind::None && kind != ControlKind::Hidden) || node(candidate).form_associated ||
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+        if (form_associated(candidate))
+            return true;
+#endif
+        return (kind != ControlKind::None && kind != ControlKind::Hidden) ||
                name == "meter"_str || name == "output"_str || name == "progress"_str;
     };
     if (auto name = unqualified_attribute(id, "for"_str)) {
@@ -107,11 +111,11 @@ auto Document::form_elements(NodeId container) const -> Vec<NodeId> {
         auto cursor = subtree(container);
         cursor.next();
         while (auto id = cursor.next())
-            if (listed_control(node(*id)))
+            if (listed_control(*this, *id))
                 result.push(NodeId(*id));
     } else {
         for (auto id : form_controls(container))
-            if (!image_button(*this, id))
+            if (!image_button(id))
                 result.push(NodeId(id));
     }
     return result;
@@ -128,7 +132,7 @@ auto Document::submit_button(NodeId id) const -> bool {
 
 auto Document::will_validate(NodeId id) const -> bool {
     const auto kind = control_kind(id);
-    if (kind == ControlKind::None || kind == ControlKind::Hidden || control_disabled(id) || in_datalist(*this, id))
+    if (kind == ControlKind::None || kind == ControlKind::Hidden || control_disabled(id) || in_datalist(id))
         return false;
     if (kind == ControlKind::Button)
         return submit_button(id);
@@ -168,92 +172,24 @@ auto Document::value_missing(NodeId id) const -> bool {
 auto Document::validity(NodeId id) const -> Option<bool> {
     if (!contains(id) || !node(id).is_html())
         return None();
+    auto invalid = [&](NodeId item) {
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+        if (!custom_validity(item)->is_empty())
+            return true;
+#endif
+        return value_missing(item);
+    };
     const auto name = node(id).name.as_str();
     if (name == "form"_str || name == "fieldset"_str) {
         const auto controls = name == "form"_str ? form_controls(id) : form_elements(id);
         for (auto child : controls)
-            if (will_validate(child) && (node(child).custom_validity || value_missing(child)))
+            if (will_validate(child) && invalid(child))
                 return Some(false);
         return Some(true);
     }
     if (!will_validate(id))
         return None();
-    return Some(!node(id).custom_validity && !value_missing(id));
+    return Some(!invalid(id));
 }
 
-void Document::set_custom_validity(NodeId id, ref<str> message) {
-    auto &text = nodes_[usize(id)].custom_validity;
-    if (message->is_empty())
-        text = None();
-    else
-        text = Some(Box<String>::make(String::make(message)));
-}
-
-auto Document::form_entries(NodeId form, NodeId submitter) const -> Result<Vec<FormEntry>, Error> {
-    if (submitter != no_node && (!submit_button(submitter) || form_owner(submitter) != form))
-        return Err(Error::InvalidInput);
-    Vec<FormEntry> entries;
-    usize bytes {};
-    auto append = [&](ref<str> key, ref<str> value, bool file = false) {
-        bytes += key->len() + value->len();
-        if (bytes > usize(16 * 1024 * 1024))
-            return false;
-        entries.push({ String::make(key), String::make(value), file });
-        return true;
-    };
-    for (auto id : form_controls(form)) {
-        const auto kind = control_kind(id);
-        if (kind == ControlKind::None || control_disabled(id) || in_datalist(*this, id) ||
-            (kind == ControlKind::Button && id != submitter) ||
-            ((kind == ControlKind::Radio || kind == ControlKind::Checkbox) && !control_checked(id)))
-            continue;
-        const auto name = unqualified_attribute(id, "name"_str).unwrap_or(""_str);
-        if (image_button(*this, id)) {
-            for (auto axis : { "x"_str, "y"_str }) {
-                auto key = String::make(name);
-                if (!key.is_empty())
-                    key.push_ascii('.');
-                key.push_str(axis);
-                if (!append(key.as_str(), "0"_str))
-                    return Err(Error::Limit);
-            }
-            continue;
-        }
-        if (name->is_empty())
-            continue;
-        if (kind == ControlKind::Select) {
-            if (!unqualified_attribute(id, "multiple"_str) || node(id).control_selection) {
-                const auto option = selected_option(id);
-                if (option != no_node && !control_disabled(option) && !append(name, control_value(option)))
-                    return Err(Error::Limit);
-            } else {
-                for (auto option : select_options(id))
-                    if (option_selected(option) && !control_disabled(option) && !append(name, control_value(option)))
-                        return Err(Error::Limit);
-            }
-            continue;
-        }
-        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
-        const bool file = node(id).role == ContentRole::TextInput && names_equal(type, "file"_str);
-        const bool charset = kind == ControlKind::Hidden && names_equal(name, "_charset_"_str);
-        if (!append(name, charset ? "UTF-8"_str : control_value(id), file))
-            return Err(Error::Limit);
-        if (kind == ControlKind::Text) {
-            auto dir = unqualified_attribute(id, "dirname"_str);
-            if (!dir || (*dir)->is_empty())
-                continue;
-            auto direction = "ltr"_str;
-            for (auto parent = id; parent != no_node; parent = node(parent).parent) {
-                const auto attr = unqualified_attribute(parent, "dir"_str).unwrap_or(""_str);
-                if (names_equal(attr, "rtl"_str) || names_equal(attr, "ltr"_str)) {
-                    direction = names_equal(attr, "rtl"_str) ? "rtl"_str : "ltr"_str;
-                    break;
-                }
-            }
-            if (!append(*dir, direction))
-                return Err(Error::Limit);
-        }
-    }
-    return Ok(rstd::move(entries));
-}
 } // namespace veccss

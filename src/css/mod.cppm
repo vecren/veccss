@@ -3,6 +3,16 @@ import :model;
 import rstd;
 using namespace rstd::prelude;
 
+namespace veccss::css {
+class RuleIndex;
+class InlineCache;
+enum class RuleType : unsigned { Style = 1,
+                                 Import = 3,
+                                 Media = 4,
+                                 FontFace = 5,
+                                 Supports = 12 };
+}
+
 export namespace veccss {
 enum class StyleOrigin { UserAgent,
                          Author };
@@ -541,8 +551,13 @@ class StyleSheet {
     bool matching_ { true }, disabled_ {};
     rstd::uint64_t association_ {};
     explicit StyleSheet(rstd::sync::Arc<State> state);
+#if LITO_FEAT_CSSOM
     void detach_rules();
+#endif
+    friend class css::RuleIndex;
+#if LITO_FEAT_INCREMENTAL_STYLE
     friend class StyleCache;
+#endif
 
   public:
     ~StyleSheet();
@@ -559,12 +574,9 @@ class StyleSheet {
     // Leading, unconditional @import URLs in source order.
     auto imports() const [[clang::lifetimebound]] -> slice<String>;
     auto font_faces() const [[clang::lifetimebound]] -> slice<FontFace>;
+#if LITO_FEAT_CSSOM
     // CSSOM type numbers, in source order. Nested rules stay inside their group.
-    enum class RuleType : unsigned { Style = 1,
-                                     Import = 3,
-                                     Media = 4,
-                                     FontFace = 5,
-                                     Supports = 12 };
+    using RuleType = css::RuleType;
     auto rule_count() const -> usize;
     auto rule_type(usize index) const -> Option<RuleType>;
     auto style_rule_text(usize index) const -> String;
@@ -576,6 +588,7 @@ class StyleSheet {
                            Unsupported };
     auto insert_rule(usize index, ref<str> text) -> Result<empty, RuleError>;
     auto delete_rule(usize index) -> Result<empty, RuleError>;
+#endif
     auto shares_contents(const StyleSheet &other) const -> bool;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
@@ -599,11 +612,12 @@ auto serialize_identifier(slice<u16> identifier) -> Vec<u16>;
 auto supports_declaration(ref<str> property, ref<str> value) -> bool;
 auto supports_condition(ref<str> condition) -> bool;
 
+#if LITO_FEAT_CSSOM
 class StyleDeclaration {
     struct State;
     Box<State> state_;
     explicit StyleDeclaration(ref<str> text);
-    friend class StyleCache;
+    friend class css::InlineCache;
 
   public:
     ~StyleDeclaration();
@@ -616,11 +630,22 @@ class StyleDeclaration {
     auto property_important(ref<str> name) const -> bool;
 };
 
-// Missing keyframes contribute a fraction of the underlying cascaded value.
-struct OpacitySample {
-    Scalar underlying {}, value {};
-    auto operator==(const OpacitySample &) const -> bool = default;
+class InlineStyles {
+    Box<css::InlineCache> cache_;
+
+  public:
+    InlineStyles();
+    ~InlineStyles();
+    InlineStyles(InlineStyles &&) noexcept;
+    auto operator=(InlineStyles &&) noexcept -> InlineStyles &;
+    auto inline_style(const Document &, NodeId) -> const StyleDeclaration &;
+    void set_inline_text(Document &, NodeId, ref<str> text);
+    auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
+    auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar> viewport_width = {},
+                        Option<Scalar> viewport_height = {}) -> Result<Vec<ComputedStyle>, Error>;
 };
+#endif
+
 auto parse_opacity(ref<str> value) -> Option<Scalar>;
 
 struct TransformMatrix {
@@ -628,6 +653,13 @@ struct TransformMatrix {
     bool spatial {};
 };
 auto parse_transform_matrix(ref<str> source) -> Option<TransformMatrix>;
+
+#if LITO_FEAT_INCREMENTAL_STYLE
+// Missing keyframes contribute a fraction of the underlying cascaded value.
+struct OpacitySample {
+    Scalar underlying {}, value {};
+    auto operator==(const OpacitySample &) const -> bool = default;
+};
 
 struct OpacityChange {
     NodeHandle target;
@@ -639,7 +671,6 @@ struct OpacityChange {
 class StyleCache {
     struct State;
     Box<State> state_;
-    friend auto compute_styles(const Document &, slice<StyleSheet>, Option<Scalar>, Option<Scalar>) -> Result<Vec<ComputedStyle>, Error>;
 
   public:
     StyleCache();
@@ -651,10 +682,12 @@ class StyleCache {
     void invalidate(NodeId id);
     // Notify both old and new parents of child list mutations.
     void children_changed(NodeId parent);
+#if LITO_FEAT_CSSOM
     // Mutating inline styles updates the attribute and invalidates the corresponding subtree.
     auto inline_style(const Document &, NodeId) -> const StyleDeclaration &;
     void set_inline_text(Document &, NodeId, ref<str> text);
     auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
+#endif
     auto set_animated_opacity(const Document &, NodeId, Option<OpacitySample>) -> bool;
     auto underlying_opacity(NodeId) const -> Scalar;
     auto opacity_changes() const [[clang::lifetimebound]] -> slice<OpacityChange>;
@@ -668,6 +701,7 @@ class StyleCache {
     // After update(), tracks style, text and child list changes in an attached subtree.
     auto subtree_revision(NodeId id) const -> rstd::uint64_t;
 };
+#endif
 
 // Fallible queries distinguish an invalid selector from an empty match.
 auto try_query_selector(const Document &document, NodeId scope, ref<str> selector) -> Result<Option<NodeId>, Error>;

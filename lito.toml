@@ -6,7 +6,12 @@ license = "MIT OR Apache-2.0"
 [lib]
 module = "veccss"
 source-groups = ["model", "layout"]
-when = [{ condition = "feature.html5", source-groups = ["html5"] }]
+when = [
+  { condition = "feature.cssom", source-groups = ["cssom"] },
+  { condition = "feature.incremental-style", source-groups = ["incremental-style"] },
+  { condition = "feature.interactive-controls", source-groups = ["interactive-controls"] },
+  { condition = "feature.html5", source-groups = ["html5"] },
+]
 
 [source-groups.model]
 sources = [
@@ -31,6 +36,15 @@ sources = [
   "src/layout/paragraph_cache.cpp",
 ]
 
+[source-groups.cssom]
+sources = ["src/css/cssom/declaration.cpp", "src/css/cssom/stylesheet.cpp"]
+
+[source-groups.incremental-style]
+sources = ["src/css/incremental.cpp", "src/layout/table_cache.cpp"]
+
+[source-groups.interactive-controls]
+sources = ["src/model/editing.cpp", "src/layout/editing.cpp"]
+
 [source-groups.html5]
 sources = ["src/html/dom.cpp", "src/html/serialize.cpp"]
 
@@ -38,10 +52,19 @@ sources = ["src/html/dom.cpp", "src/html/serialize.cpp"]
 [features.html4]
 default = false
 
+[features.cssom]
+default = false
+
+[features.incremental-style]
+default = false
+
+[features.interactive-controls]
+default = false
+
 # Adds streaming, DOM updates, mutation observation and serialization.
 [features.html5]
 default = false
-enables = ["html4"]
+enables = ["html4", "cssom", "incremental-style", "interactive-controls"]
 
 [profile.base]
 rtti = false

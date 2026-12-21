@@ -558,8 +558,11 @@ struct MatchingContext {
             cached && (*cached)->anchor == anchor && (*cached)->shadow == shadow)
             return (*cached)->result;
         const bool result = search(selector, anchor);
+#if LITO_FEAT_INCREMENTAL_STYLE
         // A failed :has() test also depends on future mutations at this anchor.
-        relative->anchors.observe(anchor, selector, shadow, result, !remaining);
+        if (relative->anchors)
+            relative->anchors->observe(anchor, selector, shadow, result, !remaining);
+#endif
         if (remaining)
             relative->cache.insert(&selector, RelativeMatch { anchor, shadow, result });
         return result;
@@ -697,6 +700,7 @@ auto matches_subject(const Selector &selector, const Document &doc, NodeId id, N
     return MatchingContext { doc, no_node, shadow, &relative }.matches(selector, id);
 }
 
+#if LITO_FEAT_INCREMENTAL_STYLE
 auto could_match_anchor(const Compound &anchor, const Document &document, NodeId id) -> bool {
     for (const auto &condition : anchor.conditions) {
         if ((condition.match == Match::Tag || condition.match == Match::Id || condition.match == Match::Class) &&
@@ -742,6 +746,8 @@ auto RelativeAnchors::changed(const Document &document, NodeId id, bool sibling,
     }
     return false;
 }
+
+#endif
 
 } // namespace veccss::css
 
