@@ -510,7 +510,13 @@ auto DocumentLayout::paragraph(Paragraph &source, const ComputedStyle &style, Po
         } else
             update_decoration(first_draw, bounds, border, padding, format);
     }
-    if (source.has_visible_text || style.clips_text()) {
+    // A transparent paragraph can supply the glyph mask for an ancestor's background.
+    bool keep_text = source.has_visible_text || style.clips_text();
+    for (auto id = owner; !keep_text && id != no_node;) {
+        id = document_.layout_parent(id);
+        keep_text = id != no_node && this->style(id).clips_text();
+    }
+    if (keep_text) {
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x, origin.y, max(size.width, width), size.height },
                               .paragraph = Some(rstd::move(result).unwrap()) });
