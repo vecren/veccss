@@ -460,7 +460,8 @@ struct ComputedStyle {
     String font_family;
     Vec<String> font_fallbacks;
     Vec<FontFeature> font_features;
-    Scalar font_size { 16 }, line_height {}, letter_spacing {};
+    Scalar font_size { 16 }, line_height {};
+    Length letter_spacing;
     bool normal_line_height { true };
     unsigned font_weight { 400 };
     bool italic {}, underline {}, strike {};

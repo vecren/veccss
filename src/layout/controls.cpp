@@ -30,7 +30,7 @@ auto DocumentLayout::control_metrics(NodeId id, bool measure_width, bool prepare
     if (document_.node(id).role == ContentRole::Progress)
         return Ok(ControlMetrics { .width = format.font_size * 10, .height = format.font_size });
     const auto measure = [&](ref<str> text) {
-        return layout_text(id, { .text = text, .style = text_style(format), .line_height = format.line_height, .white_space = WhiteSpace::NoWrap, .direction = format.direction, .intrinsic = true, .primary_font_metrics = true });
+        return layout_text(id, { .text = text, .style = text_style(format), .line_height = format.line_height, .white_space = WhiteSpace::NoWrap, .direction = format.direction, .intrinsic = true, .primary_font_metrics = true, .language = document_.language(id) });
     };
     const bool multiline = document_.node(id).role == ContentRole::TextArea;
     ControlMetrics metrics;
@@ -151,7 +151,8 @@ auto DocumentLayout::prepare_control_text(NodeId id, Option<Scalar> width) -> Re
                           .direction = format.direction,
                           .intrinsic = !width,
                           .primary_font_metrics = true,
-                          .overflow_wrap = format.overflow_wrap };
+                          .overflow_wrap = format.overflow_wrap,
+                          .language = document_.language(id) };
 #if LITO_FEAT_INTERACTIVE_CONTROLS
     if (!options_.static_controls && editor != no_node)
         prepare_editor(editor, request, placeholder);

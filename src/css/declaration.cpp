@@ -370,7 +370,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         auto sum = calculation(value);
         if (!sum || (sum->is_number() && property != P::LineHeight))
             return;
-        if (property == P::LetterSpacing || (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft))
+        if (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft)
             for (const auto &term : sum->terms)
                 if (term.has_percentage())
                     return;

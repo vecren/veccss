@@ -134,7 +134,7 @@ auto DocumentLayout::select_popup(Scalar width) -> Result<empty, Error> {
         font.color = document_.control_disabled(option) ? disabled_text_color
                      : highlight                        ? Color { 255, 255, 255, 255 }
                                                         : Color { 0, 0, 0, 255 };
-        auto line = shape_control_line({ .text = document_.option_label(option), .style = font, .width = max(0., w - 12), .white_space = WhiteSpace::NoWrap, .direction = format.direction });
+        auto line = shape_control_line({ .text = document_.option_label(option), .style = font, .width = max(0., w - 12), .white_space = WhiteSpace::NoWrap, .direction = format.direction, .language = document_.language(option) });
         if (!line)
             return Err(line.unwrap_err());
         draw_control_line(line.unwrap(), { x + 6, y, max(0., w - 12), row }, row);

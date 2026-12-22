@@ -30,7 +30,7 @@ void text_runs(ref<str> source, auto visit) {
 auto text_style(const ComputedStyle &style) -> TextStyle {
     const auto color = style.visibility == Visibility::Visible ? style.color : Color {};
     const auto shadows = style.visibility == Visibility::Visible ? style.text_shadows.as_slice() : slice<Shadow> {};
-    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing, style.font_features.as_slice() };
+    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing.used(style.font_size, style.font_size), style.font_features.as_slice() };
 }
 
 void LinkLabel::append(ref<str> input) {
@@ -234,6 +234,7 @@ auto DocumentLayout::measure_paragraph(const Paragraph &source, const ComputedSt
     const auto mode = intrinsic.unwrap_or(IntrinsicWidth::MaxContent);
     const auto space = intrinsic && mode == IntrinsicWidth::MaxContent ? WhiteSpace::NoWrap : style.white_space;
     TextRequest request { source.text.as_str(), text_style(style), width, style.line_height, style.text_indent.used(width, style.font_size), style.text_align, space, style.direction, source.spans.as_slice(), source.images.as_slice(), source.links.as_slice(), source.inlines.as_slice(), source.spaces.as_slice(), intrinsic.is_some() };
+    request.language = document_.language(owner);
     request.intrinsic_width = mode;
     request.overflow_wrap = style.overflow_wrap;
     request.line_bands = line_bands;

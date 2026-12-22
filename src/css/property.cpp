@@ -682,7 +682,7 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return result;
     }
     if (name == "letter-spacing"_str)
-        return letter_spacing == 0 ? String::make("normal"_str) : rstd::format("{}px", letter_spacing);
+        return letter_spacing == Length {} ? String::make("normal"_str) : dimension(letter_spacing);
     if (name == "transform"_str) {
         if (!transformed || !reference_box)
             return String::make("none"_str);

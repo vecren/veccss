@@ -228,6 +228,20 @@ auto Document::attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
     return None();
 }
 
+auto Document::language(NodeId id) const -> ref<str> {
+    for (; contains(id); id = node(id).parent_or_host()) {
+        const auto &element = node(id);
+        if (element.attributes.is_empty())
+            continue;
+        auto tag = attribute_ns(id, namespace_uri(Namespace::Xml), "lang"_str);
+        if (!tag && (element.is_html() || element.ns == Namespace::Svg))
+            tag = unqualified_attribute(id, "lang"_str);
+        if (tag)
+            return (*tag)->is_empty() ? "und"_str : *tag;
+    }
+    return "und"_str;
+}
+
 auto Document::unqualified_attribute(NodeId id, ref<str> name) const -> Option<ref<str>> {
     for (const auto &attribute : node(id).attributes)
         if (attribute.namespace_uri()->is_empty() && names_equal(id, attribute.name.as_str(), name))

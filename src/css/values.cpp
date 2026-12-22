@@ -640,10 +640,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return length(value, true).is_some();
     case P::Indent:
         return length(value).is_some();
-    case P::LetterSpacing: {
-        const auto spacing = length(value);
-        return same_keyword(value, "normal"_str) || (spacing && spacing->unit != LengthUnit::Percent);
-    }
+    case P::LetterSpacing:
+        return same_keyword(value, "normal"_str) || length(value).is_some();
     case P::AspectRatio:
         return false;
     case P::ObjectFit:

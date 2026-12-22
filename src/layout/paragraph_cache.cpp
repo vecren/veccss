@@ -31,6 +31,7 @@ ParagraphCache::Entry::Entry(const TextRequest &input, const rstd::sync::Arc<Par
         }
     };
     request.text = own(input.text);
+    request.language = own(input.language);
     save_style(request.style);
     for (auto &span : spans)
         save_style(span.style);
@@ -86,6 +87,7 @@ void ParagraphCache::remember(NodeId owner, const TextRequest &request, const rs
             add(name.as_str());
     };
     add(request.text);
+    add(request.language);
     add_style(request.style);
     for (const auto &span : request.spans)
         add_style(span.style);

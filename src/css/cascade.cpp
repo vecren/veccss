@@ -928,7 +928,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.italic = style.oblique_angle ? *style.oblique_angle != 0 : !same_keyword(value, "normal"_str);
         break;
     case P::LetterSpacing:
-        style.letter_spacing = same_keyword(value, "normal"_str) ? 0 : dimension().used(0, style.font_size);
+        style.letter_spacing = same_keyword(value, "normal"_str) ? Length {} : dimension();
         break;
     case P::LineHeight:
         style.normal_line_height = same_keyword(value, "normal"_str);

@@ -325,6 +325,7 @@ class Document {
     auto elements_by_tag(NodeId root, ref<str> name, Option<ref<str>> namespace_uri = {}) const -> Vec<NodeId>;
     auto elements_by_class(NodeId root, ref<str> names) const -> Vec<NodeId>;
     auto attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
+    auto language(NodeId id) const [[clang::lifetimebound]] -> ref<str>;
     auto unqualified_attribute(NodeId id, ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     // Preorder including the start node. Structural changes invalidate the cursor.

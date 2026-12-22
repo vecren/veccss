@@ -95,6 +95,7 @@ struct TextRequest {
     slice<TextLineBand> line_bands;
     OverflowWrap overflow_wrap { OverflowWrap::Normal };
     bool trailing_empty_line {};
+    ref<str> language { "und"_str };
 
     auto emergency_wrap() const -> bool {
         return overflow_wrap == OverflowWrap::Anywhere ||
