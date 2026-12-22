@@ -228,7 +228,7 @@ struct BackgroundSize {
     ObjectFit fit { ObjectFit::None };
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
 };
-struct LinearGradient {
+struct ImageGradient {
     struct Stop {
         Scalar offset;
         Color color;
@@ -239,8 +239,12 @@ struct LinearGradient {
     Vec<Stop> stops;
     bool needs_size {};
     Scalar extent { 1 };
-    auto resolve(Size size) const -> LinearGradient;
+    Option<ObjectPosition> circle;
+    Point center;
+    Scalar radius {};
+    auto resolve(Size size, Scalar font = 16) const -> ImageGradient;
 };
+using LinearGradient = ImageGradient;
 enum class BackgroundOrigin { BorderBox,
                               PaddingBox,
                               ContentBox };
@@ -253,7 +257,7 @@ struct BackgroundLayer {
 };
 struct BackgroundImage {
     String source;
-    Option<rstd::sync::Arc<LinearGradient>> gradient;
+    Option<rstd::sync::Arc<ImageGradient>> gradient;
 
     auto clone() const -> BackgroundImage { return { source.clone(), gradient.clone() }; }
     auto has_url() const -> bool { return !gradient && !source.is_empty(); }

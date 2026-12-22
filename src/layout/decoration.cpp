@@ -148,7 +148,7 @@ void DocumentLayout::position_layer(Layout::Draw &draw, const BackgroundLayer &l
             fit = ObjectFit::Contain;
         draw.tile = image_tile(area, natural, fit, layer.position, font, layer.size);
         if (draw.gradient && (*draw.gradient)->needs_size)
-            draw.gradient = Some(rstd::sync::Arc<LinearGradient>::make((*draw.gradient)->resolve({ draw.tile.width, draw.tile.height })));
+            draw.gradient = Some(rstd::sync::Arc<ImageGradient>::make((*draw.gradient)->resolve({ draw.tile.width, draw.tile.height }, font)));
     }
     draw.tile.x += area.x - draw.bounds.x;
     draw.tile.y += area.y - draw.bounds.y;

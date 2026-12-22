@@ -318,7 +318,7 @@ auto url(Tokenizer &cursor) -> Option<String> {
         return None();
     return source;
 }
-void fixup_stops(LinearGradient &gradient) {
+void fixup_stops(ImageGradient &gradient) {
     auto &stops = gradient.stops;
     if (stops.is_empty())
         return;
@@ -345,12 +345,25 @@ void fixup_stops(LinearGradient &gradient) {
     }
 }
 
-auto linear_gradient(Tokenizer &cursor) -> Option<LinearGradient> {
-    LinearGradient gradient;
+auto image_gradient(Tokenizer &cursor, bool radial) -> Option<ImageGradient> {
+    ImageGradient gradient;
     auto component = trim(cursor.read_components(",)"_str));
     bool direction = true;
-    if (auto angle = numeric(component); angle &&
-                                         same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
+    if (radial) {
+        Tokenizer shape { component };
+        if (!same_keyword(shape.read_components(""_str, true), "circle"_str))
+            return None();
+        gradient.circle = Some(ObjectPosition {});
+        if (shape.skip_space()) {
+            if (!same_keyword(shape.read_components(""_str, true), "at"_str) || !shape.skip_space())
+                return None();
+            gradient.circle = object_position(shape.read_components(""_str));
+            if (!gradient.circle)
+                return None();
+        }
+        gradient.needs_size = true;
+    } else if (auto angle = numeric(component); angle &&
+                                                same_keyword(part(component, angle->length, component->len()), "deg"_str)) {
         const f64 radians(angle->number * 0.017453292519943295);
         gradient.direction = { radians.sin().to_primitive(), -radians.cos().to_primitive() };
     } else if (same_keyword(component, "to right"_str))
@@ -411,11 +424,12 @@ auto background_image(ref<str> value) -> Option<BackgroundImage> {
     Tokenizer cursor { value };
     const auto start = cursor.checkpoint();
     auto function = cursor.identifier();
-    if (function && same_keyword(function->as_str(), "linear-gradient"_str) && cursor.take('(')) {
-        auto gradient = linear_gradient(cursor);
+    const bool radial = function && same_keyword(function->as_str(), "radial-gradient"_str);
+    if (function && (radial || same_keyword(function->as_str(), "linear-gradient"_str)) && cursor.take('(')) {
+        auto gradient = image_gradient(cursor, radial);
         if (!gradient)
             return None();
-        return Some(BackgroundImage { String::make(value), Some(rstd::sync::Arc<LinearGradient>::make(gradient.unwrap())) });
+        return Some(BackgroundImage { String::make(value), Some(rstd::sync::Arc<ImageGradient>::make(gradient.unwrap())) });
     }
     cursor.rewind(start);
     auto source = url(cursor);
@@ -1152,10 +1166,21 @@ auto parse_opacity(ref<str> value) -> Option<Scalar> {
     return number_or_percent(trim(value));
 }
 
-auto LinearGradient::resolve(Size size) const -> LinearGradient {
-    const auto line = f64(direction.x).abs().to_primitive() * size.width + f64(direction.y).abs().to_primitive() * size.height;
-    LinearGradient result;
+auto ImageGradient::resolve(Size size, Scalar font) const -> ImageGradient {
+    auto line = f64(direction.x).abs().to_primitive() * size.width + f64(direction.y).abs().to_primitive() * size.height;
+    ImageGradient result;
     result.direction = direction;
+    if (circle) {
+        const auto coordinate = [font](const ObjectPosition::Axis &axis, Scalar span) {
+            const auto offset = axis.offset.used(span, font);
+            return axis.from_end ? span - offset : offset;
+        };
+        const auto x = coordinate(circle->x, size.width), y = coordinate(circle->y, size.height);
+        result.center = { x, y };
+        const auto dx = rstd::cmp::max(x, size.width - x);
+        const auto dy = rstd::cmp::max(y, size.height - y);
+        result.radius = line = f64(dx).hypot(f64(dy)).to_primitive();
+    }
     result.stops.reserve(stops.len());
     for (auto stop : stops) {
         if (stop.pixels) {

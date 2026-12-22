@@ -256,16 +256,19 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
                                 const auto extent = (f64(dx).abs().to_primitive() * tile.width +
                                                      f64(dy).abs().to_primitive() * tile.height) /
                                                     2;
-                                auto cx = box.x + x + tile.width / 2, cy = box.y + y + tile.height / 2;
+                                auto cx = box.x + x + (gradient.radius > 0 ? gradient.center.x : tile.width / 2);
+                                auto cy = box.y + y + (gradient.radius > 0 ? gradient.center.y : tile.height / 2);
                                 if (paint.reversed) {
                                     cx = 2 * visible.x + visible.width - cx;
                                     cy = 2 * visible.y + visible.height - cy;
                                 }
                                 const auto end = extent * (2 * gradient.extent - 1);
-                                paint.gradient = Some(LinearGradientPaint { { cx - dx * extent, cy - dy * extent },
-                                                                            { cx + dx * end, cy + dy * end },
-                                                                            gradient.stops.as_slice(),
-                                                                            draw.color });
+                                ImageGradientPaint image { { cx, cy }, { cx, cy }, gradient.stops.as_slice(), draw.color, gradient.radius * gradient.extent };
+                                if (gradient.radius == 0) {
+                                    image.start = { cx - dx * extent, cy - dy * extent };
+                                    image.end = { cx + dx * end, cy + dy * end };
+                                }
+                                paint.gradient = Some(image);
                             }
                             sink->image(draw.source.as_str(), visible, paint);
                         }

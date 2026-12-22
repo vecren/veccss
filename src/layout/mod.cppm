@@ -136,18 +136,20 @@ struct TextBackend {
     using Funcs = rstd::TraitFuncs<&T::layout>;
 };
 
-struct LinearGradientPaint {
+struct ImageGradientPaint {
     Point start, end;
-    slice<LinearGradient::Stop> stops;
+    slice<ImageGradient::Stop> stops;
     Color current;
+    Scalar radius {};
 };
+using LinearGradientPaint = ImageGradientPaint;
 struct ImagePaint {
     // Normalized source rectangle, relative to the decoded image.
     Rect crop { 0, 0, 1, 1 };
     ImageRendering rendering { ImageRendering::Auto };
     Scalar opacity { 1 };
     Option<NodeHandle> local;
-    Option<LinearGradientPaint> gradient;
+    Option<ImageGradientPaint> gradient;
     bool mask {};
     bool reversed {};
 };
@@ -312,7 +314,7 @@ class Layout {
         Option<Rect> clip;
         Scalar opacity { 1 };
         Option<NodeHandle> local;
-        Option<rstd::sync::Arc<LinearGradient>> gradient;
+        Option<rstd::sync::Arc<ImageGradient>> gradient;
         bool foreground {};
         unsigned border_sides {};
         Scalar border_width {}, join_start {}, join_end {};
