@@ -1,6 +1,6 @@
 module veccss:css.tokenizer;
 import rstd;
-import rstd.parse;
+import rstd.parse.cursor;
 
 using namespace rstd::prelude;
 

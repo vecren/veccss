@@ -3,7 +3,7 @@ import :html.tokenizer;
 import :html.syntax;
 import :ascii;
 import rstd;
-import rstd.parse;
+import rstd.parse.cursor;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -179,15 +179,14 @@ auto decode(ref<str> text, DecodeMode mode = DecodeMode::Text) -> String {
         const auto first = cursor.position() - usize(1);
         const auto c = byte->get().to_primitive();
         if (c == '&' && mode != DecodeMode::Raw && mode != DecodeMode::Cdata && mode != DecodeMode::ForeignCdata) {
-            const auto after_ampersand = cursor.checkpoint();
+            auto reference = attempt(cursor);
             if (auto value = character_reference(input, cursor, mode == DecodeMode::Attribute)) {
                 result.push_str(input.text({ copied, first }).unwrap());
                 result.push(value->first);
                 if (value->second)
                     result.push(value->second);
                 copied = cursor.position();
-            } else {
-                cursor.rewind(after_ampersand);
+                reference.commit();
             }
         } else if (c == '\r' || (c == 0 && mode != DecodeMode::Foreign && mode != DecodeMode::ForeignCdata)) {
             result.push_str(input.text({ copied, first }).unwrap());
@@ -242,19 +241,19 @@ void Tokenizer::enter_text(TextMode mode, ref<str> end_tag) {
     end_tag_ = mode == TextMode::PlainText ? String {} : String::make(end_tag);
 }
 
-auto Tokenizer::starts(ref<str> value, usize offset, bool ignore_case) const -> bool {
+auto Tokenizer::starts_ignoring_case(ref<str> value, usize offset) const -> bool {
     if (offset > cursor_.remaining() || value->len() > cursor_.remaining() - offset)
         return false;
     for (auto byte : value->as_bytes()) {
         const auto actual = peek(cursor_, offset++), expected = unsigned(byte.to_primitive());
-        if (actual != expected && (!ignore_case || ascii::lower(actual) != ascii::lower(expected)))
+        if (ascii::lower(actual) != ascii::lower(expected))
             return false;
     }
     return true;
 }
 
 auto Tokenizer::at_text_end() const -> bool {
-    if (end_tag_.is_empty() || !starts("</"_str) || !starts(end_tag_.as_str(), usize(2), true))
+    if (end_tag_.is_empty() || !starts_with(cursor_, "</"_str) || !starts_ignoring_case(end_tag_.as_str(), usize(2)))
         return false;
     const auto trailing = peek(cursor_, usize(2) + end_tag_.len());
     return ascii::space(trailing) || trailing == '>' || trailing == '/';
@@ -283,8 +282,8 @@ auto Tokenizer::read_doctype() -> Token {
         (void)cursor_.take();
         return true;
     };
-    const auto has_public = starts("public"_str, {}, true);
-    if (has_public || starts("system"_str, {}, true)) {
+    const auto has_public = starts_ignoring_case("public"_str);
+    if (has_public || starts_ignoring_case("system"_str)) {
         (void)cursor_.advance(usize(6));
         if (has_public && !identifier(token.public_id)) {
             token.force_quirks = true;
@@ -321,7 +320,7 @@ auto Tokenizer::read_comment() -> Token {
     if (consume_literal(cursor_, ">"_str) || consume_literal(cursor_, "->"_str))
         return { TokenKind::Comment };
     const auto start = cursor_.checkpoint();
-    while (!cursor_.is_eof() && !starts("-->"_str) && !starts("--!>"_str))
+    while (!cursor_.is_eof() && !starts_with(cursor_, "-->"_str) && !starts_with(cursor_, "--!>"_str))
         (void)cursor_.take();
     auto data = input_.text(cursor_.span_from(start)).unwrap();
     if (cursor_.is_eof()) {
@@ -333,7 +332,7 @@ auto Tokenizer::read_comment() -> Token {
                 break;
             }
     } else {
-        (void)cursor_.advance(usize(starts("-->"_str) ? 3 : 4));
+        (void)cursor_.advance(usize(starts_with(cursor_, "-->"_str) ? 3 : 4));
     }
     return { TokenKind::Comment, decode(data, DecodeMode::Raw) };
 }
@@ -377,7 +376,7 @@ auto Tokenizer::read_processing_instruction() -> Token {
 
 auto Tokenizer::read_cdata(bool replace_null) -> Token {
     const auto start = cursor_.checkpoint();
-    while (!cursor_.is_eof() && !starts("]]>"_str))
+    while (!cursor_.is_eof() && !starts_with(cursor_, "]]>"_str))
         (void)cursor_.take();
     const auto data = input_.text(cursor_.span_from(start)).unwrap();
     if (cursor_.is_eof() && !final_)
@@ -455,11 +454,11 @@ auto Tokenizer::read_text(bool foreign) -> Token {
                 if (escape != Escape::Double)
                     break;
                 escape = Escape::Single;
-            } else if (escape == Escape::None && starts("<!--"_str)) {
+            } else if (escape == Escape::None && starts_with(cursor_, "<!--"_str)) {
                 escape = Escape::Single;
-            } else if (escape != Escape::None && starts("-->"_str)) {
+            } else if (escape != Escape::None && starts_with(cursor_, "-->"_str)) {
                 escape = Escape::None;
-            } else if (escape == Escape::Single && starts("<script"_str, {}, true)) {
+            } else if (escape == Escape::Single && starts_ignoring_case("<script"_str)) {
                 const auto delimiter = peek(cursor_, usize(7));
                 if (ascii::space(delimiter) || delimiter == '/' || delimiter == '>')
                     escape = Escape::Double;
@@ -506,12 +505,11 @@ auto Tokenizer::read_text(bool foreign) -> Token {
 auto Tokenizer::next(ForeignMode mode) -> Result<Token, Error> {
     if (final_)
         return read_next(mode);
-    const auto start = cursor_.checkpoint();
+    auto trial = attempt(cursor_);
     auto next = read_next(mode);
-    if (next && (next->kind == TokenKind::Boundary || next->kind == TokenKind::Eof)) {
-        cursor_.rewind(start);
+    if (next && (next->kind == TokenKind::Boundary || next->kind == TokenKind::Eof))
         return Ok(Token { TokenKind::Boundary });
-    }
+    trial.commit();
     return next;
 }
 
@@ -536,7 +534,7 @@ auto Tokenizer::read_next(ForeignMode mode) -> Result<Token, Error> {
             if (!final_ && (cursor_.remaining() == usize(1) ||
                             (following == '/' && cursor_.remaining() == usize(2))))
                 return Ok(Token { TokenKind::Boundary });
-            if (following == '!' && starts("<!doctype"_str, {}, true))
+            if (following == '!' && starts_ignoring_case("<!doctype"_str))
                 return Ok(read_doctype());
             if (following == '!') {
                 (void)cursor_.advance(usize(2));

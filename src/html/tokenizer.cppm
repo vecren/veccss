@@ -2,7 +2,7 @@ module veccss:html.tokenizer;
 import :html.syntax;
 import rstd;
 import :model;
-import rstd.parse;
+import rstd.parse.cursor;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -43,7 +43,7 @@ class Tokenizer {
 #endif
     auto read_next(ForeignMode mode) -> Result<Token, Error>;
 
-    auto starts(ref<str> value, usize offset = {}, bool ignore_case = false) const -> bool;
+    auto starts_ignoring_case(ref<str> value, usize offset = {}) const -> bool;
     auto at_text_end() const -> bool;
     auto read_doctype() -> Token;
     auto read_comment() -> Token;

@@ -3,7 +3,7 @@ import :ascii;
 import :css;
 import :css.tokenizer;
 import rstd;
-import rstd.parse;
+import rstd.parse.cursor;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -229,15 +229,12 @@ auto without_comments(ref<str> source) -> Option<String> {
             input.consume_escape(nullptr, false);
         } else if (ch == '\'' || ch == '"') {
             input.consume_string(nullptr);
-        } else if (ch == '/' && input.peek(usize(1)) == '*') {
+        } else if (ch == '/' && rstd::parse::starts_with(input.cursor_, "/*"_str)) {
             result.push_str(input.view(copied, input.position()));
             result.push_ascii(' ');
-            input.advance();
-            input.advance();
-            while (!input.end() && (input.peek() != '*' || input.peek(usize(1)) != '/'))
+            (void)input.cursor_.advance(usize(2));
+            while (!input.end() && (input.peek() != '*' || !rstd::parse::consume_literal(input.cursor_, "*/"_str)))
                 input.advance();
-            input.advance();
-            input.advance();
             copied = input.position();
         } else {
             input.advance();
