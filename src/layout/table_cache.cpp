@@ -10,7 +10,7 @@ namespace veccss {
 using namespace layout_detail;
 
 auto Layout::Draw::clone() const -> Draw {
-    return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma };
+    return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma, text_clip.clone() };
 }
 
 void ParagraphCache::keep(NodeId owner) {

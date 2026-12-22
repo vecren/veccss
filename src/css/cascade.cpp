@@ -100,6 +100,16 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     switch (property) {
     case P::Display:
         style.display = other.display;
+        style.webkit_box = other.webkit_box;
+        break;
+    case P::WebkitBoxOrient:
+        style.webkit_vertical = other.webkit_vertical;
+        break;
+    case P::LineClamp:
+        style.line_clamp = other.line_clamp;
+        break;
+    case P::WebkitLineClamp:
+        style.webkit_line_clamp = other.webkit_line_clamp;
         break;
     case P::BorderCollapse:
         style.border_collapse = other.border_collapse;
@@ -251,6 +261,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::ColumnGap:
         style.flex.column_gap = other.flex.column_gap;
+        break;
+    case P::TextFillColor:
+        style.text_fill_color = other.text_fill_color;
         break;
     case P::Color:
         style.color = other.color;
@@ -516,6 +529,14 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     switch (property) {
     case P::Display:
         style.display = lookup(value, displays).unwrap();
+        style.webkit_box = same_keyword(value, "-webkit-box"_str) || same_keyword(value, "-webkit-inline-box"_str);
+        break;
+    case P::WebkitBoxOrient:
+        style.webkit_vertical = same_keyword(value, "vertical"_str);
+        break;
+    case P::LineClamp:
+    case P::WebkitLineClamp:
+        (property == P::LineClamp ? style.line_clamp : style.webkit_line_clamp) = Index(integer(value).unwrap_or(0));
         break;
     case P::BorderCollapse:
         style.border_collapse = lookup(value, border_collapse).unwrap();
@@ -691,6 +712,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::ColumnGap:
         style.flex.column_gap = dimension();
+        break;
+    case P::TextFillColor:
+        style.text_fill_color = same_keyword(value, "currentcolor"_str) ? None<Color>() : resolved_color(value, parent.color, style.color);
         break;
     case P::Color:
         style.color = resolved_color(value, parent.color, style.color, true).unwrap_or(style.color);

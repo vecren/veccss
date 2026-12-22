@@ -417,7 +417,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
                 continue;
             } else if (property == fields.origin || property == fields.clip) {
                 auto box = lookup(part, background_boxes);
-                if (!box)
+                if (!box || (*box == BackgroundOrigin::Text && property != P::BackgroundClip))
                     return;
                 (property == fields.clip ? layer.clip : layer.origin) = *box;
             } else if (property == fields.repeat) {
@@ -659,9 +659,9 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
                     return;
                 scroll = true;
             } else if (auto box = lookup(word, background_boxes)) {
-                if (clip)
+                if (clip || (mask && *box == BackgroundOrigin::Text))
                     return;
-                if (!origin) {
+                if (!origin && *box != BackgroundOrigin::Text) {
                     origin = Some(ref<str>(word));
                     layer.origin = *box;
                 } else
@@ -682,7 +682,7 @@ void image_shorthand(Vec<Declaration> &output, ref<str> value, bool important, b
                 field.push_str(word);
             }
         }
-        if ((after_slash && size.is_empty()) || (!repeat && !image && !origin && !color && !scroll && position.is_empty()))
+        if ((after_slash && size.is_empty()) || (!repeat && !image && !origin && !clip && !color && !scroll && position.is_empty()))
             return;
         if (!position.is_empty()) {
             auto parsed = object_position(position.as_str(), P::BackgroundPosition);

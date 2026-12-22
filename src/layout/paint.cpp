@@ -85,7 +85,11 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         const auto ink = draw.paragraph && (*draw.paragraph)->ink ? draw.transform().map_rect(*(*draw.paragraph)->ink) : draw.bounds;
         if (draw.kind != Kind::Shadow && !visible(ink))
             continue;
+        if (draw.text_clip && (!masks || (*draw.text_clip)->is_empty()))
+            continue;
         set_clip(draw.rounded_clip);
+        if (draw.text_clip)
+            (**masks)(MaskOp::BeginLayer);
         if (closing)
             (**masks)(MaskOp::BeginMask);
         const bool round_image = clips && draw.radius > 0 && (draw.kind == Kind::Image || draw.kind == Kind::Frame);
@@ -284,6 +288,15 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         }
         if (round_image)
             (*clips->pop)();
+        if (draw.text_clip) {
+            (**masks)(MaskOp::BeginMask);
+            for (const auto &run : **draw.text_clip) {
+                const auto &paragraph = *run.paragraph;
+                ParagraphLayout mask { .size = paragraph.size, .data = paragraph.data.clone(), .clip = paragraph.clip, .paint_scale = draw.scale * run.transform.scale, .glyph_mask = true };
+                sink->text(mask, draw.transform().map(run.transform.offset));
+            }
+            (**masks)(MaskOp::EndLayer);
+        }
         if (closing)
             (**masks)(MaskOp::EndLayer);
     }

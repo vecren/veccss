@@ -178,6 +178,7 @@ class DocumentLayout {
     struct BackgroundBoxes {
         Rect bounds;
         BoxEdges border {}, padding {};
+        const Layout::GlyphRun *inline_run {};
         auto area(BackgroundOrigin box) const -> Rect;
     };
     Option<BackgroundBoxes> canvas_origin_;
@@ -255,7 +256,7 @@ class DocumentLayout {
     void reserve_shadows(const ComputedStyle &style, bool inner);
     auto reserve_decoration(BoxEdges border, const ComputedStyle &style, bool shared = false) -> usize;
     void update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style,
-                           bool shared = false);
+                           bool shared = false, const Layout::GlyphRun *inline_run = nullptr);
 
     auto link_index(NodeId id) -> usize;
     auto place_link(usize occurrence, ref<str> target, Rect bounds) -> bool;

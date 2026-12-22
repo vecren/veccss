@@ -20,6 +20,7 @@ struct FlexItem {
     FlexAlign align { FlexAlign::Stretch };
     Scalar grow {}, shrink {};
     bool frozen {}, definite {};
+    int violation {};
     Placement placement;
     FragmentMark begin {}, end {};
     BlockFlow flow;
@@ -37,7 +38,7 @@ void distribute(Vec<FlexItem> &items, FlexLine &line, Scalar available, Scalar g
         auto &item = items[i];
         item.frozen = grow ? item.grow == 0 || item.basis > item.target : item.shrink == 0 || item.basis < item.target;
     }
-    // Saturated items no longer take a share of the remaining free space.
+    // Opposing min and max violations can cancel. Freeze only the side that needs redistribution.
     Option<Scalar> initial_free;
     for (;;) {
         Scalar free = available - gaps, factors {}, scaled {};
@@ -53,7 +54,7 @@ void distribute(Vec<FlexItem> &items, FlexLine &line, Scalar available, Scalar g
             initial_free = Some(Scalar(free));
         if (factors < 1)
             free = grow ? min(free, *initial_free * factors) : max(free, *initial_free * factors);
-        bool clamped {};
+        Scalar total_violation {};
         for (auto i = line.first; i < line.end; ++i) {
             auto &item = items[i];
             if (item.frozen)
@@ -61,11 +62,16 @@ void distribute(Vec<FlexItem> &items, FlexLine &line, Scalar available, Scalar g
             const auto factor = grow ? item.grow : item.shrink * item.basis;
             const auto target = item.basis + (scaled == 0 ? 0 : free * factor / scaled);
             item.target = item.limits.clamp(target);
-            if (item.target != target)
-                item.frozen = clamped = true;
+            const auto violation = item.target - target;
+            item.violation = (violation > 0) - (violation < 0);
+            total_violation += violation;
         }
-        if (!clamped)
+        if (total_violation == 0)
             break;
+        const auto freeze = total_violation > 0 ? 1 : -1;
+        for (auto i = line.first; i < line.end; ++i)
+            if (items[i].violation == freeze)
+                items[i].frozen = true;
     }
     line.occupied = gaps;
     for (auto i = line.first; i < line.end; ++i)
@@ -97,9 +103,12 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
                 continue;
             const auto &child = style(*descendant);
             if (parent == id) {
-                if (!row || (!child.is_flex() && !child.is_grid()) || child.height.unit != LengthUnit::Auto ||
-                    flex_alignment(flex, child) != FlexAlign::Stretch ||
-                    item_kind(document_.node(*descendant), child) != ItemKind::Item)
+                if ((!child.is_flex() && !child.is_grid()) || item_kind(document_.node(*descendant), child) != ItemKind::Item)
+                    continue;
+                if (row) {
+                    if (child.height.unit != LengthUnit::Auto || flex_alignment(flex, child) != FlexAlign::Stretch)
+                        continue;
+                } else if (!child.flex.grow && !child.flex.shrink)
                     continue;
             } else {
                 const bool column_basis = child.flex.basis.unit == LengthUnit::Percent &&
@@ -367,7 +376,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             if (probe) {
                 before_item(i);
                 auto placement = item.placement;
-                if (!row && (height || item.definite))
+                if (!row && (height || item.definite || item.target != item.basis))
                     placement.outer_height = Some(item.target + item.extras);
                 if (stretch)
                     (row ? placement.outer_height : placement.outer_width) = Some(Scalar(used_cross));

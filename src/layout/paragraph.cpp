@@ -28,7 +28,7 @@ void text_runs(ref<str> source, auto visit) {
 } // namespace
 
 auto text_style(const ComputedStyle &style) -> TextStyle {
-    const auto color = style.visibility == Visibility::Visible ? style.color : Color {};
+    const auto color = style.visibility == Visibility::Visible ? (style.text_fill_color ? *style.text_fill_color : style.color) : Color {};
     const auto shadows = style.visibility == Visibility::Visible ? style.text_shadows.as_slice() : slice<Shadow> {};
     return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing.used(style.font_size, style.font_size), style.font_features.as_slice() };
 }
@@ -238,7 +238,9 @@ auto DocumentLayout::measure_paragraph(const Paragraph &source, const ComputedSt
     request.intrinsic_width = mode;
     request.overflow_wrap = style.overflow_wrap;
     request.line_bands = line_bands;
-    if (!intrinsic && space == WhiteSpace::NoWrap && style.overflow_x != Overflow::Visible &&
+    if (!intrinsic && source.images.is_empty())
+        request.max_lines = style.max_lines();
+    if (!request.max_lines && !intrinsic && space == WhiteSpace::NoWrap && style.overflow_x != Overflow::Visible &&
         style.text_overflow == TextOverflow::Ellipsis && source.images.is_empty() && !scroll_offset(owner).x)
         request.text_overflow = style.text_overflow;
     return layout_text(owner, request);
@@ -501,9 +503,14 @@ auto DocumentLayout::paragraph(Paragraph &source, const ComputedStyle &style, Po
         if (!geometry.is_empty())
             geometry[index].add(inset(bounds, border));
         result_.boxes_.push({ id, bounds, { border.left, border.top } });
-        update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
+        const auto first_draw = reserve_decoration(border, format);
+        if (format.clips_text()) {
+            const Layout::GlyphRun run { result->clone(), { origin } };
+            update_decoration(first_draw, bounds, border, padding, format, false, &run);
+        } else
+            update_decoration(first_draw, bounds, border, padding, format);
     }
-    if (source.has_visible_text) {
+    if (source.has_visible_text || style.clips_text()) {
         result_.draws_.push({ .kind = Layout::Kind::Text,
                               .bounds = { origin.x, origin.y, max(size.width, width), size.height },
                               .paragraph = Some(rstd::move(result).unwrap()) });
@@ -583,7 +590,7 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
         const auto border = border_edges(format, width);
         const auto margin = resolve_edges(format.margin, width, format.font_size);
         const auto index = paragraph.inlines.len();
-        const bool track = options_.inline_boxes || format.position == BoxPosition::Relative;
+        const bool track = options_.inline_boxes || format.position == BoxPosition::Relative || format.clips_text();
         if (format.position == BoxPosition::Relative)
             container = Some(usize(index));
         if (track) {

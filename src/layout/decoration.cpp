@@ -13,7 +13,7 @@ namespace veccss {
 using namespace layout_detail;
 
 auto DocumentLayout::BackgroundBoxes::area(BackgroundOrigin box) const -> Rect {
-    if (box == BackgroundOrigin::BorderBox)
+    if (box == BackgroundOrigin::BorderBox || box == BackgroundOrigin::Text)
         return bounds;
     const auto inner = inset(bounds, border);
     return box == BackgroundOrigin::ContentBox ? inset(inner, padding) : inner;
@@ -160,6 +160,23 @@ auto DocumentLayout::update_background(usize index, const BackgroundBoxes &boxes
     const auto clip = [&](auto &draw, BackgroundOrigin box) {
         draw.bounds = canvas ? *canvas : boxes.area(box);
         draw.radius = canvas ? 0 : inner_radius(boxes.bounds, draw.bounds, radius);
+        if (box != BackgroundOrigin::Text || draw.text_clip)
+            return;
+        Vec<Layout::GlyphRun> runs;
+        const auto append = [&](const auto &paragraph, BoxTransform transform) {
+            transform.offset.x -= draw.bounds.x;
+            transform.offset.y -= draw.bounds.y;
+            runs.push({ paragraph.clone(), transform });
+        };
+        if (boxes.inline_run)
+            append(boxes.inline_run->paragraph, boxes.inline_run->transform);
+        else
+            for (auto i = index; i < result_.draws_.len(); ++i) {
+                const auto &child = result_.draws_[i];
+                if (child.kind == Layout::Kind::Text && child.paragraph)
+                    append(*child.paragraph, child.transform());
+            }
+        draw.text_clip = Some(rstd::sync::Arc<Vec<Layout::GlyphRun>>::make(rstd::move(runs)));
     };
     if (style.background.alpha) {
         const auto last = style.background_images.is_empty() ? usize() : style.background_images.len() - usize(1);
@@ -236,7 +253,7 @@ auto DocumentLayout::reserve_decoration(BoxEdges border, const ComputedStyle &st
 }
 
 void DocumentLayout::update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style,
-                                       bool shared) {
+                                       bool shared, const Layout::GlyphRun *inline_run) {
     if (style.visibility != Visibility::Visible)
         return;
     auto index = first_draw;
@@ -263,7 +280,7 @@ void DocumentLayout::update_decoration(usize first_draw, Rect bounds, BoxEdges b
             }
         }
     if (&style != canvas_background_)
-        index = update_background(index, { bounds, border, padding }, style, radius);
+        index = update_background(index, { bounds, border, padding, inline_run }, style, radius);
     if (shared)
         return;
     for (const auto &shadow : style.box_shadows) {

@@ -330,6 +330,13 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
             }
         }
         if (node.is_svg_viewport()) {
+            if (node.parent == no_node || document.node(node.parent).kind != NodeKind::Document) {
+                if (svg_viewport_defaults.is_empty())
+                    svg_viewport_defaults = inline_declarations("overflow:hidden"_str);
+                offer(cascade, svg_viewport_defaults, 0);
+            }
+            if (auto overflow = document.unqualified_attribute(id, "overflow"_str))
+                assign(hints, "overflow"_str, trim(*overflow), false);
             for (const auto name : { "width"_str, "height"_str }) {
                 const auto value = trim(document.unqualified_attribute(id, name).unwrap_or(""_str));
                 if (value->is_empty())

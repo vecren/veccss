@@ -247,7 +247,8 @@ struct ImageGradient {
 using LinearGradient = ImageGradient;
 enum class BackgroundOrigin { BorderBox,
                               PaddingBox,
-                              ContentBox };
+                              ContentBox,
+                              Text };
 struct BackgroundLayer {
     BackgroundOrigin origin { BackgroundOrigin::PaddingBox };
     BackgroundOrigin clip { BackgroundOrigin::BorderBox };
@@ -413,6 +414,11 @@ struct ComputedStyle {
     bool z_auto { true };
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
     TextOverflow text_overflow { TextOverflow::Clip };
+    Index line_clamp {}, webkit_line_clamp {};
+    bool webkit_box {}, webkit_vertical {};
+    auto max_lines() const -> Index {
+        return webkit_box && webkit_vertical && webkit_line_clamp ? webkit_line_clamp : line_clamp;
+    }
     Scalar opacity { 1 };
     Transition transition;
     bool transformed {};
@@ -422,6 +428,7 @@ struct ComputedStyle {
     FlexStyle flex;
     GridStyle grid;
     auto alignment() const -> const BoxAlignment & { return flex; }
+    Option<Color> text_fill_color;
     Color color { 0, 0, 0, 255 }, background {}, border_color { 0, 0, 0, 255 };
     SvgPaint fill { SvgPaint::Kind::Solid, { 0, 0, 0, 255 } }, stroke;
     String svg_path;
@@ -460,6 +467,12 @@ struct ComputedStyle {
     bool focus_outline { true };
     bool contained {};
     auto has_background_image() const -> bool;
+    auto clips_text() const -> bool {
+        for (auto box : background_clips)
+            if (box == BackgroundOrigin::Text)
+                return true;
+        return false;
+    }
     Length text_indent;
     String font_family;
     Vec<String> font_fallbacks;

@@ -95,6 +95,7 @@ struct TextRequest {
     slice<TextLineBand> line_bands;
     OverflowWrap overflow_wrap { OverflowWrap::Normal };
     bool trailing_empty_line {};
+    Index max_lines {};
     ref<str> language { "und"_str };
 
     auto emergency_wrap() const -> bool {
@@ -122,6 +123,7 @@ struct ParagraphLayout {
     Scalar paint_scale { 1 };
     Scalar average_char_width {}, max_char_width {}, zero_width {};
     Option<Rect> ink;
+    bool glyph_mask {};
 };
 
 struct TextBackend {
@@ -300,6 +302,10 @@ class Layout {
                       Image,
                       Mask,
                       Frame };
+    struct GlyphRun {
+        rstd::sync::Arc<ParagraphLayout> paragraph;
+        BoxTransform transform;
+    };
     struct Draw {
         Kind kind;
         Rect bounds;
@@ -323,6 +329,7 @@ class Layout {
         usize masked_draws {};
         Option<rstd::sync::Arc<Shadow>> shadow;
         Scalar backdrop_sigma {};
+        Option<rstd::sync::Arc<Vec<GlyphRun>>> text_clip;
         auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
 #if LITO_FEAT_INCREMENTAL_STYLE
         auto clone() const -> Draw;

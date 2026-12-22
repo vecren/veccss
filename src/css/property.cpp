@@ -33,6 +33,9 @@ constexpr Keyword<Property> properties[] {
     { "overflow-x"_str, P::OverflowX },
     { "overflow-y"_str, P::OverflowY },
     { "text-overflow"_str, P::TextOverflow },
+    { "line-clamp"_str, P::LineClamp },
+    { "-webkit-line-clamp"_str, P::WebkitLineClamp },
+    { "-webkit-box-orient"_str, P::WebkitBoxOrient },
     { "transform"_str, P::Transform },
     { "transform-origin"_str, P::TransformOrigin },
     { "opacity"_str, P::Opacity },
@@ -61,6 +64,7 @@ constexpr Keyword<Property> properties[] {
     { "grid-row-gap"_str, P::RowGap },
     { "grid-column-gap"_str, P::ColumnGap },
     { "color"_str, P::Color },
+    { "-webkit-text-fill-color"_str, P::TextFillColor },
     { "fill"_str, P::Fill },
     { "stroke"_str, P::Stroke },
     { "d"_str, P::PathData },
@@ -85,6 +89,7 @@ constexpr Keyword<Property> properties[] {
     { "outline-style"_str, P::OutlineStyle },
     { "background-origin"_str, P::BackgroundOrigin },
     { "background-clip"_str, P::BackgroundClip },
+    { "-webkit-background-clip"_str, P::BackgroundClip },
     { "background-image"_str, P::BackgroundImage },
     { "background-repeat"_str, P::BackgroundRepeat },
     { "background-position"_str, P::BackgroundPosition },
@@ -175,6 +180,8 @@ constexpr Keyword<Display> displays[] {
     { "inline"_str, Display::Inline },
     { "inline-block"_str, Display::InlineBlock },
     { "block"_str, Display::Block },
+    { "-webkit-box"_str, Display::Block },
+    { "-webkit-inline-box"_str, Display::InlineBlock },
     { "flex"_str, Display::Flex },
     { "inline-flex"_str, Display::InlineFlex },
     { "grid"_str, Display::Grid },
@@ -313,6 +320,7 @@ constexpr Keyword<BackgroundOrigin> background_boxes[] {
     { "border-box"_str, BackgroundOrigin::BorderBox },
     { "padding-box"_str, BackgroundOrigin::PaddingBox },
     { "content-box"_str, BackgroundOrigin::ContentBox },
+    { "text"_str, BackgroundOrigin::Text },
 };
 constexpr Keyword<BackgroundRepeat> repeat_keywords[] {
     { "repeat"_str, BackgroundRepeat::Repeat },
@@ -445,7 +453,7 @@ auto physical_property(Property property, WritingMode mode, Direction direction)
 }
 
 auto inherited(Property property) -> bool {
-    return property == P::Color || property == P::Fill || property == P::Stroke || property == P::TextShadow ||
+    return property == P::Color || property == P::TextFillColor || property == P::Fill || property == P::Stroke || property == P::TextShadow ||
            property == P::ImageRendering || property == P::PointerEvents ||
            property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
@@ -648,14 +656,22 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(float_sides, floating);
     if (name == "clear"_str)
         return keyword(clear_sides, clear);
-    if (name == "background-clip"_str)
+    if (name == "background-clip"_str || name == "-webkit-background-clip"_str)
         return keywords(background_boxes, background_clips, BackgroundOrigin::BorderBox);
     if (name == "background-origin"_str)
         return keywords(background_boxes, background_origins, BackgroundOrigin::PaddingBox);
     if (name == "background-repeat"_str)
         return keywords(repeat_keywords, background_repeats, BackgroundRepeat::Repeat);
+    if (name == "display"_str && webkit_box)
+        return String::make(display == Display::InlineBlock ? "-webkit-inline-box"_str : "-webkit-box"_str);
     if (name == "display"_str)
         return keyword(displays, display);
+    if (name == "line-clamp"_str || name == "-webkit-line-clamp"_str) {
+        const auto limit = name == "line-clamp"_str ? line_clamp : webkit_line_clamp;
+        return limit ? rstd::format("{}", limit) : String::make("none"_str);
+    }
+    if (name == "-webkit-box-orient"_str)
+        return String::make(webkit_vertical ? "vertical"_str : "horizontal"_str);
     if (name == "position"_str)
         return keyword(positions, position);
     if (name == "box-sizing"_str)
@@ -837,6 +853,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         auto a = double((unsigned(c.alpha) * 1000 + 127) / 255) / 1000;
         return rstd::format("rgba({}, {}, {}, {})", unsigned(c.red), unsigned(c.green), unsigned(c.blue), a);
     };
+    if (name == "-webkit-text-fill-color"_str)
+        return serialize_color(text_fill_color ? *text_fill_color : color);
     if (name == "color"_str || name == "background-color"_str)
         return serialize_color(name == "color"_str ? color : background);
     if (name == "backdrop-filter"_str)

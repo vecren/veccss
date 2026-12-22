@@ -40,6 +40,7 @@ class StyleResolver {
     RuleIndex rules;
     Vec<Metadata> metadata_;
     ComputedStyle defaults;
+    Vec<Declaration> svg_viewport_defaults;
     Scalar root_em { defaults.font_size };
     bool has_root {};
     Size viewport;

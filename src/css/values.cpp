@@ -576,6 +576,11 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::OverflowX:
     case P::OverflowY:
         return lookup(value, overflows).is_some();
+    case P::LineClamp:
+    case P::WebkitLineClamp:
+        return same_keyword(value, "none"_str) || integer(value).unwrap_or(0) > 0;
+    case P::WebkitBoxOrient:
+        return same_keyword(value, "vertical"_str) || same_keyword(value, "horizontal"_str);
     case P::TextOverflow:
         return lookup(value, text_overflows).is_some();
     case P::TransitionProperty:
@@ -630,6 +635,7 @@ auto valid(Property property, ref<str> value) -> bool {
             return true;
         [[fallthrough]];
     case P::Color:
+    case P::TextFillColor:
     case P::Background:
     case P::BorderTopColor:
     case P::BorderRightColor:
