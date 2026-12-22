@@ -502,7 +502,13 @@ auto DocumentLayout::paragraph(Paragraph &source, const ComputedStyle &style, Po
         bounds.height += border.vertical() + padding.vertical();
         if (!geometry.is_empty())
             geometry[index].add(inset(bounds, border));
-        result_.boxes_.push({ id, bounds, { border.left, border.top } });
+        const auto content = inset(inset(bounds, border), padding);
+        result_.boxes_.push({ .id = id,
+                              .bounds = bounds,
+                              .border = { border.left, border.top },
+                              .trailing = { border.right, border.bottom },
+                              .content_size = { content.width, content.height },
+                              .content_offset = { padding.left, padding.top } });
         const auto first_draw = reserve_decoration(border, format);
         if (format.clips_text()) {
             const Layout::GlyphRun run { result->clone(), { origin } };
@@ -559,9 +565,9 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
         if (!valid_extent(size.width) || !valid_extent(size.height))
             return Err(Error::Limit);
         paragraph.object(id, node, format, size, link, { .relative = relative_offset(format, width, height) });
-    } else if (node.role == ContentRole::Image && node.children.is_empty())
-        paragraph.append(node.attribute("alt"_str).unwrap_or(""_str), format, link);
-    else if (node.is_replaced_control() || (format.atomic_inline() && node.role == ContentRole::Normal)) {
+    } else if (node.role == ContentRole::Image && node.children.is_empty() && node.attribute("alt"_str).unwrap_or(""_str)->is_empty()) {
+        return Ok(empty {});
+    } else if (node.is_replaced_control() || (format.atomic_inline() && node.role == ContentRole::Normal)) {
         Placement placement { .containing_height = height, .external_margins = true };
         if (intrinsic) {
             auto preferred = preferred_width(id, width, depth, height, WidthMeasure::Contribution, *intrinsic);
@@ -606,6 +612,8 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
             paragraph.spacing(padding.left + border.left, format, link, InlineEdge::Start);
         }
         paragraph.generated(format.before, link, width, height, container);
+        if (node.role == ContentRole::Image && node.children.is_empty())
+            paragraph.append(node.attribute("alt"_str).unwrap_or(""_str), format, link);
         for (Vec<NodeId> flat; auto child : box_children(id, flat)) {
             const auto &child_style = style(child);
             if (out_of_flow(child_style.position)) {

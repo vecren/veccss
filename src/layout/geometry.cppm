@@ -8,7 +8,7 @@ using rstd::cmp::max;
 using rstd::cmp::min;
 
 namespace veccss::layout_detail {
-inline constexpr Scalar max_extent = 16777216;
+inline constexpr Scalar max_extent = max_layout_extent;
 
 inline auto valid_extent(Scalar value) -> bool { return __builtin_isfinite(value) && value >= 0 && value <= max_extent; }
 

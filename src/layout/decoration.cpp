@@ -45,7 +45,12 @@ auto DocumentLayout::intrinsic_size(NodeId id) -> Option<Size> {
     }
     if (node.image_broken && node.attribute("alt"_str))
         return Some(Size {});
-    return node.local_image ? node.local_image : intrinsic_size(node.resource.as_str());
+    if (node.local_image)
+        return node.local_image;
+    auto size = intrinsic_size(node.resource.as_str());
+    if (size)
+        *size = node.density_corrected_size(*size);
+    return size;
 }
 
 auto DocumentLayout::inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis,

@@ -191,7 +191,7 @@ void table_attributes(Document &tree, NodeId id, String &css) {
 
 } // namespace
 
-void update_element(Document &tree, NodeId id) {
+void update_element(Document &tree, NodeId id, bool refresh_image) {
     if (!tree.node(id).is_html())
         return;
     const auto tag = tree.node(id).name.as_str();
@@ -200,7 +200,7 @@ void update_element(Document &tree, NodeId id) {
     };
     if (tag == "a"_str) {
         tree.set_link(id, attr("href"_str));
-    } else if (tag == "img"_str) {
+    } else if (refresh_image && tag == "img"_str) {
         tree.set_resource(id, attr("src"_str));
     } else if (tag == "canvas"_str) {
         tree.set_local_image(id, { canvas_dimension(attr("width"_str), 300), canvas_dimension(attr("height"_str), 150) });

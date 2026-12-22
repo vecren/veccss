@@ -46,7 +46,7 @@ sources = ["src/css/incremental.cpp", "src/layout/table_cache.cpp"]
 sources = ["src/model/editing.cpp", "src/layout/editing.cpp"]
 
 [source-groups.html5]
-sources = ["src/html/dom.cpp", "src/html/serialize.cpp"]
+sources = ["src/html/dom.cpp", "src/html/image.cpp", "src/html/serialize.cpp"]
 
 # Static documents and rich text share the web parser and tree builder.
 [features.html4]

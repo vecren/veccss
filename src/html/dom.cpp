@@ -150,27 +150,27 @@ void HtmlDocument::set_attribute(NodeId id, ref<str> name, ref<str> value, Names
         tree.set_attribute(id, name, value, ns);
     else
         tree.set_attribute(id, ascii::lowercase(name).as_str(), value);
-    update_element(tree, id);
+    update_element(tree, id, ns == Namespace::None && tree.names_equal(id, name, "src"_str));
 }
 
 void HtmlDocument::set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value) {
     tree.set_attribute_ns(id, uri, name, value);
     if (uri->is_empty())
-        update_element(tree, id);
+        update_element(tree, id, name == "src"_str);
 }
 
 auto HtmlDocument::remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool {
     if (!tree.remove_attribute_ns(id, uri, local_name))
         return false;
     if (uri->is_empty())
-        update_element(tree, id);
+        update_element(tree, id, local_name == "src"_str);
     return true;
 }
 
 auto HtmlDocument::remove_attribute(NodeId id, ref<str> name) -> bool {
     if (!tree.remove_attribute(id, name))
         return false;
-    update_element(tree, id);
+    update_element(tree, id, tree.names_equal(id, name, "src"_str));
     return true;
 }
 

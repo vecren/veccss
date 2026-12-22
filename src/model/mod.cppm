@@ -5,6 +5,7 @@ using namespace rstd::literals;
 
 export namespace veccss {
 using Scalar = double;
+inline constexpr Scalar max_layout_extent = 16'777'216;
 using Index = unsigned;
 using NodeId = unsigned;
 inline constexpr NodeId no_node = ~NodeId {};
@@ -161,6 +162,7 @@ struct Node {
     Option<Box<DocumentTypeIds>> document_type_ids;
     Option<Box<ElementNamespace>> element_namespace;
     Option<Size> local_image;
+    Scalar image_density { 1 };
     Vec<Attribute> attributes;
     Vec<NodeId> children;
     // Shadow roots are fragments. Neither edge participates in ordinary DOM traversal.
@@ -195,6 +197,7 @@ struct Node {
     auto system_id() const [[clang::lifetimebound]] -> ref<str>;
     auto attribute(ref<str> name) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto has_image() const -> bool;
+    auto density_corrected_size(Size decoded) const -> Size;
     auto progress() const -> Progress { return progress_state ? **progress_state : Progress {}; }
     auto is_replaced_control() const -> bool {
         return role == ContentRole::TextInput || role == ContentRole::TextArea || role == ContentRole::Select || role == ContentRole::Progress;
@@ -455,7 +458,7 @@ class Document {
     void set_table_hints(NodeId table, TableHints hints);
     auto table_hint(NodeId id) const -> Option<ref<str>>;
     void set_link(NodeId node, ref<str> target);
-    void set_resource(NodeId node, ref<str> source);
+    void set_resource(NodeId node, ref<str> source, Scalar density = 1);
     auto set_image_broken(NodeId node, bool broken) -> bool;
     void set_local_image(NodeId node, Size intrinsic);
     void set_list_start(NodeId node, int start);

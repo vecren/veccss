@@ -11,6 +11,7 @@ class TreeBuilder;
 
 export namespace veccss::html {
 #if LITO_FEAT_HTML5
+using ImageTypeSupport = bool (*)(ref<str>);
 auto is_custom_element_name(ref<str> name) -> bool;
 
 struct ViewportStyle {
@@ -53,6 +54,8 @@ struct HtmlDocument {
                                  Rows,
                                  Cells };
     auto table_items(NodeId root, TableCollection collection) const -> Vec<NodeId>;
+    // Updates the selected resource and density without changing content attributes.
+    auto select_image_source(NodeId id, Size viewport = {}, Scalar pixel_ratio = 1, ImageTypeSupport supports = nullptr) -> bool;
     auto tab_index(NodeId id) const -> Option<int>;
     auto viewport_style(slice<ComputedStyle> styles) const -> ViewportStyle;
     auto canvas_background(slice<ComputedStyle> styles) const -> NodeId { return viewport_style(styles).background; }

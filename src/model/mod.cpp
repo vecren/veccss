@@ -13,6 +13,17 @@ auto Node::has_image() const -> bool {
                                                           (!image_broken || attribute("alt"_str).unwrap_or(""_str)->is_empty())));
 }
 
+auto Node::density_corrected_size(Size decoded) const -> Size {
+    if (image_density == 1)
+        return decoded;
+    const auto scale = [&](Scalar extent) {
+        if (extent == 0 || image_density == f64::INFINITY_.to_primitive())
+            return 0.0;
+        return image_density > 0 ? rstd::cmp::min(extent / image_density, max_layout_extent) : max_layout_extent;
+    };
+    return { scale(decoded.width), scale(decoded.height) };
+}
+
 Document::Document(NameCase names) : names_(names) {
     nodes_.push(Node { .format = names == NameCase::AsciiInsensitive ? DocumentFormat::Html : DocumentFormat::Xml });
 }
@@ -508,7 +519,8 @@ auto Document::table_hint(NodeId id) const -> Option<ref<str>> {
 }
 
 void Document::set_link(NodeId node, ref<str> target) { nodes_[usize(node)].link = String::make(target); }
-void Document::set_resource(NodeId node, ref<str> source) {
+void Document::set_resource(NodeId node, ref<str> source, Scalar density) {
+    nodes_[usize(node)].image_density = density;
     if (nodes_[usize(node)].resource.as_str() != source)
         nodes_[usize(node)].image_broken = false;
     nodes_[usize(node)].resource = String::make(source);
@@ -518,6 +530,7 @@ auto Document::set_image_broken(NodeId node, bool broken) -> bool {
     return rstd::exchange(nodes_[usize(node)].image_broken, broken) != broken;
 }
 void Document::set_local_image(NodeId node, Size intrinsic) {
+    nodes_[usize(node)].image_density = 1;
     nodes_[usize(node)].image_broken = false;
     nodes_[usize(node)].resource = String {};
     nodes_[usize(node)].local_image = Some(intrinsic);
