@@ -224,12 +224,7 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
             if (sources)
                 face.sources = sources.unwrap();
         } else if (same_keyword(name->as_str(), "font-weight"_str)) {
-            if (same_keyword(value, "bold"_str))
-                face.descriptor.weight = 700;
-            else if (same_keyword(value, "normal"_str))
-                face.descriptor.weight = 400;
-            else if (auto weight = sequential_weight(value))
-                face.descriptor.weight = *weight;
+            face.descriptor.set_weight(value);
         } else if (same_keyword(name->as_str(), "font-style"_str)) {
             if (same_keyword(value, "normal"_str))
                 face.descriptor.italic = false;
@@ -348,15 +343,40 @@ auto MediaQuery::parse(ref<str> source) -> Option<MediaQuery> {
     return cursor.end() ? Some(MediaQuery {}) : media_conditions(cursor, {});
 }
 
+auto FontDescriptor::set_weight(ref<str> value) -> bool {
+    Tokenizer cursor { value };
+    const auto next = [&]() -> Option<unsigned> {
+        cursor.skip_space();
+        const auto token = cursor.read_components(""_str, true);
+        if (same_keyword(token, "normal"_str))
+            return Some(400u);
+        if (same_keyword(token, "bold"_str))
+            return Some(700u);
+        return sequential_weight(token);
+    };
+    auto first = next();
+    if (!first)
+        return false;
+    cursor.skip_space();
+    const auto second = cursor.end() ? Some(unsigned(*first)) : next();
+    cursor.skip_space();
+    if (!second || !cursor.end())
+        return false;
+    weight = rstd::cmp::min(*first, *second);
+    weight_end = rstd::cmp::max(*first, *second);
+    return true;
+}
+
 auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned> {
     if (!ascii::equal(family.as_str(), name))
         return None();
-    const auto diff = weight >= requested ? weight - requested : requested - weight;
+    const auto closest = rstd::cmp::max(weight, rstd::cmp::min(requested, weight_end));
+    const auto diff = closest >= requested ? closest - requested : requested - closest;
     unsigned order {};
     if (requested >= 400 && requested <= 500)
-        order = weight > 500 ? 2 : unsigned(weight < requested);
+        order = closest > 500 ? 2 : unsigned(closest < requested);
     else
-        order = unsigned(requested < 400 ? weight > requested : weight < requested);
+        order = unsigned(requested < 400 ? closest > requested : closest < requested);
     return Some((italic == slanted ? 0u : 3000u) + order * 1000 + diff);
 }
 

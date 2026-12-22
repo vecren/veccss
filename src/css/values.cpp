@@ -168,9 +168,10 @@ auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
         return Some(Length { number * 0.5, LengthUnit::Em });
     if (same_keyword(unit, "rem"_str))
         return Some(Length { number, LengthUnit::Rem });
-    if (same_keyword(unit, "vh"_str))
+    // Without retractable browser chrome all viewport variants share the layout viewport.
+    if (same_keyword(unit, "vh"_str) || same_keyword(unit, "svh"_str) || same_keyword(unit, "lvh"_str) || same_keyword(unit, "dvh"_str))
         return Some(Length { number, LengthUnit::Vh });
-    if (same_keyword(unit, "vw"_str))
+    if (same_keyword(unit, "vw"_str) || same_keyword(unit, "svw"_str) || same_keyword(unit, "lvw"_str) || same_keyword(unit, "dvw"_str))
         return Some(Length { number, LengthUnit::Vw });
     if (auto ratio = lookup(unit, physical_units))
         return Some(Length { number * *ratio });

@@ -203,7 +203,7 @@ auto DocumentLayout::append_flow_item(Vec<FlowItem> &items, FlowItem item, Scala
         items.push(rstd::move(item));
         return Ok(!out_of_flow(format.position) && !format.atomic_inline());
     }
-    if (node.kind == NodeKind::Element && node.role == ContentRole::Normal) {
+    if (node.kind == NodeKind::Element && node.role == ContentRole::Normal && !node.is_replaced()) {
         const auto start = items.len();
         const auto link = link_for(item.id, item.link);
         const auto relative = relative_offset(format, width, height);

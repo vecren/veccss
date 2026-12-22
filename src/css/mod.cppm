@@ -554,6 +554,8 @@ struct FontDescriptor {
     String family;
     unsigned weight { 400 };
     bool italic {};
+    unsigned weight_end {};
+    auto set_weight(ref<str> value) -> bool;
     auto distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned>;
 };
 struct FontFace {
