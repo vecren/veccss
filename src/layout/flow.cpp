@@ -99,21 +99,8 @@ auto FloatContext::place(bool to_left, Point origin, Scalar width, Scalar extent
 }
 
 auto FloatContext::clearance(ClearSide side, Direction direction) const -> Scalar {
-    switch (side) {
-    case ClearSide::Left:
-        return left;
-    case ClearSide::Right:
-        return right;
-    case ClearSide::InlineStart:
-        return direction == Direction::Rtl ? right : left;
-    case ClearSide::InlineEnd:
-        return direction == Direction::Rtl ? left : right;
-    case ClearSide::Both:
-        return max(left, right);
-    case ClearSide::None:
-        return -max_extent;
-    }
-    return -max_extent;
+    const auto clear = cleared_sides(side, direction);
+    return max(clear.left ? left : -max_extent, clear.right ? right : -max_extent);
 }
 } // namespace veccss::layout_detail
 

@@ -15,6 +15,21 @@ namespace veccss {
 using namespace layout_detail;
 
 namespace {
+struct IntrinsicFloats {
+    Scalar left {}, right {}, widest {};
+
+    void add(const ComputedStyle &style, Scalar width) {
+        const auto clear = cleared_sides(style.clear, style.direction);
+        if (clear.left)
+            left = 0;
+        if (clear.right)
+            right = 0;
+        auto &side = style.floating == FloatSide::Left ? left : right;
+        side += max(0., width);
+        widest = max(widest, left + right);
+    }
+};
+
 auto marker_text(ListStyle style, int number) -> String {
     switch (style) {
     case ListStyle::None:
@@ -385,15 +400,17 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
         return measured_width(measured->width);
     }
     const auto height = content_height_basis(format, height_basis, border.vertical() + padding.vertical(), margin.vertical(), false);
-    Scalar maximum {}, float_width {};
+    Scalar maximum {};
+    IntrinsicFloats floats;
     Paragraph source;
     auto flush = [&]() -> Result<empty, Error> {
-        if (source.text.is_empty())
+        if (source.text.is_empty() && floats.widest == 0)
             return Ok(empty {});
+        Scalar advance {};
         if (source.atomic_only && !source.images.is_empty()) {
             const bool wrap = format.white_space == WhiteSpace::Normal || format.white_space == WhiteSpace::PreWrap;
             const bool single = (mode == IntrinsicWidth::MinContent && wrap) || format.writing_mode != WritingMode::HorizontalTb;
-            Scalar advance {}, space {};
+            Scalar space {};
             if (!single) {
                 auto metrics = atomic_metrics(source, format, false);
                 if (!metrics)
@@ -404,19 +421,16 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
                 const auto item = source.images[i].size.width;
                 advance = single ? max(advance, item) : advance + item + (source.placements[i].space_before ? space : 0.);
             }
-            maximum = max(maximum, advance);
-            float_width = 0;
-            source = {};
-            return Ok(empty {});
+        } else if (!source.text.is_empty()) {
+            auto measured = measure_paragraph(source, format, width, Some(IntrinsicWidth(mode)), id);
+            if (!measured)
+                return Err(measured.unwrap_err());
+            advance = (*measured)->size.width;
+            if (!valid_extent(advance))
+                return Err(Error::Backend);
         }
-        auto measured = measure_paragraph(source, format, width, Some(IntrinsicWidth(mode)), id);
-        if (!measured)
-            return Err(measured.unwrap_err());
-        const auto advance = (*measured)->size.width;
-        if (!valid_extent(advance))
-            return Err(Error::Backend);
-        maximum = max(maximum, advance);
-        float_width = 0;
+        maximum = max(maximum, advance + floats.widest);
+        floats = {};
         source = {};
         return Ok(empty {});
     };
@@ -469,6 +483,23 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
             if (!participates(document_.node(child)) || child_style.display == Display::None || out_of_flow(child_style.position) ||
                 document_.node(child).top_layer != TopLayerKind::None)
                 continue;
+            if (child_style.floating != FloatSide::None) {
+                auto contribution = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
+                if (!contribution)
+                    return Err(contribution.unwrap_err());
+                // Floats may stack at min-content, but share the unwrapped line at max-content.
+                if (mode == IntrinsicWidth::MinContent)
+                    maximum = max(maximum, *contribution);
+                else
+                    floats.add(child_style, *contribution);
+                continue;
+            }
+            if (floats.widest > 0 && document_.node(child).role == ContentRole::LineBreak) {
+                auto measured = flush();
+                if (!measured)
+                    return Err(measured.unwrap_err());
+                continue;
+            }
             if (child_style.display == Display::Inline || child_style.atomic_inline()) {
                 auto added = inline_content(source, child, width, {}, depth + 1, height, Some(IntrinsicWidth(mode)));
                 if (!added)
@@ -481,11 +512,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
             auto child_width = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
             if (!child_width)
                 return Err(child_width.unwrap_err());
-            if (child_style.floating == FloatSide::None || child_style.clear != ClearSide::None)
-                float_width = 0;
-            maximum = max(maximum, float_width + *child_width);
-            if (child_style.floating != FloatSide::None)
-                float_width += *child_width;
+            maximum = max(maximum, *child_width);
         }
         if (!contents)
             source.generated(format.after, {}, width, height);

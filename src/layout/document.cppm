@@ -20,6 +20,27 @@ inline constexpr Color disabled_text_color { 128, 128, 128, 255 };
 
 struct GridLayout;
 
+struct ClearedSides {
+    bool left, right;
+};
+constexpr auto cleared_sides(ClearSide side, Direction direction) -> ClearedSides {
+    switch (side) {
+    case ClearSide::Left:
+        return { true, false };
+    case ClearSide::Right:
+        return { false, true };
+    case ClearSide::InlineStart:
+        return { direction != Direction::Rtl, direction == Direction::Rtl };
+    case ClearSide::InlineEnd:
+        return { direction == Direction::Rtl, direction != Direction::Rtl };
+    case ClearSide::Both:
+        return { true, true };
+    case ClearSide::None:
+        return {};
+    }
+    return {};
+}
+
 struct FloatContext {
     struct Exclusion {
         bool left, occupies;
