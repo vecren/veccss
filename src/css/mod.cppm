@@ -310,6 +310,7 @@ using GridLineList = Option<rstd::sync::Arc<Vec<GridLineNames>>>;
 using GridLineName = Option<rstd::sync::Arc<String>>;
 struct GridStyle {
     static constexpr Index track_limit = 16384;
+    Option<FlexAlign> justify_self, justify_items;
     // Negative lines count from the end of the explicit tracks.
     int row {}, row_end {}, column {}, column_end {};
     Index row_start_span {}, row_end_span {};
@@ -347,11 +348,30 @@ enum class TimingFunction { Ease,
                             EaseOut,
                             EaseInOut,
                             StepStart,
-                            StepEnd };
+                            StepEnd,
+                            CubicBezier,
+                            Steps };
+
+struct Easing {
+    enum class Position { End,
+                          Start,
+                          JumpStart,
+                          JumpBoth,
+                          JumpNone };
+    TimingFunction kind { TimingFunction::Ease };
+    Position position { Position::End };
+    Scalar arguments[4] {};
+    unsigned calculations {};
+
+    static auto parse(ref<str> input) -> Option<Easing>;
+    auto computed() const -> Easing;
+    auto serialize() const -> String;
+};
+using EasingList = Option<rstd::sync::Arc<Vec<Easing>>>;
 
 struct Transition {
     TransitionProperty property { TransitionProperty::All };
-    TimingFunction timing { TimingFunction::Ease };
+    Easing timing;
     Scalar duration_ms {}, delay_ms {};
     auto easing() const -> String;
     auto includes_opacity() const -> bool {
@@ -363,6 +383,11 @@ struct FontFeature {
     Index tag;
     Index value;
     auto operator==(const FontFeature &) const -> bool = default;
+};
+struct FontVariation {
+    Index tag;
+    Scalar value;
+    auto operator==(const FontVariation &) const -> bool = default;
 };
 struct Shadow {
     Point offset;
@@ -421,6 +446,7 @@ struct ComputedStyle {
     }
     Scalar opacity { 1 };
     Transition transition;
+    EasingList animation_timing;
     bool transformed {};
     Length translate_x, translate_y;
     Scalar scale { 1 };
@@ -445,7 +471,7 @@ struct ComputedStyle {
         return scroll_spacing ? **scroll_spacing : initial;
     }
     BorderStyle border_style[4] {};
-    Length border_radius;
+    Length border_radius[4];
     Vec<Shadow> box_shadows, text_shadows;
     Option<Scalar> backdrop_blur;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
@@ -477,6 +503,7 @@ struct ComputedStyle {
     String font_family;
     Vec<String> font_fallbacks;
     Vec<FontFeature> font_features;
+    Vec<FontVariation> font_variations;
     Scalar font_size { 16 }, line_height {};
     Length letter_spacing;
     bool normal_line_height { true };
@@ -504,7 +531,12 @@ struct GeneratedText {
     String text;
     ComputedStyle style;
     bool has_content { true }, participates { true };
-    auto is_box() const -> bool { return participates && (style.atomic_inline() || out_of_flow(style.position)); }
+    auto is_flow_block() const -> bool {
+        return participates && style.display == Display::Block && !out_of_flow(style.position);
+    }
+    auto is_box() const -> bool {
+        return participates && (style.display == Display::Block || style.atomic_inline() || out_of_flow(style.position));
+    }
 };
 
 template <class F>
@@ -555,8 +587,27 @@ struct FontDescriptor {
     unsigned weight { 400 };
     bool italic {};
     unsigned weight_end {};
+    Scalar width { 100 }, width_end { 100 };
+    String stretch;
+
+    struct Distance {
+        bool alternate;
+        Scalar width;
+        unsigned style_weight;
+        auto operator<=(const Distance &other) const -> bool {
+            if (alternate != other.alternate)
+                return !alternate;
+            if (width != other.width)
+                return width < other.width;
+            return style_weight <= other.style_weight;
+        }
+    };
+    auto clone() const -> FontDescriptor {
+        return { family.clone(), weight, italic, weight_end, width, width_end, stretch.clone() };
+    }
     auto set_weight(ref<str> value) -> bool;
-    auto distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned>;
+    auto set_stretch(ref<str> value) -> bool;
+    auto distance(ref<str> name, unsigned requested, bool slanted, Scalar requested_width = 100) const -> Option<Distance>;
 };
 struct FontFace {
     FontDescriptor descriptor;

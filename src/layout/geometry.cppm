@@ -2,6 +2,7 @@ module veccss:layout.geometry;
 import rstd;
 import :model;
 import :css;
+import :layout;
 
 using namespace rstd::prelude;
 using rstd::cmp::max;
@@ -35,8 +36,8 @@ auto border_edges(const ComputedStyle &format, Scalar width) -> BoxEdges;
 auto padding_edges(Edges padding, Scalar width, Scalar font) -> BoxEdges;
 auto padding_edges(const ComputedStyle &format, Scalar width) -> BoxEdges;
 auto inset(Rect box, BoxEdges edges) -> Rect;
-auto corner_radius(Rect box, const ComputedStyle &style) -> Scalar;
-auto inner_radius(Rect box, Rect inner, Scalar radius) -> Scalar;
+auto corner_radius(Rect box, const ComputedStyle &style) -> CornerRadii;
+auto inner_radius(Rect box, Rect inner, CornerRadii radius) -> CornerRadii;
 
 auto flex_alignment(const FlexStyle &container, const ComputedStyle &item) -> FlexAlign;
 auto content_height_basis(const ComputedStyle &style, Option<Scalar> height, Scalar vertical,

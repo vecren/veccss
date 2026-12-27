@@ -108,8 +108,13 @@ auto copy_descendants(const Document &source, NodeId root, NodeId result, bool d
     return true;
 }
 
-auto count_descendants(const Document &source, NodeId root, bool deep, CopyKind kind, usize &count, usize limit) -> bool {
-    return copy_descendants(source, root, root, deep, kind, [&](CopyEdge, NodeId child, NodeId) {
+auto count_descendants(const Document &source, NodeId root, bool deep, CopyKind kind, usize &count, usize limit,
+                       bool needs_template_document = false) -> bool {
+    return copy_descendants(source, root, root, deep, kind, [&](CopyEdge edge, NodeId child, NodeId) {
+        if (edge == CopyEdge::Template && needs_template_document) {
+            needs_template_document = false;
+            ++count;
+        }
         return ++count > limit ? no_node : child;
     });
 }
@@ -234,7 +239,9 @@ auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Recl
                                  tree.node(id).kind == NodeKind::Document)))
         return Err(Error::InvalidInput);
     usize count { 1 };
-    if (count > limit || !count_descendants(tree, id, deep, CopyKind::Clone, count, limit))
+    const auto owner = document == no_node ? tree.node(id).document : document;
+    const bool needs_document = tree.node(id).kind == NodeKind::Document || tree.node(owner).template_document == no_node;
+    if (count > limit || !count_descendants(tree, id, deep, CopyKind::Clone, count, limit, needs_document))
         return Err(Error::Limit);
     if (!can_insert(count, limit, reclaim) || !tree.contains(id) || (document != no_node && !tree.contains(document)))
         return Err(Error::Limit);
@@ -269,8 +276,10 @@ auto HtmlDocument::set_inner_html(NodeId id, ref<str> markup, usize limit, Optio
         return Err(parsed.unwrap_err());
     const auto &fragment = parsed->tree;
     const bool is_template = tree.node(id).is_html() && tree.node(id).name.as_str() == "template"_str;
-    const auto added = fragment.node_count() - usize(1) +
-                       usize(is_template && tree.node(id).template_contents == no_node ? 1 : 0);
+    auto added = fragment.node_count() - usize(1) + (is_template ? tree.template_contents_cost(id) : usize {});
+    if (fragment.node(fragment.root()).template_document != no_node &&
+        (is_template || tree.node(tree.node(id).document).template_document != no_node))
+        --added;
     if (!can_insert(added, limit, reclaim) || !tree.contains(id))
         return Err(Error::Limit);
     if (is_template)

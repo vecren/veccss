@@ -18,6 +18,7 @@ struct TextStyle {
     slice<Shadow> shadows;
     Scalar letter_spacing {};
     slice<FontFeature> font_features;
+    slice<FontVariation> font_variations;
     auto operator==(const TextStyle &) const -> bool = default;
 };
 struct TextSpan {
@@ -156,6 +157,22 @@ struct ImagePaint {
     bool reversed {};
 };
 
+struct CornerRadii {
+    Scalar top_left {}, top_right {}, bottom_right {}, bottom_left {};
+    constexpr CornerRadii(Scalar all = 0) : CornerRadii(all, all, all, all) {}
+    constexpr CornerRadii(Scalar tl, Scalar tr, Scalar br, Scalar bl)
+        : top_left(tl), top_right(tr), bottom_right(br), bottom_left(bl) {}
+    auto operator==(const CornerRadii &) const -> bool = default;
+    explicit operator bool() const { return top_left || top_right || bottom_right || bottom_left; }
+    auto uniform() const -> bool { return *this == CornerRadii(top_left); }
+    auto scaled(Scalar scale) const -> CornerRadii {
+        if (scale < 0)
+            return { -bottom_right * scale, -bottom_left * scale, -top_left * scale, -top_right * scale };
+        return { top_left * scale, top_right * scale, bottom_right * scale, bottom_left * scale };
+    }
+    auto normalized(Rect bounds) const -> CornerRadii;
+};
+
 struct SolidBorder {
     struct Segment {
         Point outer_start, outer_end, inner_end, inner_start;
@@ -163,14 +180,15 @@ struct SolidBorder {
     Rect bounds;
     Option<Rect> clip;
     Color color;
-    Scalar width, radius;
+    Scalar width;
+    CornerRadii radius;
     unsigned sides; // Clockwise bits starting at the top.
     Option<Segment> segment;
 };
 using RoundedBorder = SolidBorder;
 struct RoundedClip {
     Rect bounds;
-    Scalar radius {};
+    CornerRadii radius;
     auto contains(Point point) const -> bool;
 };
 struct PaintedBackdrop {
@@ -287,7 +305,7 @@ class Layout {
         NodeId hit_group { no_node };
         auto visual_bounds() const -> Rect { return transform.map_rect(bounds); }
         auto geometry() const -> BoxGeometry;
-        Scalar radius {};
+        CornerRadii radius;
         Index rounded_clip { no_node }, overflow_clip { no_node };
     };
     enum class Kind { Fill,
@@ -315,7 +333,7 @@ class Layout {
         Rect tile;
         BackgroundRepeat repeat { BackgroundRepeat::NoRepeat };
         ImageRendering rendering { ImageRendering::Auto };
-        Scalar radius {};
+        CornerRadii radius;
         NodeId editor { no_node };
         Option<Rect> clip;
         Scalar opacity { 1 };
@@ -465,6 +483,7 @@ class ParagraphCache {
         Vec<TextSpan> spans;
         Vec<Vec<Shadow>> shadows;
         Vec<Vec<FontFeature>> font_features;
+        Vec<Vec<FontVariation>> font_variations;
         Vec<InlineImage> images;
         Vec<LinkRange> links;
         Vec<InlineRange> inlines;

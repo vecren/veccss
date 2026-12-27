@@ -285,7 +285,7 @@ auto StyleResolver::generated(Option<Box<Winners>> &winners, NodeId host, bool a
             const bool hidden_zero = box.display == Display::Block && box.visibility == Visibility::Hidden && box.height == Length {};
             parent.clears_floats_after = hidden_zero || content->is_empty() || (collapses && trim(content->as_str())->is_empty());
         }
-        participates = !content->is_empty() && box.display == Display::Inline;
+        participates = content->is_empty() ? box.display == Display::Block : box.display == Display::Inline;
     }
     const bool specified = content.is_some();
     return Some(Box<GeneratedText>::make(GeneratedText {
@@ -390,9 +390,10 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
         style.vertical_align = parent.vertical_align;
     else if (out_of_flow(style.position) || style.floating != FloatSide::None || box_parent.is_flex() || box_parent.is_grid())
         style.display = style.blockified();
-    // An inline descendant cannot remove an ancestor's propagated decoration.
-    style.underline |= parent.underline;
-    style.strike |= parent.strike;
+    if (!style.atomic_inline() && style.floating == FloatSide::None && !out_of_flow(style.position)) {
+        style.underline |= parent.underline;
+        style.strike |= parent.strike;
+    }
     style.before = generated(cascade.parts[unsigned(PseudoElement::Before)], id, false);
     style.after = generated(cascade.parts[unsigned(PseudoElement::After)], id, true);
     if (node.role == ContentRole::Progress) {

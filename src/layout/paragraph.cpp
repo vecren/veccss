@@ -30,7 +30,7 @@ void text_runs(ref<str> source, auto visit) {
 auto text_style(const ComputedStyle &style) -> TextStyle {
     const auto color = style.visibility == Visibility::Visible ? (style.text_fill_color ? *style.text_fill_color : style.color) : Color {};
     const auto shadows = style.visibility == Visibility::Visible ? style.text_shadows.as_slice() : slice<Shadow> {};
-    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing.used(style.font_size, style.font_size), style.font_features.as_slice() };
+    return { style.font_family.as_str(), color, style.font_size, style.font_weight, style.italic, style.underline, style.strike, style.vertical_align, style.font_fallbacks.as_slice(), style.line_height, shadows, style.letter_spacing.used(style.font_size, style.font_size), style.font_features.as_slice(), style.font_variations.as_slice() };
 }
 
 void LinkLabel::append(ref<str> input) {
@@ -80,7 +80,7 @@ void Paragraph::append(ref<str> source, const ComputedStyle &style, Link link) {
 
 void Paragraph::generated(const Option<Box<GeneratedText>> &content, Link link,
                           Scalar width, Option<Scalar> height, Option<usize> container) {
-    if (!content || !(*content)->participates)
+    if (!content || !(*content)->participates || (*content)->is_flow_block())
         return;
     const auto &style = (*content)->style;
     if ((*content)->is_box()) {
@@ -153,6 +153,8 @@ void Paragraph::object(NodeId id, ref<str> source, const ComputedStyle &style, S
     needs_atomic_layout |= placement.box.is_some() || edge;
     auto object_style = text_style(style);
     object_style.line_height = 0;
+    object_style.underline = false;
+    object_style.strike = false;
     add("\uFFFC"_str, object_style, link, edge || style.vertical_align == VerticalAlign::Baseline);
     if (style.vertical_shift != Length {})
         baseline = Some(baseline.unwrap_or(Scalar(size.height)) + style.vertical_shift.used(style.line_height, style.font_size));
@@ -560,13 +562,15 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
         paragraph.append(node.text.as_str(), format, link);
     else if (node.role == ContentRole::LineBreak)
         paragraph.line_break(format, link);
-    else if (node.has_image() || node.role == ContentRole::Frame) {
+    else if (const bool replaced = node.has_image() || node.role == ContentRole::Frame;
+             replaced || (node.role == ContentRole::Image && node.children.is_empty() && node.attribute("alt"_str).unwrap_or(""_str)->is_empty())) {
+        if (!replaced && !format.atomic_inline() && format.width.unit == LengthUnit::Auto && format.height.unit == LengthUnit::Auto)
+            return Ok(empty {});
         const auto size = inline_replaced_size(id, format, width, height);
         if (!valid_extent(size.width) || !valid_extent(size.height))
             return Err(Error::Limit);
-        paragraph.object(id, node, format, size, link, { .relative = relative_offset(format, width, height) });
-    } else if (node.role == ContentRole::Image && node.children.is_empty() && node.attribute("alt"_str).unwrap_or(""_str)->is_empty()) {
-        return Ok(empty {});
+        if (replaced || size.width || size.height)
+            paragraph.object(id, node, format, size, link, { .relative = relative_offset(format, width, height) });
     } else if (node.is_replaced_control() || (format.atomic_inline() && node.role == ContentRole::Normal)) {
         Placement placement { .containing_height = height, .external_margins = true };
         if (intrinsic) {

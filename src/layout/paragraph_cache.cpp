@@ -25,6 +25,10 @@ ParagraphCache::Entry::Entry(const TextRequest &input, const rstd::sync::Arc<Par
             font_features.push(Vec<FontFeature>::from(style.font_features));
             style.font_features = font_features[font_features.len() - usize(1)].as_slice();
         }
+        if (!style.font_variations.is_empty()) {
+            font_variations.push(Vec<FontVariation>::from(style.font_variations));
+            style.font_variations = font_variations[font_variations.len() - usize(1)].as_slice();
+        }
         if (!style.shadows.is_empty()) {
             shadows.push(Vec<Shadow>::from(style.shadows));
             style.shadows = shadows[shadows.len() - usize(1)].as_slice();
@@ -81,6 +85,8 @@ void ParagraphCache::remember(NodeId owner, const TextRequest &request, const rs
         add(style.font_family);
         if (!style.font_features.is_empty())
             bytes += usize(sizeof(Vec<FontFeature>)) + style.font_features.len() * usize(sizeof(FontFeature));
+        if (!style.font_variations.is_empty())
+            bytes += usize(sizeof(Vec<FontVariation>)) + style.font_variations.len() * usize(sizeof(FontVariation));
         if (!style.shadows.is_empty())
             bytes += usize(sizeof(Vec<Shadow>)) + style.shadows.len() * usize(sizeof(Shadow));
         for (const auto &name : style.font_fallbacks)

@@ -34,9 +34,14 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         if (id == root() || !contains(id) || node(id).storage_parent() != no_node)
             continue;
         const auto start = free_.len();
-        auto cursor = TreeCursor(*this, id, true, true);
-        while (auto item = cursor.next())
-            free_.push(NodeId(*item));
+        auto release = [&](NodeId start) {
+            auto cursor = TreeCursor(*this, start, true, true);
+            while (auto item = cursor.next())
+                free_.push(NodeId(*item));
+        };
+        release(id);
+        if (node(id).template_document != no_node)
+            release(node(id).template_document);
         for (auto i = start; i < free_.len(); ++i) {
             controls_.remove(free_[i]);
             option_texts_.remove(free_[i]);
@@ -157,12 +162,29 @@ auto Document::create_fragment(NodeId document) -> NodeId {
     return append(no_node, { .kind = NodeKind::DocumentFragment, .document = document });
 }
 
+auto Document::ensure_template_document(NodeId document) -> NodeId {
+    if (node(document).template_document == no_node) {
+        const auto inert = create_document(node(document).format);
+        nodes_[usize(document)].template_document = inert;
+        nodes_[usize(inert)].template_owner = document;
+        // Nested templates share the enclosing template contents owner.
+        nodes_[usize(inert)].template_document = inert;
+    }
+    return node(document).template_document;
+}
+
+auto Document::template_contents_cost(NodeId id) const -> usize {
+    if (node(id).template_contents != no_node)
+        return {};
+    return usize(node(node(id).document).template_document == no_node ? 2 : 1);
+}
+
 auto Document::ensure_template_contents(NodeId id, bool transfer_children) -> NodeId {
     if (!contains(id) || !node(id).is_html() || node(id).name.as_str() != "template"_str ||
         node(id).shadow_root != no_node)
         return no_node;
     if (node(id).template_contents == no_node) {
-        const auto fragment = create_fragment(node(id).document);
+        const auto fragment = create_fragment(ensure_template_document(node(id).document));
         if (transfer_children && !move_children(id, fragment))
             return no_node;
         nodes_[usize(fragment)].template_owner = id;
@@ -186,8 +208,16 @@ void Document::adopt(NodeId id, NodeId document) {
     if (node(id).document == document)
         return;
     auto cursor = TreeCursor(*this, id, true, true);
-    while (auto child = cursor.next())
-        nodes_[usize(*child)].document = document;
+    while (auto child = cursor.next()) {
+        auto owner = document;
+        if (*child != id) {
+            const auto parent = node(*child).storage_parent();
+            owner = node(parent).document;
+            if (node(*child).template_owner != no_node)
+                owner = ensure_template_document(owner);
+        }
+        nodes_[usize(*child)].document = owner;
+    }
 }
 
 void Document::reparent(NodeId parent, NodeId child, NodeId reference, bool moving) {
@@ -352,22 +382,22 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
         return false;
     if (host_including_contains(from, to))
         return false;
-    auto &children = nodes_[usize(from)].children;
     if (node(to).kind != NodeKind::Document)
-        for (auto child : children)
+        for (auto child : node(from).children)
             if (node(child).kind == NodeKind::DocumentType)
                 return false;
-    auto &destination = nodes_[usize(to)].children;
-    destination.reserve(children.len());
+    const auto count = node(from).children.len();
+    nodes_[usize(to)].children.reserve(count);
     before_removal(from);
-    for (auto child : children) {
+    for (usize i {}; i < count; ++i) {
+        const auto child = node(from).children[i];
         options_removed(from, child);
         clear_interaction_state(child);
         adopt(child, node(to).document);
         nodes_[usize(child)].parent = to;
-        destination.push(NodeId(child));
+        nodes_[usize(to)].children.push(NodeId(child));
     }
-    children.clear();
+    nodes_[usize(from)].children.clear();
     invalidate_children(from);
     invalidate_children(to);
     update_text_controls(from);

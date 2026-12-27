@@ -92,9 +92,10 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             (**masks)(MaskOp::BeginLayer);
         if (closing)
             (**masks)(MaskOp::BeginMask);
-        const bool round_image = clips && draw.radius > 0 && (draw.kind == Kind::Image || draw.kind == Kind::Frame);
-        if (round_image)
-            (*clips->push)(RoundedClip { draw.bounds, draw.radius * scale });
+        const auto corners = draw.radius.scaled(draw.scale);
+        const bool clip_corners = clips && corners && (draw.kind == Kind::Image || draw.kind == Kind::Frame || ((draw.kind == Kind::Background || draw.kind == Kind::Fill) && (!corners.uniform() || draw.clip)));
+        if (clip_corners)
+            (*clips->push)(RoundedClip { draw.bounds, corners });
         auto fill = [&](Rect bounds, Scalar radius = 0) {
             if (draw.clip)
                 bounds = clipped(bounds, *draw.clip);
@@ -106,7 +107,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         switch (draw.kind) {
         case Kind::Backdrop:
             if (backdrops)
-                (**backdrops)({ { draw.bounds, draw.radius * scale }, draw.clip, draw.backdrop_sigma * scale, draw.opacity });
+                (**backdrops)({ { draw.bounds, corners }, draw.clip, draw.backdrop_sigma * scale, draw.opacity });
             break;
         case Kind::Shadow: {
             if (!shadows || !draw.color.alpha)
@@ -126,16 +127,18 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             const auto ink = shadow.inset ? box : Rect { caster.x - edge, caster.y - edge, caster.width + 2 * edge, caster.height + 2 * edge };
             if (!visible(ink))
                 break;
-            const auto radius = draw.radius * scale;
-            auto extended = radius + spread;
-            if (spread > radius) {
-                const auto fraction = 1 - radius / spread;
-                extended -= spread * fraction * fraction * fraction;
-            }
-            extended = max(0., min(extended, min(caster.width, caster.height) / 2));
+            const auto extend = [&](Scalar radius) {
+                auto value = radius + spread;
+                if (spread > radius) {
+                    const auto fraction = 1 - radius / spread;
+                    value -= spread * fraction * fraction * fraction;
+                }
+                return max(0., value);
+            };
+            const CornerRadii extended { extend(corners.top_left), extend(corners.top_right), extend(corners.bottom_right), extend(corners.bottom_left) };
             auto color = draw.color;
             color.alpha = static_cast<unsigned char>(color.alpha * draw.opacity + .5);
-            (**shadows)({ { box, radius }, { caster, extended }, ink, draw.clip, color, sigma, shadow.inset });
+            (**shadows)({ { box, corners }, { caster, extended.normalized(caster) }, ink, draw.clip, color, sigma, shadow.inset });
             break;
         }
         case Kind::Background:
@@ -146,7 +149,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             [[fallthrough]];
         case Kind::Fill:
             if (draw.bounds.width > 0 && draw.bounds.height > 0)
-                fill(draw.bounds, draw.radius * scale);
+                fill(draw.bounds, !clip_corners && corners.uniform() ? corners.top_left : 0.);
             break;
         case Kind::Segment:
         case Kind::Border: {
@@ -156,7 +159,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             if (borders) {
                 auto color = draw.color;
                 color.alpha = static_cast<unsigned char>(color.alpha * draw.opacity + 0.5);
-                SolidBorder border { draw.bounds, draw.clip, color, w, draw.radius * scale, sides };
+                SolidBorder border { draw.bounds, draw.clip, color, w, corners, sides };
                 if (draw.kind == Kind::Segment)
                     border.segment = Some(border_segment(draw.bounds, sides, draw.join_start * scale, draw.join_end * scale));
                 (**borders)(border);
@@ -286,7 +289,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             break;
         }
         }
-        if (round_image)
+        if (clip_corners)
             (*clips->pop)();
         if (draw.text_clip) {
             (**masks)(MaskOp::BeginMask);

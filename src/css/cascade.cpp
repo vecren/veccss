@@ -14,6 +14,21 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss::css {
+static void order_settings(auto &settings) {
+    if (settings.len() < usize(2))
+        return;
+    rstd::slice_::sort_by_key(settings.as_mut_slice().as_mut_ref(), [](const auto &setting) {
+        return u32(setting.tag);
+    });
+    usize count {};
+    for (auto setting : settings) {
+        if (count != usize() && settings[count - usize(1)].tag == setting.tag)
+            --count;
+        settings[count++] = setting;
+    }
+    settings.truncate(count);
+}
+
 auto Winner::outranks(const Winner &other) const -> bool {
     return !other.declaration || (rank != other.rank ? rank > other.rank : in_line != other.in_line ? in_line
                                                                        : weight != other.weight     ? weight > other.weight
@@ -191,6 +206,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::TransitionTimingFunction:
         style.transition.timing = other.transition.timing;
         break;
+    case P::AnimationTimingFunction:
+        style.animation_timing = other.animation_timing.clone();
+        break;
     case P::TransitionProperty:
         style.transition.property = other.transition.property;
         break;
@@ -250,6 +268,12 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::JustifyContent:
         style.flex.justify = other.flex.justify;
         break;
+    case P::JustifyItems:
+        style.grid.justify_items = other.grid.justify_items;
+        break;
+    case P::JustifySelf:
+        style.grid.justify_self = other.grid.justify_self;
+        break;
     case P::AlignSelf:
         style.flex.align_self = other.flex.align_self;
         break;
@@ -288,9 +312,14 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.border_side_colors[side] = Some(other.border_color_at(side));
         break;
     }
-    case P::BorderRadius:
-        style.border_radius = other.border_radius;
+    case P::BorderTopLeftRadius:
+    case P::BorderTopRightRadius:
+    case P::BorderBottomRightRadius:
+    case P::BorderBottomLeftRadius: {
+        const auto corner = unsigned(property) - unsigned(P::BorderTopLeftRadius);
+        style.border_radius[corner] = other.border_radius[corner];
         break;
+    }
     case P::BackdropFilter:
         style.backdrop_blur = other.backdrop_blur;
         break;
@@ -434,6 +463,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::FeatureSettings:
         style.font_features = other.font_features.clone();
+        break;
+    case P::VariationSettings:
+        style.font_variations = other.font_variations.clone();
         break;
     case P::Family:
         style.font_family = other.font_family.clone();
@@ -624,7 +656,10 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.transition.duration_ms = *declaration.number;
         break;
     case P::TransitionTimingFunction:
-        style.transition.timing = lookup(value, timing_functions).unwrap();
+        style.transition.timing = (**declaration.easing)[usize()];
+        break;
+    case P::AnimationTimingFunction:
+        style.animation_timing = declaration.easing.clone();
         break;
     case P::TransitionProperty:
         style.transition.property = lookup(value, transition_properties).unwrap();
@@ -701,6 +736,12 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::JustifyContent:
         style.flex.justify = lookup(value, justify_contents).unwrap();
         break;
+    case P::JustifyItems:
+        style.grid.justify_items = lookup(value, align_items);
+        break;
+    case P::JustifySelf:
+        style.grid.justify_self = lookup(value, align_items);
+        break;
     case P::AlignSelf:
         style.flex.align_self = lookup(value, align_items);
         break;
@@ -743,8 +784,11 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.border_side_colors[unsigned(property) - unsigned(P::BorderTopColor)] =
             resolved_color(value, parent.color, style.color);
         break;
-    case P::BorderRadius:
-        style.border_radius = dimension();
+    case P::BorderTopLeftRadius:
+    case P::BorderTopRightRadius:
+    case P::BorderBottomRightRadius:
+    case P::BorderBottomLeftRadius:
+        style.border_radius[unsigned(property) - unsigned(P::BorderTopLeftRadius)] = dimension();
         break;
     case P::BackdropFilter:
         style.backdrop_blur = same_keyword(value, "none"_str) ? None<Scalar>() : Some(dimension().used(0, style.font_size));
@@ -896,23 +940,14 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderLeftStyle:
         style.border_style[border_index(property)] = lookup(value, border_styles).unwrap();
         break;
-    case P::FeatureSettings: {
-        auto &features = style.font_features;
-        features = declaration.features.clone();
-        if (features.len() > usize(1)) {
-            rstd::slice_::sort_by_key(features.as_mut_slice().as_mut_ref(), [](const FontFeature &f) {
-                return u32(f.tag);
-            });
-            usize count {};
-            for (auto feature : features) {
-                if (count != usize() && features[count - usize(1)].tag == feature.tag)
-                    --count;
-                features[count++] = feature;
-            }
-            features.truncate(count);
-        }
+    case P::FeatureSettings:
+        style.font_features = declaration.features.clone();
+        order_settings(style.font_features);
         break;
-    }
+    case P::VariationSettings:
+        style.font_variations = declaration.variations.clone();
+        order_settings(style.font_variations);
+        break;
     case P::Family: {
         auto names = family(value).unwrap();
         style.font_family = rstd::move(names.first);

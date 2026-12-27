@@ -43,6 +43,7 @@ constexpr Keyword<Property> properties[] {
     { "transition-duration"_str, P::TransitionDuration },
     { "transition-delay"_str, P::TransitionDelay },
     { "transition-timing-function"_str, P::TransitionTimingFunction },
+    { "animation-timing-function"_str, P::AnimationTimingFunction },
     { "flex-direction"_str, P::FlexDirection },
     { "flex-wrap"_str, P::FlexWrap },
     { "flex-grow"_str, P::FlexGrow },
@@ -56,6 +57,8 @@ constexpr Keyword<Property> properties[] {
     { "grid-template-rows"_str, P::GridTemplateRows },
     { "grid-template-columns"_str, P::GridTemplateColumns },
     { "justify-content"_str, P::JustifyContent },
+    { "justify-items"_str, P::JustifyItems },
+    { "justify-self"_str, P::JustifySelf },
     { "align-items"_str, P::AlignItems },
     { "align-content"_str, P::AlignContent },
     { "align-self"_str, P::AlignSelf },
@@ -73,7 +76,10 @@ constexpr Keyword<Property> properties[] {
     { "border-right-color"_str, P::BorderRightColor },
     { "border-bottom-color"_str, P::BorderBottomColor },
     { "border-left-color"_str, P::BorderLeftColor },
-    { "border-radius"_str, P::BorderRadius },
+    { "border-top-left-radius"_str, P::BorderTopLeftRadius },
+    { "border-top-right-radius"_str, P::BorderTopRightRadius },
+    { "border-bottom-right-radius"_str, P::BorderBottomRightRadius },
+    { "border-bottom-left-radius"_str, P::BorderBottomLeftRadius },
     { "backdrop-filter"_str, P::BackdropFilter },
     { "box-shadow"_str, P::BoxShadow },
     { "text-shadow"_str, P::TextShadow },
@@ -159,6 +165,7 @@ constexpr Keyword<Property> properties[] {
     { "border-block-end-color"_str, P::BorderBlockEndColor },
     { "font-family"_str, P::Family },
     { "font-feature-settings"_str, P::FeatureSettings },
+    { "font-variation-settings"_str, P::VariationSettings },
     { "font-size"_str, P::Size },
     { "font-weight"_str, P::Weight },
     { "font-style"_str, P::Italic },
@@ -483,7 +490,7 @@ void serialize_quoted(String &result, ref<str> value) {
     result.push_ascii('"');
 }
 
-void serialize_features(String &result, slice<FontFeature> features) {
+static void serialize_settings(String &result, auto features, bool omit_one) {
     if (features.is_empty())
         return result.push_str("normal"_str);
     for (usize i {}; i < features.len(); ++i) {
@@ -494,9 +501,17 @@ void serialize_features(String &result, slice<FontFeature> features) {
         for (int shift = 24; shift >= 0; shift -= 8)
             tag.push_ascii((feature.tag >> shift) & 255);
         serialize_quoted(result, tag.as_str());
-        if (feature.value != 1)
+        if (!omit_one || feature.value != 1)
             result.push_str(rstd::format(" {}", feature.value).as_str());
     }
+}
+
+void serialize_features(String &result, slice<FontFeature> features) {
+    serialize_settings(result, features, true);
+}
+
+void serialize_variations(String &result, slice<FontVariation> variations) {
+    serialize_settings(result, variations, false);
 }
 
 auto grid_edge_text(int number, Index span, const GridLineName &name) -> String {
@@ -556,7 +571,7 @@ auto ComputedStyle::svg_presentation(bool root) const -> String {
             declarations.push_str(property_value(name).as_str());
         declarations.push_ascii(';');
     };
-    if (explicit_color)
+    if (explicit_color || (root && color != Color { 0, 0, 0, 255 }))
         declarations = rstd::format("color:{};", property_value("color"_str));
     if (explicit_fill || (root && (fill.kind != SvgPaint::Kind::Solid || fill.color != Color { 0, 0, 0, 255 })))
         append("fill"_str, fill);
@@ -574,7 +589,7 @@ auto keyword(const auto &table, auto value) -> String {
 }
 } // namespace
 
-auto Transition::easing() const -> String { return keyword(timing_functions, timing); }
+auto Transition::easing() const -> String { return timing.serialize(); }
 
 auto ComputedStyle::pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing) const -> String {
     const auto &pseudo = side == GeneratedPseudo::After ? after : before;
@@ -697,6 +712,11 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         serialize_features(result, font_features.as_slice());
         return result;
     }
+    if (name == "font-variation-settings"_str) {
+        String result;
+        serialize_variations(result, font_variations.as_slice());
+        return result;
+    }
     if (name == "letter-spacing"_str)
         return letter_spacing == Length {} ? String::make("normal"_str) : dimension(letter_spacing);
     if (name == "transform"_str) {
@@ -727,6 +747,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         }
         return output;
     };
+    if (name == "border-radius"_str)
+        return sides(border_radius, dimension);
     if (name == "border-style"_str)
         return sides(border_style, [&](BorderStyle value) {
             return keyword(border_styles, value);
@@ -743,6 +765,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(values, dimension);
     }
     const auto p = lookup(name, properties);
+    if (p && *p >= P::BorderTopLeftRadius && *p <= P::BorderBottomLeftRadius)
+        return dimension(border_radius[unsigned(*p) - unsigned(P::BorderTopLeftRadius)]);
     if (p && *p >= P::InlineSize)
         return property_value(property_name(physical_property(*p, writing_mode, direction)), reference_box);
     if (p && *p == P::OverflowWrap)
@@ -807,6 +831,10 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(whitespace_modes, white_space);
     if (name == "flex-direction"_str)
         return keyword(flex_directions, flex.direction);
+    if (name == "justify-self"_str)
+        return grid.justify_self ? keyword(align_items, *grid.justify_self) : String::make("auto"_str);
+    if (name == "justify-items"_str)
+        return grid.justify_items ? keyword(align_items, *grid.justify_items) : String::make("legacy"_str);
     if (name == "font-size"_str)
         return rstd::format("{}px", font_size);
     if (name == "line-height"_str)
@@ -841,6 +869,17 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(transition_properties, transition.property);
     if (name == "transition-timing-function"_str)
         return transition.easing();
+    if (name == "animation-timing-function"_str) {
+        if (!animation_timing)
+            return String::make("ease"_str);
+        String text;
+        for (const auto &easing : **animation_timing) {
+            if (!text.is_empty())
+                text.push_str(", "_str);
+            text.push_str(easing.serialize().as_str());
+        }
+        return text;
+    }
     if (name == "transition-duration"_str || name == "transition-delay"_str)
         return rstd::format("{}s", (name == "transition-duration"_str ? transition.duration_ms : transition.delay_ms) / 1000);
     if (name == "order"_str)

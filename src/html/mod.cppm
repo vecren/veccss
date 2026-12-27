@@ -26,6 +26,7 @@ struct LinkedStyle {
 };
 
 struct HtmlDocument {
+    static constexpr usize node_limit { 262144 };
     Document tree { NameCase::AsciiInsensitive };
     Vec<StyleSheet> sheets;
     String title;
@@ -87,8 +88,9 @@ struct HtmlDocument {
     auto svg_markup(NodeId id, slice<ComputedStyle> styles) const -> String;
 #endif
 
-  private:
     auto can_insert(usize count, usize limit, Option<ref<Reclaim>> reclaim) const -> bool;
+
+  private:
     auto inline_sheet(NodeId id, NodeHandle scope, StyleSheet *previous) -> Result<StyleSheet, Error>;
     struct Selection {
         NodeHandle target, owner, option;

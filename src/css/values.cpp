@@ -587,13 +587,14 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::TransitionProperty:
         return lookup(value, transition_properties).is_some();
     case P::TransitionTimingFunction:
-        return lookup(value, timing_functions).is_some();
+    case P::AnimationTimingFunction:
     case P::TransitionDuration:
     case P::TransitionDelay:
     case P::BoxShadow:
     case P::TextShadow:
     case P::BackdropFilter:
     case P::FeatureSettings:
+    case P::VariationSettings:
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
@@ -623,9 +624,11 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::JustifyContent:
         return lookup(value, justify_contents).is_some();
     case P::AlignSelf:
+    case P::JustifySelf:
         if (same_keyword(value, "auto"_str))
             return true;
         [[fallthrough]];
+    case P::JustifyItems:
     case P::AlignItems:
         return lookup(value, align_items).is_some();
     case P::PathData:
@@ -718,7 +721,10 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::FlexBasis:
     case P::RowGap:
     case P::ColumnGap:
-    case P::BorderRadius:
+    case P::BorderTopLeftRadius:
+    case P::BorderTopRightRadius:
+    case P::BorderBottomRightRadius:
+    case P::BorderBottomLeftRadius:
     case P::PaddingTop:
     case P::PaddingRight:
     case P::PaddingBottom:

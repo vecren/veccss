@@ -64,7 +64,8 @@ auto DocumentLayout::inline_replaced_size(NodeId id, const ComputedStyle &format
     const ImageSize image { node.has_image() ? intrinsic_size(id) : None<Size>(), format };
     const auto definite = content_height_basis(format, height_basis, vertical, margin.vertical(), stretch);
     const bool embedded = node.role == ContentRole::Frame || node.is_svg_viewport();
-    const auto fallback = definite ? *definite : format.font_size;
+    const auto fallback = node.role == ContentRole::Image && !node.has_image() ? 0. : definite ? *definite
+                                                                                               : format.font_size;
     const auto vertical_limits = height_limits(format, height_basis, vertical);
     const auto desired = format.width.unit == LengthUnit::Auto || format.width.is_intrinsic()
                              ? image.automatic_width(definite, vertical_limits, embedded ? 300.0 : fallback)
@@ -100,12 +101,12 @@ auto DocumentLayout::image_tile(Rect box, Option<Size> natural, ObjectFit fit, O
     return { offset(position.x, box.width - object.width), offset(position.y, box.height - object.height), object.width, object.height };
 }
 
-void DocumentLayout::draw_frame(NodeId id, const ComputedStyle &format, Rect box, Scalar radius) {
+void DocumentLayout::draw_frame(NodeId id, const ComputedStyle &format, Rect box, CornerRadii radius) {
     if (format.visibility == Visibility::Visible && box.width > 0 && box.height > 0)
         result_.draws_.push({ .kind = Layout::Kind::Frame, .bounds = box, .radius = radius, .local = Some(document_.handle(id)), .foreground = true });
 }
 
-void DocumentLayout::draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, Scalar radius) {
+void DocumentLayout::draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, CornerRadii radius) {
     if (format.visibility != Visibility::Visible || (natural && (!natural->width || !natural->height)))
         return;
     const auto &node = document_.node(id);
@@ -159,12 +160,12 @@ void DocumentLayout::position_layer(Layout::Draw &draw, const BackgroundLayer &l
     draw.tile.y += area.y - draw.bounds.y;
 }
 
-auto DocumentLayout::update_background(usize index, const BackgroundBoxes &boxes, const ComputedStyle &style, Scalar radius, Option<Rect> canvas) -> usize {
+auto DocumentLayout::update_background(usize index, const BackgroundBoxes &boxes, const ComputedStyle &style, CornerRadii radius, Option<Rect> canvas) -> usize {
     if (style.visibility != Visibility::Visible)
         return index;
     const auto clip = [&](auto &draw, BackgroundOrigin box) {
         draw.bounds = canvas ? *canvas : boxes.area(box);
-        draw.radius = canvas ? 0 : inner_radius(boxes.bounds, draw.bounds, radius);
+        draw.radius = canvas ? CornerRadii {} : inner_radius(boxes.bounds, draw.bounds, radius);
         if (box != BackgroundOrigin::Text || draw.text_clip)
             return;
         Vec<Layout::GlyphRun> runs;
@@ -197,13 +198,20 @@ auto DocumentLayout::update_background(usize index, const BackgroundBoxes &boxes
 }
 
 auto DocumentLayout::rounded_border(BoxEdges border, const ComputedStyle &style) -> bool {
-    if (border.top <= 0 || border.top != border.bottom || border.top != border.left || border.top != border.right ||
-        style.border_radius == Length {} || collapsed_table(style))
+    if (collapsed_table(style))
         return false;
-    for (unsigned i {}; i < 4; ++i)
-        if (style.border_style[i] != BorderStyle::Solid)
+    const Scalar widths[] { border.top, border.right, border.bottom, border.left };
+    Scalar width {};
+    bool rounded {};
+    for (unsigned i {}; i < 4; ++i) {
+        rounded |= style.border_radius[i] != Length {};
+        if (widths[i] <= 0)
+            continue;
+        if (style.border_style[i] != BorderStyle::Solid || (width && width != widths[i]))
             return false;
-    return true;
+        width = widths[i];
+    }
+    return rounded && width > 0;
 }
 
 void DocumentLayout::reserve_shadows(const ComputedStyle &style, bool inner) {
@@ -309,7 +317,7 @@ void DocumentLayout::update_decoration(usize first_draw, Rect bounds, BoxEdges b
         draw.bounds = rounded ? bounds : border.edge(bounds, i);
         if (rounded) {
             draw.radius = radius;
-            draw.border_width = border.top;
+            draw.border_width = widths[i];
             painted |= draw.border_sides;
         } else if (style.border_style[i] == BorderStyle::Solid && !collapsed_table(style)) {
             const auto join = [&](unsigned adjacent) {

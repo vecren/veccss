@@ -1422,7 +1422,7 @@ class TreeBuilder {
         if (!boundary || !in_template()) {
             auto inert = rstd::exchange(inert_, Vec<NodeId> {});
             for (auto id : inert) {
-                if (tree.nodes().len() >= max_nodes)
+                if (tree.nodes().len() + tree.template_contents_cost(id) > max_nodes)
                     return Err(Error::Limit);
                 if (tree.ensure_template_contents(id, true) == no_node)
                     return Err(Error::InvalidInput);

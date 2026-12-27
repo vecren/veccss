@@ -406,7 +406,7 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
         auto constraint = mode;
         if (track.intrinsic) {
             constraint = *track.intrinsic == GridTrack::Intrinsic::MinContent ? IntrinsicWidth::MinContent : IntrinsicWidth::MaxContent;
-        } else if (width) {
+        } else if (width || track.zero_flex()) {
             if (!track.automatic_minimum)
                 continue;
             measure = WidthMeasure::MinimumContribution;
@@ -443,6 +443,10 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
     auto align = [&](const ComputedStyle &item) {
         return item.flex.align_self ? *item.flex.align_self : alignment.align;
     };
+    const auto justify = [&](const ComputedStyle &item) {
+        const auto &value = item.grid.justify_self ? item.grid.justify_self : container.grid.justify_items;
+        return value ? *value : FlexAlign::Stretch;
+    };
     const auto gaps = spacing(alignment.justify, width - total, usize(max(1u, columns.count())));
 
     struct Fragment {
@@ -458,6 +462,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto begin = mark();
         Placement box;
         const auto &format = style(cell.id);
+        box.fit_width = justify(format) != FlexAlign::Stretch;
         box.containing_height = rows.definite_extent(cell.row, cell.row_span);
         if (align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
             !document_.node(cell.id).is_replaced())
@@ -467,8 +472,18 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         if (!measured)
             return Err(measured.unwrap_err());
         fragments.push({ begin, mark(), *measured, flow });
-        if (cell.row_span == 1)
-            rows.accommodate(cell.row, cell.row_span, *measured);
+        if (cell.row_span == 1) {
+            auto contribution = *measured;
+            // A 0fr track can grow only to the item's minimum contribution.
+            if (rows[cell.row].zero_flex() && format.height.unit == LengthUnit::Auto &&
+                (format.min_height.unit != LengthUnit::Auto || scrollable(format.overflow_y))) {
+                const auto basis = columns.extent(cell.column, cell.span, gaps.extra);
+                const auto insets = border_edges(format, basis).vertical() + padding_edges(format, basis).vertical();
+                const auto margin = resolve_edges(format.margin, basis, format.font_size);
+                contribution = height_limits(format, box.containing_height, insets).lower + insets + margin.vertical();
+            }
+            rows.accommodate(cell.row, cell.row_span, contribution);
+        }
     }
     for (usize i {}; i < placement.cells.len(); ++i) {
         const auto &cell = placement.cells[i];
@@ -491,21 +506,28 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto free = rows.extent(cell.row, cell.row_span, vertical.extra) - fragment.height;
         const auto area_width = columns.extent(cell.column, cell.span, gaps.extra);
         const auto border = border_edges(format, area_width), padding = padding_edges(format, area_width);
-        if (free > 0 && align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
+        const auto margin = resolve_edges(format.margin, area_width, format.font_size);
+        auto &box = result_.boxes_[fragment.begin.boxes];
+        if ((free > 0 || (free < 0 && cell.row_span == 1 && row.zero_flex())) &&
+            align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
             !document_.node(cell.id).is_replaced()) {
-            auto &box = result_.boxes_[fragment.begin.boxes];
             auto &bounds = box.bounds;
-            bounds.height += free;
-            box.content_size.height += free;
+            const auto limits = height_limits(format, Some(rows.extent(cell.row, cell.row_span, vertical.extra)), border.vertical() + padding.vertical());
+            const auto target = limits.clamp(max(0., box.content_size.height + free));
+            bounds.height += target - box.content_size.height;
+            box.content_size.height = target;
             update_decoration(fragment.begin.draws, bounds, border, padding, format, box.shared_borders);
         }
-        const auto x = column.offset + gaps.offset + column.preceding * gaps.extra;
+        auto x = column.offset + gaps.offset + column.preceding * gaps.extra;
+        if (format.margin.left.unit != LengthUnit::Auto && format.margin.right.unit != LengthUnit::Auto) {
+            const auto remaining = area_width - box.bounds.width - margin.horizontal();
+            const auto offset = spacing(justify(format), remaining, usize(1)).offset;
+            x += container.direction == Direction::Rtl ? remaining - offset : offset;
+        }
         const auto y = row.offset + vertical.offset + row.preceding * vertical.extra +
                        spacing(align(format), free, usize(1)).offset;
         if (&cell == first) {
-            const auto &box = result_.boxes_[fragment.begin.boxes];
             const auto baseline = box.first_baseline ? box.first_baseline : box.last_baseline;
-            const auto margin = resolve_edges(format.margin, area_width, format.font_size);
             first_baseline = Some(y + margin.top + (baseline ? *baseline : box.bounds.height));
         }
         finish_block(fragment.begin, fragment.end, fragment.flow, border, padding);

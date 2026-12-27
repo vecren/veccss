@@ -314,9 +314,9 @@ void DocumentLayout::clip_overflow(Layout::Box &owner, FragmentMark contents, Fr
         port.height = max_extent * 2;
     }
     const auto radius = format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible
-                            ? 0.
+                            ? CornerRadii {}
                             : inner_radius(owner.bounds, port, corner_radius(owner.bounds, format));
-    if (radius > 0) {
+    if (radius) {
         owner.overflow_clip = Index(result_.rounded_clips_.len().to_primitive());
         result_.rounded_clips_.push({ { {}, radius } });
     }

@@ -83,15 +83,19 @@ auto inset(Rect box, BoxEdges edges) -> Rect {
     return { box.x + edges.left, box.y + edges.top, max(0.0, box.width - edges.horizontal()), max(0.0, box.height - edges.vertical()) };
 }
 
-auto corner_radius(Rect box, const ComputedStyle &style) -> Scalar {
+auto corner_radius(Rect box, const ComputedStyle &style) -> CornerRadii {
     const auto side = min(box.width, box.height);
-    return max(0., min(side / 2, style.border_radius.used(side, style.font_size)));
+    const auto get = [&](unsigned i) {
+        return max(0., style.border_radius[i].used(side, style.font_size));
+    };
+    return CornerRadii { get(0), get(1), get(2), get(3) }.normalized(box);
 }
 
-auto inner_radius(Rect box, Rect inner, Scalar radius) -> Scalar {
+auto inner_radius(Rect box, Rect inner, CornerRadii radius) -> CornerRadii {
     const auto left = inner.x - box.x, top = inner.y - box.y;
     const auto right = box.width - inner.width - left, bottom = box.height - inner.height - top;
-    return max(0., radius - max(max(left, right), max(top, bottom)));
+    return CornerRadii { max(0., radius.top_left - max(left, top)), max(0., radius.top_right - max(right, top)), max(0., radius.bottom_right - max(right, bottom)), max(0., radius.bottom_left - max(left, bottom)) }
+        .normalized(inner);
 }
 
 auto flex_alignment(const FlexStyle &container, const ComputedStyle &item) -> FlexAlign {

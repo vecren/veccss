@@ -122,7 +122,7 @@ auto grid_tracks(ref<str> value, Vec<GridTrack> &tracks, Vec<GridLineNames> &lin
     return !tracks.is_empty();
 }
 
-auto parse_features(Declaration &result, ref<str> value) -> bool {
+auto parse_font_settings(Declaration &result, ref<str> value) -> bool {
     if (same_keyword(value, "normal"_str))
         return true;
     Tokenizer cursor { value };
@@ -139,6 +139,15 @@ auto parse_features(Declaration &result, ref<str> value) -> bool {
             tag = (tag << 8) | ch;
         }
         const auto setting = trim(cursor.read_components(","_str));
+        if (result.property == P::VariationSettings) {
+            if (auto calc = calculation(setting); calc && calc->is_number())
+                result.variations.push({ tag, calc->number });
+            else if (auto n = numeric(setting); n && n->length == setting->len() && !setting->ends_with("."_str))
+                result.variations.push({ tag, n->number });
+            else
+                return false;
+            continue;
+        }
         Index enabled = 1;
         if (same_keyword(setting, "off"_str))
             enabled = 0;
@@ -214,6 +223,17 @@ auto parse_shadows(Declaration &result, ref<str> value) -> bool {
     return list.end();
 }
 
+void declare_timing(Vec<Declaration> &output, Property property, Vec<Easing> values, bool important) {
+    String text;
+    for (auto &easing : values) {
+        if (!text.is_empty())
+            text.push_str(", "_str);
+        text.push_str(easing.serialize().as_str());
+        easing = easing.computed();
+    }
+    output.push({ .property = property, .value = rstd::move(text), .important = important, .easing = Some(rstd::sync::Arc<Vec<Easing>>::make(rstd::move(values))) });
+}
+
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
     if (property >= P::InlineSize && property < P::Count) {
         const auto first = output.len();
@@ -234,9 +254,9 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         cursor.skip_space();
         if (string && cursor.take(')') && cursor.end())
             output.push({ .property = property, .value = rstd::move(string).unwrap(), .important = important, .resolved = Resolution::Specified, .quoted = true });
-    } else if (property == P::FeatureSettings) {
+    } else if (property == P::FeatureSettings || property == P::VariationSettings) {
         Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
-        if (parse_features(result, value))
+        if (parse_font_settings(result, value))
             output.push(rstd::move(result));
     } else if (property == P::BackdropFilter) {
         Declaration result { property, String::make(value), important };
@@ -300,6 +320,17 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         for (const auto &axis : { origin->x, origin->y })
             result.terms.push(axis.from_end ? Length { 100, LengthUnit::Percent } : Length(axis.offset));
         output.push(rstd::move(result));
+    } else if (property == P::TransitionTimingFunction || property == P::AnimationTimingFunction) {
+        Tokenizer list(value);
+        Vec<Easing> values;
+        do {
+            auto easing = Easing::parse(list.read_components(","_str));
+            if (!easing)
+                return;
+            values.push(easing.unwrap());
+        } while (list.take(','));
+        if (list.end() && (property == P::AnimationTimingFunction || values.len() == usize(1)))
+            declare_timing(output, property, rstd::move(values), important);
     } else if (property == P::TransitionDuration || property == P::TransitionDelay) {
         auto time = milliseconds(value);
         if (time && (property == P::TransitionDelay || *time >= 0))
@@ -364,7 +395,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
                 property == P::RowGap || property == P::ColumnGap || property == P::FlexBasis ||
                 property == P::Size || property == P::LineHeight || property == P::LetterSpacing ||
-                property == P::BorderRadius || property == P::Indent ||
+                (property >= P::BorderTopLeftRadius && property <= P::BorderBottomLeftRadius) || property == P::Indent ||
                 (property >= P::Top && property <= P::Left) || (property >= P::ScrollMarginTop && property <= P::PaddingLeft)) &&
                value->contains("("_str)) {
         auto sum = calculation(value);
@@ -506,7 +537,7 @@ void border(Vec<Declaration> &output, ref<str> value, bool important, unsigned f
 }
 
 void font(Vec<Declaration> &output, ref<str> value, bool important) {
-    constexpr Property fields[] { P::Italic, P::Weight, P::Size, P::LineHeight, P::Family, P::FeatureSettings };
+    constexpr Property fields[] { P::Italic, P::Weight, P::Size, P::LineHeight, P::Family, P::FeatureSettings, P::VariationSettings };
     if (resolution(value) != Resolution::Specified) {
         for (auto field : fields)
             declare(output, field, value, important);
@@ -545,7 +576,7 @@ void font(Vec<Declaration> &output, ref<str> value, bool important) {
     auto families = cursor.view(cursor.position(), value->len());
     if (resolution(families) != Resolution::Specified)
         return;
-    const ref<str> values[] { italic, weight, size, height, families, "normal"_str };
+    const ref<str> values[] { italic, weight, size, height, families, "normal"_str, "normal"_str };
     const auto before = output.len();
     for (unsigned i {}; i < sizeof(fields) / sizeof(*fields); ++i)
         declare(output, fields[i], values[i], important);
@@ -767,12 +798,13 @@ void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool importa
             declare(output, key, value, important);
         return;
     }
-    Option<ref<str>> property, duration, delay, timing;
+    Option<ref<str>> property, duration, delay;
+    Option<Easing> timing;
     for (auto item : words(value)) {
         if (!property && lookup(item, transition_properties))
             property = Some(item);
-        else if (!timing && lookup(item, timing_functions))
-            timing = Some(item);
+        else if (!timing && (timing = Easing::parse(item)))
+            continue;
         else if (auto ms = milliseconds(item); ms && !delay) {
             if (duration)
                 delay = Some(item);
@@ -786,7 +818,9 @@ void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool importa
     declare(output, P::TransitionProperty, property.unwrap_or("all"_str), important);
     declare(output, P::TransitionDuration, duration.unwrap_or("0s"_str), important);
     declare(output, P::TransitionDelay, delay.unwrap_or("0s"_str), important);
-    declare(output, P::TransitionTimingFunction, timing.unwrap_or("ease"_str), important);
+    Vec<Easing> values;
+    values.push(timing.unwrap_or(Easing {}));
+    declare_timing(output, P::TransitionTimingFunction, rstd::move(values), important);
 }
 
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
@@ -864,6 +898,8 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         declare(output, Property(unsigned(property) + 1), end, important);
         if (output.len() != before + usize(2))
             output.truncate(before);
+    } else if (same_keyword(name, "border-radius"_str)) {
+        edges(output, P::BorderTopLeftRadius, value, important);
     } else if (same_keyword(name, "border-width"_str)) {
         edges(output, P::BorderTop, value, important);
     } else if (same_keyword(name, "border-style"_str)) {

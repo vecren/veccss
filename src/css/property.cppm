@@ -41,6 +41,7 @@ enum class Property {
     TransitionDuration,
     TransitionDelay,
     TransitionTimingFunction,
+    AnimationTimingFunction,
     FlexDirection,
     FlexWrap,
     FlexGrow,
@@ -54,6 +55,8 @@ enum class Property {
     GridTemplateRows,
     GridTemplateColumns,
     JustifyContent,
+    JustifyItems,
+    JustifySelf,
     AlignItems,
     AlignContent,
     AlignSelf,
@@ -69,7 +72,10 @@ enum class Property {
     BorderRightColor,
     BorderBottomColor,
     BorderLeftColor,
-    BorderRadius,
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomRightRadius,
+    BorderBottomLeftRadius,
     BoxShadow,
     TextShadow,
     BackdropFilter,
@@ -122,6 +128,7 @@ enum class Property {
     BorderLeftStyle,
     Family,
     FeatureSettings,
+    VariationSettings,
     Size,
     Weight,
     Italic,
@@ -226,6 +233,7 @@ auto grid_edge_text(int number, Index span, const GridLineName &name) -> String;
 auto grid_placement(ref<str> name) -> bool;
 void serialize_quoted(String &result, ref<str> value);
 void serialize_features(String &result, slice<FontFeature> features);
+void serialize_variations(String &result, slice<FontVariation> variations);
 
 auto grid_shorthand_text(usize count, auto text, auto implicit_edge) -> String {
     while (count > usize(1)) {

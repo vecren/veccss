@@ -225,6 +225,8 @@ auto read_font_face(ref<str> content, MediaQuery media) -> Option<FontFace> {
                 face.sources = sources.unwrap();
         } else if (same_keyword(name->as_str(), "font-weight"_str)) {
             face.descriptor.set_weight(value);
+        } else if (same_keyword(name->as_str(), "font-stretch"_str) || same_keyword(name->as_str(), "font-width"_str)) {
+            face.descriptor.set_stretch(value);
         } else if (same_keyword(name->as_str(), "font-style"_str)) {
             if (same_keyword(value, "normal"_str))
                 face.descriptor.italic = false;
@@ -343,33 +345,65 @@ auto MediaQuery::parse(ref<str> source) -> Option<MediaQuery> {
     return cursor.end() ? Some(MediaQuery {}) : media_conditions(cursor, {});
 }
 
-auto FontDescriptor::set_weight(ref<str> value) -> bool {
+namespace {
+template <class T>
+auto descriptor_range(ref<str> value, T &low, T &high, auto parse) -> bool {
     Tokenizer cursor { value };
-    const auto next = [&]() -> Option<unsigned> {
-        cursor.skip_space();
-        const auto token = cursor.read_components(""_str, true);
+    cursor.skip_space();
+    auto first = parse(cursor.read_components(""_str, true));
+    if (!first)
+        return false;
+    cursor.skip_space();
+    const auto second = cursor.end() ? Some(T(*first)) : parse(cursor.read_components(""_str, true));
+    cursor.skip_space();
+    if (!second || !cursor.end())
+        return false;
+    low = rstd::cmp::min(*first, *second);
+    high = rstd::cmp::max(*first, *second);
+    return true;
+}
+
+auto stretch_value(ref<str> token) -> Option<Scalar> {
+    constexpr Keyword<Scalar> keywords[] {
+        { "ultra-condensed"_str, 50 },
+        { "extra-condensed"_str, 62.5 },
+        { "condensed"_str, 75 },
+        { "semi-condensed"_str, 87.5 },
+        { "normal"_str, 100 },
+        { "semi-expanded"_str, 112.5 },
+        { "expanded"_str, 125 },
+        { "extra-expanded"_str, 150 },
+        { "ultra-expanded"_str, 200 }
+    };
+    if (auto amount = length(token); amount && amount->unit == LengthUnit::Percent && amount->value >= 0)
+        return Some(Scalar(amount->value));
+    return lookup(token, slice<Keyword<Scalar>>::from_array(keywords));
+}
+} // namespace
+
+auto FontDescriptor::set_stretch(ref<str> value) -> bool {
+    value = trim(value);
+    if (!descriptor_range(value, width, width_end, stretch_value))
+        return false;
+    stretch = String::make(value);
+    return true;
+}
+
+auto FontDescriptor::set_weight(ref<str> value) -> bool {
+    return descriptor_range(value, weight, weight_end, [](ref<str> token) -> Option<unsigned> {
         if (same_keyword(token, "normal"_str))
             return Some(400u);
         if (same_keyword(token, "bold"_str))
             return Some(700u);
         return sequential_weight(token);
-    };
-    auto first = next();
-    if (!first)
-        return false;
-    cursor.skip_space();
-    const auto second = cursor.end() ? Some(unsigned(*first)) : next();
-    cursor.skip_space();
-    if (!second || !cursor.end())
-        return false;
-    weight = rstd::cmp::min(*first, *second);
-    weight_end = rstd::cmp::max(*first, *second);
-    return true;
+    });
 }
 
-auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) const -> Option<unsigned> {
+auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted, Scalar requested_width) const -> Option<Distance> {
     if (!ascii::equal(family.as_str(), name))
         return None();
+    const auto match = rstd::cmp::max(width, rstd::cmp::min(requested_width, width_end));
+    const auto alternate = requested_width <= 100 ? match > requested_width : match < requested_width;
     const auto closest = rstd::cmp::max(weight, rstd::cmp::min(requested, weight_end));
     const auto diff = closest >= requested ? closest - requested : requested - closest;
     unsigned order {};
@@ -377,7 +411,7 @@ auto FontDescriptor::distance(ref<str> name, unsigned requested, bool slanted) c
         order = closest > 500 ? 2 : unsigned(closest < requested);
     else
         order = unsigned(requested < 400 ? closest > requested : closest < requested);
-    return Some((italic == slanted ? 0u : 3000u) + order * 1000 + diff);
+    return Some(Distance { alternate, match >= requested_width ? match - requested_width : requested_width - match, (italic == slanted ? 0u : 3000u) + order * 1000 + diff });
 }
 
 StyleSheet::StyleSheet(rstd::sync::Arc<State> state) : state_(rstd::move(state)) {}

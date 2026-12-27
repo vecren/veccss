@@ -168,7 +168,7 @@ struct Node {
     // Shadow roots are fragments. Neither edge participates in ordinary DOM traversal.
     NodeId shadow_root { no_node }, host { no_node };
     // Template contents share the arena without participating in the composed tree.
-    NodeId template_contents { no_node }, template_owner { no_node };
+    NodeId template_contents { no_node }, template_owner { no_node }, template_document { no_node };
     ShadowMode mode { ShadowMode::Open };
     ShadowOptions shadow_options;
     TopLayerKind top_layer { TopLayerKind::None };
@@ -296,6 +296,7 @@ class Document {
     void reconcile_radio(NodeId id);
     void reconcile_inserted(NodeId id);
     auto append(NodeId parent, Node value) -> NodeId;
+    auto ensure_template_document(NodeId document) -> NodeId;
     void adopt(NodeId id, NodeId document);
     enum class Insertion { Insert,
                            Replace,
@@ -379,6 +380,7 @@ class Document {
     auto create_processing_instruction(ref<str> target, ref<str> data, NodeId document = 0) -> NodeId;
     auto create_text(ref<str> text, NodeId document = 0) -> NodeId;
     auto create_fragment(NodeId document = 0) -> NodeId;
+    auto template_contents_cost(NodeId id) const -> usize;
     auto ensure_template_contents(NodeId id, bool transfer_children = false) -> NodeId;
     auto shadow_roots() const [[clang::lifetimebound]] -> slice<NodeId> { return shadow_roots_.as_slice(); }
     auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;

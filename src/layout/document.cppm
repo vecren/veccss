@@ -106,6 +106,7 @@ struct Placement {
     const BoxEdges *shared_borders {};
     bool table_cell {};
     Option<usize> paint_group;
+    bool fit_width {};
 };
 
 auto text_style(const ComputedStyle &style) -> TextStyle;
@@ -264,15 +265,15 @@ class DocumentLayout {
                               bool stretch = false) -> Size;
     auto image_tile(Rect box, Option<Size> natural, ObjectFit fit, ObjectPosition position, Scalar font,
                     BackgroundSize size = {}) const -> Rect;
-    void draw_frame(NodeId id, const ComputedStyle &format, Rect box, Scalar radius);
-    void draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, Scalar radius);
+    void draw_frame(NodeId id, const ComputedStyle &format, Rect box, CornerRadii radius);
+    void draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, CornerRadii radius);
 
     template <class F>
     void background_images(const ComputedStyle &style, F visit) const;
     void reserve_background(const ComputedStyle &style);
     auto image_sizing(ref<str> source) -> ImageSizing;
     void position_layer(Layout::Draw &draw, const BackgroundLayer &layer, ref<str> source, Rect area, Scalar font);
-    auto update_background(usize index, const BackgroundBoxes &boxes, const ComputedStyle &style, Scalar radius = 0, Option<Rect> canvas = {}) -> usize;
+    auto update_background(usize index, const BackgroundBoxes &boxes, const ComputedStyle &style, CornerRadii radius = {}, Option<Rect> canvas = {}) -> usize;
     static auto rounded_border(BoxEdges border, const ComputedStyle &style) -> bool;
     void reserve_shadows(const ComputedStyle &style, bool inner);
     auto reserve_decoration(BoxEdges border, const ComputedStyle &style, bool shared = false) -> usize;
@@ -415,7 +416,14 @@ class DocumentLayout {
     auto table(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth, TableGrid &grid)
         -> Result<Scalar, Error>;
 
-    struct FlowItem;
+    struct FlowItem {
+        NodeId id;
+        Link link;
+        Index depth;
+        Point shift;
+    };
+    auto flow_items(NodeId id, Link link, Index depth, Scalar width, Option<Scalar> height, Option<slice<NodeId>> contents)
+        -> Result<Vec<FlowItem>, Error>;
     auto append_flow_item(Vec<FlowItem> &items, FlowItem item, Scalar width, Option<Scalar> height) -> Result<bool, Error>;
     auto flow(NodeId id, Point origin, Scalar width, Link link, Index depth, Option<Scalar> height = {},
               FloatContext *inherited = nullptr, Option<slice<NodeId>> contents = {},

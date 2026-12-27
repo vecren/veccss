@@ -19,15 +19,29 @@ void Layout::ScrollPosition::apply(auto &position, Option<Rect> &rect, Point scr
     }
 }
 
+auto CornerRadii::normalized(Rect bounds) const -> CornerRadii {
+    const auto horizontal = max(top_left + top_right, bottom_left + bottom_right);
+    const auto vertical = max(top_left + bottom_left, top_right + bottom_right);
+    Scalar factor = 1;
+    if (horizontal > bounds.width && horizontal > 0)
+        factor = max(0., bounds.width) / horizontal;
+    if (vertical > bounds.height && vertical > 0)
+        factor = min(factor, max(0., bounds.height) / vertical);
+    return scaled(factor);
+}
+
 auto RoundedClip::contains(Point point) const -> bool {
     if (!bounds.contains(point))
         return false;
-    if (radius <= 0)
+    if (!radius)
         return true;
     const auto x = point.x - bounds.x, y = point.y - bounds.y;
-    const auto dx = max(0., radius - min(x, bounds.width - x));
-    const auto dy = max(0., radius - min(y, bounds.height - y));
-    return dx * dx + dy * dy <= radius * radius;
+    const auto inside = [](Scalar dx, Scalar dy, Scalar r) {
+        return dx >= r || dy >= r || (r - dx) * (r - dx) + (r - dy) * (r - dy) <= r * r;
+    };
+    return inside(x, y, radius.top_left) && inside(bounds.width - x, y, radius.top_right) &&
+           inside(bounds.width - x, bounds.height - y, radius.bottom_right) &&
+           inside(x, bounds.height - y, radius.bottom_left);
 }
 
 auto Layout::StickyPosition::Axis::offset(Scalar scroll, Scalar inherited) const -> Scalar {

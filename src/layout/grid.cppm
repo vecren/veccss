@@ -42,6 +42,7 @@ struct Track {
     Option<GridTrack::Intrinsic> intrinsic;
     bool automatic { true }, automatic_minimum { true }, collapsed {};
     auto content_sized() const -> bool { return automatic_minimum || intrinsic || fraction > 0; }
+    auto zero_flex() const -> bool { return !automatic && automatic_minimum && fraction == 0; }
 };
 
 class Axis {

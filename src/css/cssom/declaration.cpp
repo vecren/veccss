@@ -14,6 +14,8 @@ namespace veccss::css {
 void serialize_value(String &result, const Declaration &declaration) {
     if (declaration.property == P::FeatureSettings && declaration.resolved == Resolution::Specified)
         return serialize_features(result, declaration.features.as_slice());
+    if (declaration.property == P::VariationSettings && declaration.resolved == Resolution::Specified)
+        return serialize_variations(result, declaration.variations.as_slice());
     if (declaration.property == P::PathData && declaration.quoted) {
         result.push_str("path("_str);
         serialize_quoted(result, declaration.value.as_str());

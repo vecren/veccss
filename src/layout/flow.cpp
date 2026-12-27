@@ -171,12 +171,16 @@ struct InflowMargins {
 };
 } // namespace
 
-struct DocumentLayout::FlowItem {
-    NodeId id;
-    Link link;
-    Index depth;
-    Point shift;
-};
+auto DocumentLayout::flow_items(NodeId id, Link link, Index depth, Scalar width, Option<Scalar> height, Option<slice<NodeId>> contents)
+    -> Result<Vec<FlowItem>, Error> {
+    Vec<FlowItem> items;
+    for (Vec<NodeId> flat; auto child : contents ? *contents : box_children(id, flat)) {
+        auto added = append_flow_item(items, { child, link, depth + 1, {} }, width, height);
+        if (!added)
+            return Err(added.unwrap_err());
+    }
+    return Ok(rstd::move(items));
+}
 
 auto DocumentLayout::append_flow_item(Vec<FlowItem> &items, FlowItem item, Scalar width, Option<Scalar> height) -> Result<bool, Error> {
     if (item.depth > max_depth)
@@ -256,16 +260,45 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
             inflow.line();
         return Ok(empty {});
     };
+    auto generated = [&](const Option<Box<GeneratedText>> &item) -> Result<empty, Error> {
+        if (contents || !item)
+            return Ok(empty {});
+        if (!(*item)->is_flow_block()) {
+            text.generated(item, link, width, height);
+            return Ok(empty {});
+        }
+        auto flushed = flush();
+        if (!flushed)
+            return Err(flushed.unwrap_err());
+        const auto &box = (*item)->style;
+        const auto margin = resolve_edges(box.margin, width, box.font_size);
+        const auto outer = box.width.unit == LengthUnit::Auto ? Some(Scalar(width)) : None<Scalar>();
+        const auto size = generated_size(box, width, height, outer);
+        const auto w = max(0., size.width - margin.horizontal());
+        const auto h = max(0., size.height - margin.vertical());
+        if (!valid_extent(w) || !valid_extent(h))
+            return Err(Error::Limit);
+        BlockMargins edges;
+        edges.before.append(margin.top);
+        edges.after.append(margin.bottom);
+        edges.anchor = inflow.anchor(y, floats.clearance(box.clear, box.direction));
+        edges.through = !h;
+        const auto top = inflow.place(y, edges, h);
+        const auto shift = relative_offset(box, width, height);
+        auto left = origin.x + margin.left + shift.x;
+        if (box.margin.left.unit == LengthUnit::Auto)
+            left += max(0., width - size.width) / (box.margin.right.unit == LengthUnit::Auto ? 2 : 1);
+        paint_generated(box, { left, top + shift.y, w, h }, width);
+        return Ok(empty {});
+    };
     generated_float(format.before_float);
-    if (!contents)
-        text.generated(format.before, link, width, height);
-    Vec<FlowItem> items;
-    for (Vec<NodeId> flat; auto child : contents ? *contents : box_children(id, flat)) {
-        auto added = append_flow_item(items, { child, link, depth + 1, {} }, width, height);
-        if (!added)
-            return Err(added.unwrap_err());
-    }
-    for (const auto &item : items) {
+    auto before = generated(format.before);
+    if (!before)
+        return Err(before.unwrap_err());
+    auto items = flow_items(id, link, depth, width, height, contents);
+    if (!items)
+        return Err(items.unwrap_err());
+    for (const auto &item : *items) {
         const auto child = item.id;
         const auto &child_style = style(child);
         if (out_of_flow(child_style.position)) {
@@ -350,8 +383,9 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
         if (list_item && list_number < 2147483647)
             ++list_number;
     }
-    if (!contents)
-        text.generated(format.after, link, width, height);
+    auto after = generated(format.after);
+    if (!after)
+        return Err(after.unwrap_err());
     auto flushed = flush();
     if (flushed.is_err())
         return Err(flushed.unwrap_err());

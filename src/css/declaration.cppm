@@ -38,6 +38,8 @@ struct Declaration {
     Option<BackgroundLayers> layers;
     Vec<SpecifiedShadow> shadows;
     Vec<FontFeature> features;
+    Vec<FontVariation> variations;
+    EasingList easing;
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);

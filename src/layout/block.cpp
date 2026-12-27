@@ -144,7 +144,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
             content_width = format.width.unit == LengthUnit::MaxContent ? natural : format.width.unit == LengthUnit::MinContent ? 0.
                                                                                                                                 : min(available, natural);
         }
-    } else if (!force_width && (format.width.is_intrinsic() || (button && format.width.unit == LengthUnit::Auto))) {
+    } else if (!force_width && (format.width.is_intrinsic() || ((button || placement.fit_width) && format.width.unit == LengthUnit::Auto))) {
         const bool fit = format.width.unit == LengthUnit::FitContent || format.width.unit == LengthUnit::Auto;
         auto preferred = fit ? fit_content_width(id, width, depth, placement.containing_height, width)
                              : preferred_width(id, width, depth, placement.containing_height);
@@ -478,13 +478,16 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
     } else {
         if (!contents)
             source.generated(format.before, {}, width, height);
-        for (Vec<NodeId> flat; auto child : contents ? *contents : box_children(id, flat)) {
+        auto items = flow_items(id, {}, depth, width, height, contents);
+        if (!items)
+            return Err(items.unwrap_err());
+        for (const auto &item : *items) {
+            const auto child = item.id;
             const auto &child_style = style(child);
-            if (!participates(document_.node(child)) || child_style.display == Display::None || out_of_flow(child_style.position) ||
-                document_.node(child).top_layer != TopLayerKind::None)
+            if (out_of_flow(child_style.position))
                 continue;
             if (child_style.floating != FloatSide::None) {
-                auto contribution = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
+                auto contribution = preferred_width(child, width, item.depth, height, WidthMeasure::Contribution, mode);
                 if (!contribution)
                     return Err(contribution.unwrap_err());
                 // Floats may stack at min-content, but share the unwrapped line at max-content.
@@ -500,8 +503,8 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
                     return Err(measured.unwrap_err());
                 continue;
             }
-            if (child_style.display == Display::Inline || child_style.atomic_inline()) {
-                auto added = inline_content(source, child, width, {}, depth + 1, height, Some(IntrinsicWidth(mode)));
+            if (child_style.display == Display::Inline || child_style.atomic_inline() || document_.node(child).is_text()) {
+                auto added = inline_content(source, child, width, item.link, item.depth, height, Some(IntrinsicWidth(mode)));
                 if (!added)
                     return Err(added.unwrap_err());
                 continue;
@@ -509,7 +512,7 @@ auto DocumentLayout::preferred_width(NodeId id, Scalar width, Index depth, Optio
             auto measured = flush();
             if (!measured)
                 return Err(measured.unwrap_err());
-            auto child_width = preferred_width(child, width, depth + 1, height, WidthMeasure::Contribution, mode);
+            auto child_width = preferred_width(child, width, item.depth, height, WidthMeasure::Contribution, mode);
             if (!child_width)
                 return Err(child_width.unwrap_err());
             maximum = max(maximum, *child_width);

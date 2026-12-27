@@ -5,7 +5,7 @@ license = "MIT OR Apache-2.0"
 
 [lib]
 module = "veccss"
-source-groups = ["model", "layout"]
+source-groups = ["model", "css", "layout"]
 when = [
   { condition = "feature.cssom", source-groups = ["cssom"] },
   { condition = "feature.incremental-style", source-groups = ["incremental-style"] },
@@ -22,6 +22,9 @@ sources = [
   "src/model/shadow.cpp",
   "src/model/traversal.cpp",
 ]
+
+[source-groups.css]
+sources = ["src/css/easing.cpp"]
 
 [source-groups.layout]
 sources = [
