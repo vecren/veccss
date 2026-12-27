@@ -23,6 +23,11 @@ constexpr Keyword<Easing::Position> step_positions[] {
 }
 
 auto Easing::parse(ref<str> input) -> Option<Easing> {
+    return css::parse_easing(input, nullptr, {});
+}
+
+auto css::parse_easing(ref<str> input, Vec<DeferredNumber> *numbers, usize index) -> Option<Easing> {
+    using Position = Easing::Position;
     input = trim(input);
     if (auto kind = lookup(input, timing_functions)) {
         if (*kind == TimingFunction::StepStart || *kind == TimingFunction::StepEnd)
@@ -42,6 +47,11 @@ auto Easing::parse(ref<str> input) -> Option<Easing> {
             return None();
         auto token = trim(cursor.read_components(",)"_str));
         if (auto calc = calculation(token); calc && calc->is_number()) {
+            if (!calc->expression.is_empty()) {
+                if (!numbers)
+                    return None();
+                numbers->push({ index * usize(4) + usize(i), rstd::move(calc->expression) });
+            }
             result.calculations |= 1u << i;
             result.arguments[i] = calc->number;
         } else if (steps) {
@@ -72,8 +82,7 @@ auto Easing::computed() const -> Easing {
     auto result = *this;
     if (calculations) {
         if (kind == TimingFunction::Steps) {
-            const auto minimum = position == Position::JumpNone ? 2. : 1.;
-            result.arguments[0] = rstd::cmp::max(minimum, __builtin_floor(arguments[0] + .5));
+            result.arguments[0] = computed_count(arguments[0], position == Position::JumpNone ? 2 : 1);
         } else {
             for (unsigned i : { 0u, 2u })
                 result.arguments[i] = rstd::cmp::max(0., rstd::cmp::min(1., arguments[i]));

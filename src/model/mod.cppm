@@ -182,6 +182,7 @@ struct Node {
     rstd::uint64_t generation {};
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
+    auto is_details() const -> bool { return is_html() && name.as_str() == "details"_str; }
     auto is_svg_viewport() const -> bool { return ns == Namespace::Svg && name.as_str() == "svg"_str; }
     auto is_text() const -> bool { return kind == NodeKind::Text || kind == NodeKind::CDataSection; }
     auto is_slottable() const -> bool { return kind == NodeKind::Element || is_text(); }
@@ -233,6 +234,13 @@ class NodeIterator {
 };
 
 class Document {
+  public:
+    enum class Insertion { Insert,
+                           Replace,
+                           ReplaceAll,
+                           Move };
+
+  private:
     Vec<Node> nodes_;
     Vec<NodeId> free_;
     Vec<NodeId> top_layer_, shadow_roots_;
@@ -246,6 +254,7 @@ class Document {
     mutable rstd::collections::HashMap<NodeId, NodeId> assignments_;
     mutable Vec<NodeId> signaled_slots_;
     mutable bool slots_dirty_ {};
+    mutable rstd::collections::HashMap<NodeId, Vec<NodeId>> disclosure_order_;
     void invalidate_children(NodeId parent);
     void update_slots() const;
     NodeId focused_ { no_node };
@@ -298,11 +307,6 @@ class Document {
     auto append(NodeId parent, Node value) -> NodeId;
     auto ensure_template_document(NodeId document) -> NodeId;
     void adopt(NodeId id, NodeId document);
-    enum class Insertion { Insert,
-                           Replace,
-                           ReplaceAll,
-                           Move };
-    auto validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode) const -> Result<empty, InsertionError>;
     auto insert_nodes(NodeId parent, NodeId child, NodeId reference, Insertion mode) -> Result<empty, InsertionError>;
     void reparent(NodeId parent, NodeId child, NodeId reference, bool moving = false);
     auto detach_child(NodeId parent, NodeId child, bool moving) -> bool;
@@ -345,6 +349,7 @@ class Document {
     auto assigned_nodes(NodeId slot, bool flatten = false) const -> Vec<NodeId>;
     auto assign_slot(NodeId slot, slice<NodeId> nodes) -> bool;
     auto take_slot_changes() -> Vec<NodeId>;
+    auto main_summary(NodeId id) const -> NodeId;
     auto layout_children(NodeId id) const [[clang::lifetimebound]] -> slice<NodeId>;
     auto layout_parent(NodeId id) const -> NodeId;
     auto interaction_parent(NodeId id) const -> NodeId;
@@ -385,6 +390,7 @@ class Document {
     auto shadow_roots() const [[clang::lifetimebound]] -> slice<NodeId> { return shadow_roots_.as_slice(); }
     auto attach_shadow(NodeId host, ShadowMode mode, ShadowOptions options = {}) -> Option<NodeId>;
     // DOM insertion validates a complete fragment and enforces document structure.
+    auto validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode, const Document &source) const -> Result<empty, InsertionError>;
     auto pre_insert(NodeId parent, NodeId child, NodeId reference = no_node) -> Result<empty, InsertionError>;
     auto replace_child(NodeId parent, NodeId child, NodeId old) -> Result<empty, InsertionError>;
     auto replace_children(NodeId parent, NodeId child = no_node) -> Result<empty, InsertionError>;

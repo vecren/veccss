@@ -29,10 +29,11 @@ auto matches_media(ref<str> media, Scalar width) -> bool {
 }
 
 auto source_length(ref<str> text, Size viewport) -> Option<Scalar> {
+    const css::Computation context { viewport, viewport };
     if (auto length = css::length(text)) {
         if (length->has_percentage() || length->value < 0)
             return None();
-        return Some(css::computed_length(*length, 16, 16, viewport).value);
+        return Some(css::computed_length(*length, 16, 16, context).value);
     }
     auto expression = css::calculation(text);
     if (!expression || expression->is_number())
@@ -40,7 +41,7 @@ auto source_length(ref<str> text, Size viewport) -> Option<Scalar> {
     for (const auto &term : expression->terms)
         if (term.has_percentage())
             return None();
-    const auto length = css::computed_sum(expression->terms.as_slice(), 16, 16, viewport);
+    const auto length = css::computed_sum(expression->terms.as_slice(), 16, 16, context);
     return Some(rstd::cmp::max(0.0, length.value));
 }
 

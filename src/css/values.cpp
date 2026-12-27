@@ -31,7 +31,7 @@ struct Length::Expression {
             return operands.pop().unwrap();
         return Length(SharedExpression::make(Expression { op, rstd::move(operands) }));
     }
-    static auto compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length;
+    static auto compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, const css::Computation &context) -> Length;
 };
 
 Length::Length(SharedExpression expression)
@@ -103,6 +103,8 @@ auto resolution(ref<str> value) -> Resolution {
         return Resolution::Initial;
     if (same_keyword(value, "unset"_str))
         return Resolution::Unset;
+    if (same_keyword(value, "revert"_str))
+        return Resolution::Revert;
     return Resolution::Specified;
 }
 
@@ -168,6 +170,10 @@ auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
         return Some(Length { number * 0.5, LengthUnit::Em });
     if (same_keyword(unit, "rem"_str))
         return Some(Length { number, LengthUnit::Rem });
+    if (same_keyword(unit, "cqw"_str))
+        return Some(Length { number, LengthUnit::Cqw });
+    if (same_keyword(unit, "cqh"_str))
+        return Some(Length { number, LengthUnit::Cqh });
     // Without retractable browser chrome all viewport variants share the layout viewport.
     if (same_keyword(unit, "vh"_str) || same_keyword(unit, "svh"_str) || same_keyword(unit, "lvh"_str) || same_keyword(unit, "dvh"_str))
         return Some(Length { number, LengthUnit::Vh });
@@ -183,19 +189,23 @@ auto length(ref<str> value, bool allow_auto) -> Option<Length> {
     const auto number = numeric(value);
     return number ? dimension(number->number, part(value, number->length, value->len())) : None<Length>();
 }
-auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+auto computed_length(Length input, Scalar em_size, Scalar root_em, const css::Computation &context) -> Length {
     if (input.unit == LengthUnit::Vw)
-        return { input.value * viewport.width / 100, LengthUnit::Px };
+        return { input.value * context.viewport.width / 100, LengthUnit::Px };
+    if (input.unit == LengthUnit::Cqw)
+        return { input.value * context.container.width / 100, LengthUnit::Px };
+    if (input.unit == LengthUnit::Cqh)
+        return { input.value * context.container.height / 100, LengthUnit::Px };
     if (input.unit == LengthUnit::Vh)
-        return { input.value * viewport.height / 100, LengthUnit::Px };
+        return { input.value * context.viewport.height / 100, LengthUnit::Px };
     if (input.unit == LengthUnit::Em)
         return { input.value * em_size, LengthUnit::Px };
     if (input.unit == LengthUnit::Rem)
         return { input.value * root_em, LengthUnit::Px };
     return input;
 }
-auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, Size viewport) -> Length {
-    return Length::Expression::compute(Length::Expression::Operation::Sum, terms, em_size, root_em, viewport);
+auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, const css::Computation &context) -> Length {
+    return Length::Expression::compute(Length::Expression::Operation::Sum, terms, em_size, root_em, context);
 }
 auto as_border_width(ref<str> value) -> Option<Length> {
     if (auto width = lookup(value, border_widths))
@@ -721,10 +731,6 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::FlexBasis:
     case P::RowGap:
     case P::ColumnGap:
-    case P::BorderTopLeftRadius:
-    case P::BorderTopRightRadius:
-    case P::BorderBottomRightRadius:
-    case P::BorderBottomLeftRadius:
     case P::PaddingTop:
     case P::PaddingRight:
     case P::PaddingBottom:
@@ -773,6 +779,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, alignments).is_some();
     case P::WritingMode:
         return lookup(value, writing_modes).is_some();
+    case P::ContainerType:
+        return lookup(value, container_types).is_some();
     case P::Direction:
         return lookup(value, directions).is_some();
     case P::VerticalAlign:
@@ -802,6 +810,97 @@ auto add_term(Vec<Length> &terms, Length term, Scalar factor) -> bool {
     return true;
 }
 
+auto Computation::sibling(bool count) const -> Scalar {
+    if (!document || node == no_node)
+        return 1;
+    const auto parent = document->node(node).parent;
+    if (parent == no_node)
+        return 1;
+    Index index {};
+    for (auto id : document->node(parent).children) {
+        if (document->node(id).kind == NodeKind::Element)
+            ++index;
+        if (!count && id == node)
+            break;
+    }
+    return index;
+}
+
+namespace {
+auto sign_value(Scalar value) -> Scalar { return value > 0 ? 1 : value < 0 ? -1
+                                                                           : value; }
+
+auto binary_number(NumberTerm::Op op, Scalar a, Scalar b) -> Scalar {
+    using Op = NumberTerm::Op;
+    switch (op) {
+    case Op::Add:
+        return a + b;
+    case Op::Subtract:
+        return a - b;
+    case Op::Multiply:
+        return a * b;
+    case Op::Divide:
+        return a / b;
+    case Op::Minimum:
+        return rstd::cmp::min(a, b);
+    case Op::Maximum:
+        return rstd::cmp::max(a, b);
+    default:
+        return 0;
+    }
+}
+}
+
+auto DeferredNumber::evaluate(Scalar em, Scalar root_em, const Computation &context) const -> Scalar {
+    using Op = NumberTerm::Op;
+    Vec<Scalar> stack;
+    for (const auto &term : terms) {
+        switch (term.op) {
+        case Op::Constant:
+            stack.push(Scalar(term.value));
+            break;
+        case Op::SiblingIndex:
+        case Op::SiblingCount:
+            stack.push(context.sibling(term.op == Op::SiblingCount));
+            break;
+        case Op::SignLength: {
+            const Length operand[] { term.length };
+            stack.push(sign_value(computed_sum(slice<Length>::from_array(operand), em, root_em, context).value));
+            break;
+        }
+        case Op::Sign:
+            stack.push(sign_value(stack.pop().unwrap()));
+            break;
+        default: {
+            const auto b = stack.pop().unwrap(), a = stack.pop().unwrap();
+            const auto result = binary_number(term.op, a, b);
+            stack.push(__builtin_isfinite(result) ? result : 0.);
+            break;
+        }
+        }
+    }
+    return stack.pop().unwrap();
+}
+
+auto Calculation::combine(Calculation &&other, NumberTerm::Op op) -> bool {
+    using Op = NumberTerm::Op;
+    if (expression.is_empty() && other.expression.is_empty()) {
+        if (op == Op::Divide && other.number == 0)
+            return false;
+        number = binary_number(op, number, other.number);
+        return valid_number(number);
+    }
+    if (expression.is_empty())
+        expression.push({ Op::Constant, number });
+    if (other.expression.is_empty())
+        expression.push({ Op::Constant, other.number });
+    else
+        for (auto &term : other.expression)
+            expression.push(rstd::move(term));
+    expression.push({ op });
+    return true;
+}
+
 auto Calculation::multiply(Scalar factor) -> bool {
     if (is_number()) {
         number *= factor;
@@ -815,13 +914,11 @@ auto Calculation::multiply(Scalar factor) -> bool {
     return true;
 }
 
-auto Calculation::add(const Calculation &other, Scalar sign) -> bool {
+auto Calculation::add(Calculation &&other, Scalar sign) -> bool {
     if (is_number() != other.is_number())
         return false;
-    if (is_number()) {
-        number += sign * other.number;
-        return valid_number(number);
-    }
+    if (is_number())
+        return combine(rstd::move(other), sign < 0 ? NumberTerm::Op::Subtract : NumberTerm::Op::Add);
     for (const auto &term : other.terms)
         if (!add_term(terms, term, sign))
             return false;
@@ -833,7 +930,9 @@ struct CalculationParser {
 
     auto function(unsigned depth, bool parentheses = false) -> Option<Calculation> {
         using Operation = Length::Expression::Operation;
+        using Op = NumberTerm::Op;
         Operation op = Operation::Sum;
+        bool sign {};
         if (!parentheses) {
             const auto name = cursor.identifier();
             if (!name)
@@ -842,12 +941,39 @@ struct CalculationParser {
                 op = Operation::Minimum;
             else if (same_keyword(name->as_str(), "max"_str))
                 op = Operation::Maximum;
-            else if (!same_keyword(name->as_str(), "calc"_str))
+            else if (same_keyword(name->as_str(), "sign"_str))
+                sign = true;
+            else if (same_keyword(name->as_str(), "sibling-index"_str) || same_keyword(name->as_str(), "sibling-count"_str)) {
+                if (!cursor.take('('))
+                    return None();
+                cursor.skip_space();
+                if (!cursor.take(')'))
+                    return None();
+                Calculation result;
+                result.expression.push({ same_keyword(name->as_str(), "sibling-index"_str) ? Op::SiblingIndex : Op::SiblingCount });
+                return Some(rstd::move(result));
+            } else if (!same_keyword(name->as_str(), "calc"_str))
                 return None();
         }
         if (depth > 64 || !cursor.take('('))
             return None();
         auto result = sum(depth);
+        if (sign && result) {
+            if (!cursor.take(')'))
+                return None();
+            if (!result->is_number()) {
+                for (const auto &term : result->terms)
+                    if (term.has_percentage())
+                        return None();
+                auto argument = Length::Expression::make(Operation::Sum, rstd::move(result->terms));
+                result->terms.clear();
+                result->expression.push({ Op::SignLength, 0., rstd::move(argument) });
+            } else if (!result->expression.is_empty())
+                result->expression.push({ Op::Sign });
+            else
+                result->number = sign_value(result->number);
+            return result;
+        }
         if (!result || cursor.take(')'))
             return result;
         if (op == Operation::Sum)
@@ -860,9 +986,10 @@ struct CalculationParser {
             auto next = sum(depth);
             if (!next || numeric != next->is_number())
                 return None();
-            if (numeric)
-                result->number = Length::Expression::combine(op, result->number, next->number);
-            else
+            if (numeric) {
+                if (!result->combine(next.unwrap(), op == Operation::Minimum ? Op::Minimum : Op::Maximum))
+                    return None();
+            } else
                 choices.push(Length::Expression::make(Operation::Sum, rstd::move(next->terms)));
         }
         if (!cursor.take(')'))
@@ -903,7 +1030,12 @@ struct CalculationParser {
             auto rhs = operand(depth);
             if (!rhs)
                 return None();
-            if (rhs->is_number()) {
+            if (result->is_number() && rhs->is_number()) {
+                if (!result->combine(rhs.unwrap(), divide ? NumberTerm::Op::Divide : NumberTerm::Op::Multiply))
+                    return None();
+            } else if (!rhs->expression.is_empty() || !result->expression.is_empty()) {
+                return None();
+            } else if (rhs->is_number()) {
                 if ((divide && rhs->number == 0) || !result->multiply(divide ? 1 / rhs->number : rhs->number))
                     return None();
             } else {
@@ -924,8 +1056,8 @@ struct CalculationParser {
             const bool subtract = cursor.take('-');
             if (!separated || (!subtract && !cursor.take('+')) || !cursor.skip_space())
                 return None();
-            const auto rhs = product(depth);
-            if (!rhs || !result->add(*rhs, subtract ? -1 : 1))
+            auto rhs = product(depth);
+            if (!rhs || !result->add(rhs.unwrap(), subtract ? -1 : 1))
                 return None();
         }
     }
@@ -946,7 +1078,7 @@ auto calculated_length(ref<str> value) -> Option<Length> {
     return Some(Length::Expression::make(Length::Expression::Operation::Sum, rstd::move(parsed->terms)));
 }
 
-auto grid_length(ref<str> value, bool allow_auto) -> Option<Length> {
+auto nonnegative_length(ref<str> value, bool allow_auto) -> Option<Length> {
     if (auto simple = length(value, allow_auto))
         return simple->value >= 0 ? rstd::move(simple) : None<Length>();
     return calculated_length(value);
@@ -1105,13 +1237,13 @@ auto transform_list(ref<str> value) -> Option<Transform> {
 namespace veccss {
 using namespace css;
 
-auto Length::Expression::compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, Size viewport) -> Length {
+auto Length::Expression::compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, const css::Computation &context) -> Length {
     Vec<Length> pending;
     Scalar pixels {}, percent {};
     bool fixed {}, relative {};
     for (const auto &term : operands) {
-        auto part = term.calculated_ ? compute(term.expression_->operation, term.expression_->operands.as_slice(), em_size, root_em, viewport)
-                                     : computed_length(term, em_size, root_em, viewport);
+        auto part = term.calculated_ ? compute(term.expression_->operation, term.expression_->operands.as_slice(), em_size, root_em, context)
+                                     : computed_length(term, em_size, root_em, context);
         if (term.calculated_) {
             part.value *= term.value;
             if (!part.calculated_)

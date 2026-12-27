@@ -29,7 +29,9 @@ struct Declaration {
     GridLineList grid_lines;
     Vec<GridTrack> tracks;
     Vec<Length> terms;
+    Index radius_split {};
     Option<Scalar> number;
+    Vec<DeferredNumber> numbers;
     Option<Box<Transform>> transform;
     AspectRatio ratio;
     bool quoted {};
@@ -40,6 +42,13 @@ struct Declaration {
     Vec<FontFeature> features;
     Vec<FontVariation> variations;
     EasingList easing;
+
+    auto radius_axis(bool vertical) const -> ref<str> {
+        const auto text = value.as_str();
+        if (!radius_split)
+            return text;
+        return vertical ? part(text, usize(radius_split) + usize(1), text->len()) : part(text, {}, usize(radius_split));
+    }
 
     auto same_property(const Declaration &other) const -> bool {
         return property == other.property && (property != P::Custom || name == other.name);

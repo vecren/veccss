@@ -12,6 +12,8 @@ using namespace rstd::literals;
 
 namespace veccss::css {
 void serialize_value(String &result, const Declaration &declaration) {
+    if (!declaration.numbers.is_empty())
+        return result.push_str(declaration.value.as_str());
     if (declaration.property == P::FeatureSettings && declaration.resolved == Resolution::Specified)
         return serialize_features(result, declaration.features.as_slice());
     if (declaration.property == P::VariationSettings && declaration.resolved == Resolution::Specified)
@@ -148,6 +150,16 @@ auto StyleDeclaration::State::read(ref<str> name, String *value) const -> bool {
     const auto important = members[usize()]->important;
     if (!value)
         return important;
+    if (same_keyword(name, "border-radius"_str)) {
+        const auto resolved = members[usize()]->resolved;
+        for (const auto *part : members)
+            if (part->resolved != resolved)
+                return important;
+        *value = radius_shorthand([&](unsigned i, bool vertical) {
+            return members[usize(i)]->radius_axis(vertical);
+        });
+        return important;
+    }
     if (grid_placement(name)) {
         *value = grid_shorthand_text(members.len(), [&](usize i) {
             return members[i]->value.as_str();

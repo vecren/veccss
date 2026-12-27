@@ -3,6 +3,7 @@ import rstd;
 import :model;
 import :css;
 import :css.selector;
+import :css.values;
 import :css.declaration;
 import :css.cascade;
 import :css.rule_index;
@@ -31,6 +32,7 @@ class StyleResolver {
     };
     struct Metadata {
         LineHeight line;
+        Size container;
         Vec<Variable> variables;
         NodeId variable_parent { no_node }, box_parent { no_node };
         rstd::uint64_t ancestry {};
@@ -47,8 +49,8 @@ class StyleResolver {
 
     auto compute(Winners &cascade, ComputedStyle &style, LineHeight &metadata,
                  const ComputedStyle &parent, const LineHeight &parent_flags, NodeId variable_parent,
-                 Vec<Variable> &variables, bool root = false) -> Option<String>;
-    auto generated(Option<Box<Winners>> &winners, NodeId host, bool after) -> Option<Box<GeneratedText>>;
+                 Vec<Variable> &variables, const Computation &context, bool root = false) -> Option<String>;
+    auto generated(Option<Box<Winners>> &winners, NodeId host, bool after, const Computation &context) -> Option<Box<GeneratedText>>;
 
   public:
     struct Resolved {

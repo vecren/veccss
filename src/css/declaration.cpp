@@ -24,7 +24,7 @@ auto grid_breadth(ref<str> word) -> Option<GridTrack> {
         return Some(GridTrack { .intrinsic = Some(GridTrack::Intrinsic::MinContent) });
     if (same_keyword(word, "max-content"_str))
         return Some(GridTrack { .intrinsic = Some(GridTrack::Intrinsic::MaxContent) });
-    if (auto size = grid_length(word, true))
+    if (auto size = nonnegative_length(word, true))
         return Some(GridTrack { *size, 0, {}, size->unit != LengthUnit::Auto });
     const auto factor = numeric(word);
     if (!factor || factor->number < 0 || !same_keyword(part(word, factor->length, word->len()), "fr"_str))
@@ -39,7 +39,7 @@ auto grid_track(ref<str> word) -> Option<GridTrack> {
     const auto name = function.identifier();
     if (!name || !same_keyword(name->as_str(), "minmax"_str) || !function.take('('))
         return grid_breadth(word);
-    const auto minimum = grid_length(trim(function.read_components(","_str)));
+    const auto minimum = nonnegative_length(trim(function.read_components(","_str)));
     if (!minimum || !function.take(','))
         return None();
     const auto maximum = grid_breadth(trim(function.read_components(")"_str)));
@@ -139,8 +139,16 @@ auto parse_font_settings(Declaration &result, ref<str> value) -> bool {
             tag = (tag << 8) | ch;
         }
         const auto setting = trim(cursor.read_components(","_str));
+        auto calc = calculation(setting);
+        if (calc && !calc->is_number())
+            return false;
+        if (calc && !calc->expression.is_empty()) {
+            result.numbers.push({ result.property == P::VariationSettings ? result.variations.len() : result.features.len(), rstd::move(calc->expression) });
+            if (result.value.is_empty())
+                result.value = String::make(value);
+        }
         if (result.property == P::VariationSettings) {
-            if (auto calc = calculation(setting); calc && calc->is_number())
+            if (calc)
                 result.variations.push({ tag, calc->number });
             else if (auto n = numeric(setting); n && n->length == setting->len() && !setting->ends_with("."_str))
                 result.variations.push({ tag, n->number });
@@ -149,7 +157,9 @@ auto parse_font_settings(Declaration &result, ref<str> value) -> bool {
             continue;
         }
         Index enabled = 1;
-        if (same_keyword(setting, "off"_str))
+        if (calc)
+            enabled = computed_count(calc->number);
+        else if (same_keyword(setting, "off"_str))
             enabled = 0;
         else if (!setting->is_empty() && !same_keyword(setting, "on"_str)) {
             const auto n = integer(setting);
@@ -223,15 +233,36 @@ auto parse_shadows(Declaration &result, ref<str> value) -> bool {
     return list.end();
 }
 
-void declare_timing(Vec<Declaration> &output, Property property, Vec<Easing> values, bool important) {
+void declare_timing(Vec<Declaration> &output, Property property, Vec<Easing> values, bool important, Vec<DeferredNumber> numbers, ref<str> specified) {
     String text;
-    for (auto &easing : values) {
-        if (!text.is_empty())
-            text.push_str(", "_str);
-        text.push_str(easing.serialize().as_str());
-        easing = easing.computed();
+    if (numbers.is_empty()) {
+        for (auto &easing : values) {
+            if (!text.is_empty())
+                text.push_str(", "_str);
+            text.push_str(easing.serialize().as_str());
+            easing = easing.computed();
+        }
+    } else
+        text = String::make(specified);
+    output.push({ .property = property, .value = rstd::move(text), .important = important, .numbers = rstd::move(numbers), .easing = Some(rstd::sync::Arc<Vec<Easing>>::make(rstd::move(values))) });
+}
+
+void declare_radius(Vec<Declaration> &output, Property property, ref<str> x, ref<str> y, bool important) {
+    auto horizontal = nonnegative_length(x);
+    if (!horizontal)
+        return;
+    Declaration result { property, String::make(x), important };
+    result.terms.push(rstd::move(horizontal).unwrap());
+    if (x != y) {
+        auto vertical = nonnegative_length(y);
+        if (!vertical)
+            return;
+        result.radius_split = static_cast<Index>(x->len().to_primitive());
+        result.value.push_ascii(' ');
+        result.value.push_str(y);
+        result.terms.push(rstd::move(vertical).unwrap());
     }
-    output.push({ .property = property, .value = rstd::move(text), .important = important, .easing = Some(rstd::sync::Arc<Vec<Easing>>::make(rstd::move(values))) });
+    output.push(rstd::move(result));
 }
 
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
@@ -244,6 +275,14 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
     }
     if (resolution(value) != Resolution::Specified) {
         output.push({ property, String::make(value), important });
+    } else if (property >= P::BorderTopLeftRadius && property <= P::BorderBottomLeftRadius) {
+        Tokenizer cursor { value };
+        const auto x = cursor.read_components(""_str, true);
+        cursor.skip_space();
+        const auto y = cursor.end() ? x : cursor.read_components(""_str, true);
+        cursor.skip_space();
+        if (cursor.end())
+            declare_radius(output, property, x, y, important);
     } else if (property == P::PathData && !same_keyword(value, "none"_str)) {
         Tokenizer cursor { value };
         auto name = cursor.identifier();
@@ -323,14 +362,15 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
     } else if (property == P::TransitionTimingFunction || property == P::AnimationTimingFunction) {
         Tokenizer list(value);
         Vec<Easing> values;
+        Vec<DeferredNumber> numbers;
         do {
-            auto easing = Easing::parse(list.read_components(","_str));
+            auto easing = parse_easing(list.read_components(","_str), &numbers, values.len());
             if (!easing)
                 return;
             values.push(easing.unwrap());
         } while (list.take(','));
         if (list.end() && (property == P::AnimationTimingFunction || values.len() == usize(1)))
-            declare_timing(output, property, rstd::move(values), important);
+            declare_timing(output, property, rstd::move(values), important, rstd::move(numbers), value);
     } else if (property == P::TransitionDuration || property == P::TransitionDelay) {
         auto time = milliseconds(value);
         if (time && (property == P::TransitionDelay || *time >= 0))
@@ -395,7 +435,7 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
                 property == P::MinWidth || property == P::MinHeight || property == P::MaxHeight ||
                 property == P::RowGap || property == P::ColumnGap || property == P::FlexBasis ||
                 property == P::Size || property == P::LineHeight || property == P::LetterSpacing ||
-                (property >= P::BorderTopLeftRadius && property <= P::BorderBottomLeftRadius) || property == P::Indent ||
+                property == P::Indent ||
                 (property >= P::Top && property <= P::Left) || (property >= P::ScrollMarginTop && property <= P::PaddingLeft)) &&
                value->contains("("_str)) {
         auto sum = calculation(value);
@@ -406,6 +446,8 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
                 if (term.has_percentage())
                     return;
         Declaration result { property, String::make(value), important };
+        if (!sum->expression.is_empty())
+            result.numbers.push({ {}, rstd::move(sum->expression) });
         if (sum->is_number())
             result.number = Some(rstd::cmp::max(0., sum->number));
         else {
@@ -492,16 +534,42 @@ auto words(ref<str> source) -> Vec<ref<str>> {
     return result;
 }
 
+auto four_sides(ref<str> value) -> Vec<ref<str>> {
+    auto list = words(value);
+    if (list.is_empty() || list.len() > usize(4))
+        return {};
+    while (list.len() < usize(4)) {
+        auto next = list[list.len() == usize(3) ? usize(1) : usize()];
+        list.push(rstd::move(next));
+    }
+    return list;
+}
+
 void edges(Vec<Declaration> &output, Property top, ref<str> value, bool important) {
-    const auto list = words(value);
-    const auto count = list.len().to_primitive();
-    if (!count || count > 4)
+    const auto list = four_sides(value);
+    if (list.is_empty())
         return;
-    const usize positions[] { usize(0), usize(count == 1 ? 0 : 1), usize(count >= 3 ? 2 : 0), usize(count == 4 ? 3 : count == 1 ? 0
-                                                                                                                                : 1) };
     const auto before = output.len();
     for (unsigned i {}; i < 4; ++i)
-        declare(output, Property(static_cast<unsigned>(top) + i), list[positions[i]], important);
+        declare(output, Property(static_cast<unsigned>(top) + i), list[usize(i)], important);
+    if (output.len() != before + usize(4))
+        output.truncate(before);
+}
+
+void radii(Vec<Declaration> &output, ref<str> value, bool important) {
+    if (resolution(value) != Resolution::Specified)
+        return edges(output, P::BorderTopLeftRadius, value, important);
+    Tokenizer cursor { value };
+    const auto horizontal = four_sides(cursor.read_components("/"_str));
+    const bool separate = cursor.take('/');
+    const auto vertical = separate ? four_sides(cursor.read_components("/"_str)) : Vec<ref<str>> {};
+    if (horizontal.is_empty() || !cursor.end() || (separate && vertical.is_empty()))
+        return;
+    const auto before = output.len();
+    for (unsigned i {}; i < 4; ++i) {
+        const auto x = horizontal[usize(i)];
+        declare_radius(output, Property(unsigned(P::BorderTopLeftRadius) + i), x, vertical.is_empty() ? x : vertical[usize(i)], important);
+    }
     if (output.len() != before + usize(4))
         output.truncate(before);
 }
@@ -800,11 +868,13 @@ void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool importa
     }
     Option<ref<str>> property, duration, delay;
     Option<Easing> timing;
+    Vec<DeferredNumber> numbers;
+    auto timing_value = ""_str;
     for (auto item : words(value)) {
         if (!property && lookup(item, transition_properties))
             property = Some(item);
-        else if (!timing && (timing = Easing::parse(item)))
-            continue;
+        else if (!timing && (timing = parse_easing(item, &numbers, {})))
+            timing_value = item;
         else if (auto ms = milliseconds(item); ms && !delay) {
             if (duration)
                 delay = Some(item);
@@ -820,7 +890,7 @@ void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool importa
     declare(output, P::TransitionDelay, delay.unwrap_or("0s"_str), important);
     Vec<Easing> values;
     values.push(timing.unwrap_or(Easing {}));
-    declare_timing(output, P::TransitionTimingFunction, rstd::move(values), important);
+    declare_timing(output, P::TransitionTimingFunction, rstd::move(values), important, rstd::move(numbers), timing_value);
 }
 
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
@@ -899,7 +969,7 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         if (output.len() != before + usize(2))
             output.truncate(before);
     } else if (same_keyword(name, "border-radius"_str)) {
-        edges(output, P::BorderTopLeftRadius, value, important);
+        radii(output, value, important);
     } else if (same_keyword(name, "border-width"_str)) {
         edges(output, P::BorderTop, value, important);
     } else if (same_keyword(name, "border-style"_str)) {

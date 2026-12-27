@@ -139,6 +139,7 @@ enum class Property {
     Align,
     Direction,
     WritingMode,
+    ContainerType,
     VerticalAlign,
     Decoration,
     ListStyle,
@@ -220,6 +221,7 @@ extern const slice<Keyword<BackgroundOrigin>> background_boxes;
 extern const slice<Keyword<BackgroundRepeat>> repeat_keywords;
 extern const slice<Keyword<TextAlign>> alignments;
 extern const slice<Keyword<WritingMode>> writing_modes;
+extern const slice<Keyword<ContainerType>> container_types;
 extern const slice<Keyword<Direction>> directions;
 extern const slice<Keyword<VerticalAlign>> verticals;
 extern const slice<Keyword<ListStyle>> marker_styles;
@@ -260,6 +262,33 @@ auto shorthand_count(usize count, auto equal) -> usize {
     if (count == usize(2) && equal(0, 1))
         count = usize(1);
     return count;
+}
+
+auto radius_shorthand(auto axis) -> String {
+    const auto sides = [&](bool vertical) {
+        const auto count = shorthand_count(usize(4), [&](unsigned i, unsigned j) {
+            return axis(i, vertical) == axis(j, vertical);
+        });
+        String result;
+        for (unsigned i {}; i < count.to_primitive(); ++i) {
+            const auto part = axis(i, vertical);
+            if (part->is_empty())
+                return String {};
+            if (i)
+                result.push_ascii(' ');
+            result.push_str(part);
+        }
+        return result;
+    };
+    auto x = sides(false);
+    const auto y = sides(true);
+    if (x.is_empty() || y.is_empty())
+        return {};
+    if (x != y) {
+        x.push_str(" / "_str);
+        x.push_str(y.as_str());
+    }
+    return x;
 }
 
 auto border_index(Property property) -> unsigned {

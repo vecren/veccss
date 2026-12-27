@@ -84,18 +84,22 @@ auto inset(Rect box, BoxEdges edges) -> Rect {
 }
 
 auto corner_radius(Rect box, const ComputedStyle &style) -> CornerRadii {
-    const auto side = min(box.width, box.height);
     const auto get = [&](unsigned i) {
-        return max(0., style.border_radius[i].used(side, style.font_size));
+        const auto &r = style.border_radius[i];
+        return CornerRadius { max(0., r.x.used(box.width, style.font_size)), max(0., r.y.used(box.height, style.font_size)) };
     };
     return CornerRadii { get(0), get(1), get(2), get(3) }.normalized(box);
 }
 
 auto inner_radius(Rect box, Rect inner, CornerRadii radius) -> CornerRadii {
-    const auto left = inner.x - box.x, top = inner.y - box.y;
-    const auto right = box.width - inner.width - left, bottom = box.height - inner.height - top;
-    return CornerRadii { max(0., radius.top_left - max(left, top)), max(0., radius.top_right - max(right, top)), max(0., radius.bottom_right - max(right, bottom)), max(0., radius.bottom_left - max(left, bottom)) }
-        .normalized(inner);
+    return radius.inner(box, inner);
+}
+
+auto self_alignment(FlexAlign value, const ComputedStyle &item, bool horizontal, bool reverse) -> FlexAlign {
+    if (value != FlexAlign::SelfStart && value != FlexAlign::SelfEnd)
+        return value;
+    const bool flip = item.writing_direction().reversed(horizontal) != reverse;
+    return (value == FlexAlign::SelfEnd) != flip ? FlexAlign::End : FlexAlign::Start;
 }
 
 auto flex_alignment(const FlexStyle &container, const ComputedStyle &item) -> FlexAlign {

@@ -48,6 +48,26 @@ auto Winners::target(const Declaration &declaration) -> Winner * {
     return &variables[variables.len() - usize(1)];
 }
 
+void Winners::retain_default(const Winner &candidate) {
+    for (auto &stored : overridden_defaults) {
+        if (candidate.declaration->same_property(*stored.declaration)) {
+            if (candidate.outranks(stored))
+                stored = candidate;
+            return;
+        }
+    }
+    overridden_defaults.push(Winner(candidate));
+}
+
+auto Winners::reverted(const Winner &candidate) const -> const Declaration * {
+    if (candidate.rank == 0 || candidate.rank == 6)
+        return nullptr;
+    for (const auto &stored : overridden_defaults)
+        if (candidate.declaration->same_property(*stored.declaration))
+            return stored.declaration;
+    return nullptr;
+}
+
 void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned origin, Specificity weight,
            bool in_line, usize order, PseudoElement pseudo) {
     Winners *winners = &cascade;
@@ -66,6 +86,8 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
                               : origin == 3                        ? (declaration.important ? 5 : 2)
                                                                    : origin;
         const Winner candidate { &declaration, weight, rank, in_line, order, position++ };
+        if (winner.declaration && (rank == 0) != (winner.rank == 0))
+            winners->retain_default(rank == 0 ? candidate : winner);
         if (candidate.outranks(winner))
             winner = candidate;
     }
@@ -499,6 +521,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Align:
         style.text_align = other.text_align;
         break;
+    case P::ContainerType:
+        style.container_type = other.container_type;
+        break;
     case P::WritingMode:
         style.writing_mode = other.writing_mode;
         break;
@@ -526,12 +551,12 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
 }
 
 void set_property(Property property, ComputedStyle &style, LineHeight &metadata, const Declaration &declaration,
-                  const ComputedStyle &parent, Scalar root_em, Size viewport) {
+                  const ComputedStyle &parent, Scalar root_em, const Computation &context) {
     const auto value = declaration.value.as_str();
     const auto em_size = property == P::Size ? parent.font_size : style.font_size;
     auto dimension = [&] {
         if (!declaration.terms.is_empty()) {
-            auto result = computed_sum(declaration.terms.as_slice(), em_size, root_em, viewport);
+            auto result = computed_sum(declaration.terms.as_slice(), em_size, root_em, context);
             const bool signed_length = (property >= P::MarginTop && property <= P::MarginLeft) ||
                                        (property >= P::ScrollMarginTop && property <= P::ScrollMarginLeft) ||
                                        (property >= P::Top && property <= P::Left) || property == P::Indent ||
@@ -540,22 +565,22 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                 result.value = rstd::cmp::max(0., result.value);
             return result;
         }
-        return computed_length(length(value, true).unwrap(), em_size, root_em, viewport);
+        return computed_length(length(value, true).unwrap(), em_size, root_em, context);
     };
     auto font_length = [&] {
         return rstd::cmp::max(0., dimension().used(em_size, em_size));
     };
     auto border_width = [&] {
-        return computed_length(as_border_width(value).unwrap(), style.font_size, root_em, viewport);
+        return computed_length(as_border_width(value).unwrap(), style.font_size, root_em, context);
     };
     auto computed_position = [&](ObjectPosition position) {
-        position.x.offset = computed_length(position.x.offset, style.font_size, root_em, viewport);
-        position.y.offset = computed_length(position.y.offset, style.font_size, root_em, viewport);
+        position.x.offset = computed_length(position.x.offset, style.font_size, root_em, context);
+        position.y.offset = computed_length(position.y.offset, style.font_size, root_em, context);
         return position;
     };
     auto computed_size = [&](BackgroundSize size) {
-        size.width = computed_length(size.width, style.font_size, root_em, viewport);
-        size.height = computed_length(size.height, style.font_size, root_em, viewport);
+        size.width = computed_length(size.width, style.font_size, root_em, context);
+        size.height = computed_length(size.height, style.font_size, root_em, context);
         return size;
     };
     switch (property) {
@@ -579,8 +604,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderSpacing: {
         const auto &terms = declaration.terms;
         style.border_spacing = {
-            computed_length(terms[usize()], style.font_size, root_em, viewport).value,
-            computed_length(terms[terms.len() - usize(1)], style.font_size, root_em, viewport).value
+            computed_length(terms[usize()], style.font_size, root_em, context).value,
+            computed_length(terms[terms.len() - usize(1)], style.font_size, root_em, context).value
         };
         break;
     }
@@ -638,13 +663,13 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         if (declaration.transform) {
             const auto &transform = **declaration.transform;
             style.scale = transform.scale;
-            style.translate_x = computed_sum(transform.x.as_slice(), em_size, root_em, viewport);
-            style.translate_y = computed_sum(transform.y.as_slice(), em_size, root_em, viewport);
+            style.translate_x = computed_sum(transform.x.as_slice(), em_size, root_em, context);
+            style.translate_y = computed_sum(transform.y.as_slice(), em_size, root_em, context);
         }
         break;
     case P::TransformOrigin:
-        style.transform_origin_x = computed_length(declaration.terms[usize()], em_size, root_em, viewport);
-        style.transform_origin_y = computed_length(declaration.terms[usize(1)], em_size, root_em, viewport);
+        style.transform_origin_x = computed_length(declaration.terms[usize()], em_size, root_em, context);
+        style.transform_origin_y = computed_length(declaration.terms[usize(1)], em_size, root_em, context);
         break;
     case P::Opacity:
         style.opacity = *declaration.number;
@@ -656,11 +681,22 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.transition.duration_ms = *declaration.number;
         break;
     case P::TransitionTimingFunction:
-        style.transition.timing = (**declaration.easing)[usize()];
+    case P::AnimationTimingFunction: {
+        auto values = declaration.easing.clone();
+        if (!declaration.numbers.is_empty()) {
+            auto curves = (**values).clone();
+            for (const auto &number : declaration.numbers)
+                curves[number.index / usize(4)].arguments[(number.index % usize(4)).to_primitive()] = number.evaluate(em_size, root_em, context);
+            for (auto &curve : curves)
+                curve = curve.computed();
+            values = Some(rstd::sync::Arc<Vec<Easing>>::make(rstd::move(curves)));
+        }
+        if (property == P::TransitionTimingFunction)
+            style.transition.timing = (**values)[usize()];
+        else
+            style.animation_timing = rstd::move(values);
         break;
-    case P::AnimationTimingFunction:
-        style.animation_timing = declaration.easing.clone();
-        break;
+    }
     case P::TransitionProperty:
         style.transition.property = lookup(value, transition_properties).unwrap();
         break;
@@ -711,7 +747,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                 if (size.unit == LengthUnit::Auto)
                     return;
                 const Length terms[] { size };
-                size = computed_sum(slice<Length>::from_array(terms), style.font_size, root_em, viewport);
+                size = computed_sum(slice<Length>::from_array(terms), style.font_size, root_em, context);
             };
             resolve(track.size);
             if (track.maximum)
@@ -787,9 +823,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderTopLeftRadius:
     case P::BorderTopRightRadius:
     case P::BorderBottomRightRadius:
-    case P::BorderBottomLeftRadius:
-        style.border_radius[unsigned(property) - unsigned(P::BorderTopLeftRadius)] = dimension();
-        break;
+    case P::BorderBottomLeftRadius: {
+        const auto axis = [&](usize index) {
+            const Length term[] { declaration.terms[index] };
+            auto length = computed_sum(slice<Length>::from_array(term), em_size, root_em, context);
+            if (length.unit == LengthUnit::Px)
+                length.value = rstd::cmp::max(0., length.value);
+            return length;
+        };
+        const auto x = axis(usize());
+        style.border_radius[unsigned(property) - unsigned(P::BorderTopLeftRadius)] = { x, declaration.terms.len() == usize(1) ? x : axis(usize(1)) };
+    } break;
     case P::BackdropFilter:
         style.backdrop_blur = same_keyword(value, "none"_str) ? None<Scalar>() : Some(dimension().used(0, style.font_size));
         break;
@@ -797,7 +841,7 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::TextShadow: {
         const auto px = [&](const Length &term) {
             const Length terms[] { term };
-            return computed_sum(slice<Length>::from_array(terms), em_size, root_em, viewport).value;
+            return computed_sum(slice<Length>::from_array(terms), em_size, root_em, context).value;
         };
         auto &shadows = property == P::BoxShadow ? style.box_shadows : style.text_shadows;
         shadows.reserve(declaration.shadows.len());
@@ -942,10 +986,16 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::FeatureSettings:
         style.font_features = declaration.features.clone();
+        for (const auto &number : declaration.numbers) {
+            const auto value = number.evaluate(em_size, root_em, context);
+            style.font_features[number.index].value = computed_count(value);
+        }
         order_settings(style.font_features);
         break;
     case P::VariationSettings:
         style.font_variations = declaration.variations.clone();
+        for (const auto &number : declaration.numbers)
+            style.font_variations[number.index].value = number.evaluate(em_size, root_em, context);
         order_settings(style.font_variations);
         break;
     case P::Family: {
@@ -994,8 +1044,8 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         if (style.normal_line_height)
             style.line_height = 0;
         else if (auto factor = declaration.number ? declaration.number : nonnegative_number(value)) {
-            metadata.line_factor = *factor;
-            style.line_height = style.font_size * *factor;
+            metadata.line_factor = declaration.numbers.is_empty() ? *factor : rstd::cmp::max(0., declaration.numbers[usize()].evaluate(em_size, root_em, context));
+            style.line_height = style.font_size * metadata.line_factor;
         } else
             style.line_height = font_length();
         break;
@@ -1007,6 +1057,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         break;
     case P::Align:
         style.text_align = lookup(value, alignments).unwrap();
+        break;
+    case P::ContainerType:
+        style.container_type = lookup(value, container_types).unwrap();
         break;
     case P::WritingMode:
         style.writing_mode = lookup(value, writing_modes).unwrap();

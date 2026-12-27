@@ -41,6 +41,8 @@ enum class LengthUnit { Px,
                         Rem,
                         Vw,
                         Vh,
+                        Cqw,
+                        Cqh,
                         Percent,
                         Auto,
                         MinContent,
@@ -90,6 +92,8 @@ enum class FlexDirection { Row,
                            ColumnReverse };
 enum class FlexAlign { Start,
                        End,
+                       SelfStart,
+                       SelfEnd,
                        Center,
                        Stretch,
                        SpaceBetween,
@@ -114,6 +118,17 @@ enum class WritingMode { HorizontalTb,
 enum class Direction { Auto,
                        Ltr,
                        Rtl };
+enum class ContainerType { Normal,
+                           InlineSize,
+                           Size };
+struct WritingDirection {
+    WritingMode mode;
+    Direction direction;
+    auto vertical() const -> bool { return mode != WritingMode::HorizontalTb; }
+    auto reversed(bool horizontal) const -> bool {
+        return horizontal == vertical() ? mode == WritingMode::VerticalRl : direction == Direction::Rtl;
+    }
+};
 enum class VerticalAlign { Baseline,
                            Middle,
                            Top,
@@ -201,6 +216,8 @@ struct Length {
             return calculated_ ? evaluate(basis, font) : basis * value / 100 + offset_;
         case LengthUnit::Vw:
         case LengthUnit::Vh:
+        case LengthUnit::Cqw:
+        case LengthUnit::Cqh:
         case LengthUnit::MinContent:
         case LengthUnit::MaxContent:
         case LengthUnit::FitContent:
@@ -399,7 +416,13 @@ struct Shadow {
                color == other.color && inset == other.inset;
     }
 };
+struct BorderRadius {
+    Length x, y;
+    auto operator==(const BorderRadius &) const -> bool = default;
+};
+
 struct ComputedStyle {
+    auto writing_direction() const -> WritingDirection { return { writing_mode, direction }; }
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
     auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
     auto translation(Size box) const -> Point {
@@ -471,7 +494,7 @@ struct ComputedStyle {
         return scroll_spacing ? **scroll_spacing : initial;
     }
     BorderStyle border_style[4] {};
-    Length border_radius[4];
+    BorderRadius border_radius[4];
     Vec<Shadow> box_shadows, text_shadows;
     Option<Scalar> backdrop_blur;
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
@@ -516,6 +539,7 @@ struct ComputedStyle {
     TextAlign text_align { TextAlign::Start };
     Direction direction { Direction::Auto };
     WritingMode writing_mode { WritingMode::HorizontalTb };
+    ContainerType container_type { ContainerType::Normal };
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     Length vertical_shift;
     ListStyle list_style { ListStyle::Disc };

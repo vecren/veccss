@@ -231,6 +231,18 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
     auto y = origin.y;
     auto list_number = parent.list_start;
     InflowMargins inflow(margins);
+    if (!contents && parent.is_details() && document_.main_summary(id) == no_node) {
+        const bool open = document_.unqualified_attribute(id, "open"_str).is_some();
+        Paragraph label;
+        label.add(open ? "▾ Details"_str : "▸ Details"_str, text_style(format), {});
+        auto extent = paragraph(label, format, origin, width, id, last_baseline);
+        if (!extent)
+            return Err(extent.unwrap_err());
+        if (containing_box_ && result_.boxes_[*containing_box_].id == id)
+            result_.boxes_[*containing_box_].summary_height = *extent;
+        y += *extent;
+        inflow.line();
+    }
     auto generated_float = [&](const Option<Box<GeneratedFloat>> &item) {
         if (contents || !item)
             return;

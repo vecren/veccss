@@ -157,20 +157,33 @@ struct ImagePaint {
     bool reversed {};
 };
 
+struct CornerRadius {
+    Scalar x, y;
+    constexpr CornerRadius(Scalar both = 0) : x(both), y(both) {}
+    constexpr CornerRadius(Scalar x, Scalar y) : x(x), y(y) {}
+    auto operator==(const CornerRadius &) const -> bool = default;
+    explicit operator bool() const { return x > 0 && y > 0; }
+    auto scaled(Scalar factor) const -> CornerRadius { return { x * factor, y * factor }; }
+};
+
 struct CornerRadii {
-    Scalar top_left {}, top_right {}, bottom_right {}, bottom_left {};
+    CornerRadius top_left, top_right, bottom_right, bottom_left;
     constexpr CornerRadii(Scalar all = 0) : CornerRadii(all, all, all, all) {}
-    constexpr CornerRadii(Scalar tl, Scalar tr, Scalar br, Scalar bl)
+    constexpr CornerRadii(CornerRadius tl, CornerRadius tr, CornerRadius br, CornerRadius bl)
         : top_left(tl), top_right(tr), bottom_right(br), bottom_left(bl) {}
     auto operator==(const CornerRadii &) const -> bool = default;
     explicit operator bool() const { return top_left || top_right || bottom_right || bottom_left; }
-    auto uniform() const -> bool { return *this == CornerRadii(top_left); }
+    auto circular() const -> bool {
+        return top_left.x == top_left.y && top_right.x == top_right.y && bottom_right.x == bottom_right.y && bottom_left.x == bottom_left.y;
+    }
+    auto uniform() const -> bool { return *this == CornerRadii(top_left.x); }
     auto scaled(Scalar scale) const -> CornerRadii {
         if (scale < 0)
-            return { -bottom_right * scale, -bottom_left * scale, -top_left * scale, -top_right * scale };
-        return { top_left * scale, top_right * scale, bottom_right * scale, bottom_left * scale };
+            return { bottom_right.scaled(-scale), bottom_left.scaled(-scale), top_left.scaled(-scale), top_right.scaled(-scale) };
+        return { top_left.scaled(scale), top_right.scaled(scale), bottom_right.scaled(scale), bottom_left.scaled(scale) };
     }
     auto normalized(Rect bounds) const -> CornerRadii;
+    auto inner(Rect box, Rect inside) const -> CornerRadii;
 };
 
 struct SolidBorder {
@@ -307,6 +320,7 @@ class Layout {
         auto geometry() const -> BoxGeometry;
         CornerRadii radius;
         Index rounded_clip { no_node }, overflow_clip { no_node };
+        Scalar summary_height {};
     };
     enum class Kind { Fill,
                       Shadow,
@@ -447,6 +461,7 @@ class Layout {
     auto padding_origin(NodeId id) const -> Option<Point>;
     auto geometry(NodeId id) const -> Option<BoxGeometry>;
     auto hit_test(Point point) const -> Option<NodeId>;
+    auto hits_default_summary(NodeId id, Point point) const -> bool;
     auto hit_test_all(Point point) const -> Vec<NodeId>;
 #if LITO_FEAT_INTERACTIVE_CONTROLS
     auto text_offset(NodeId id, Point point) const -> Option<Index>;

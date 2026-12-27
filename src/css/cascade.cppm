@@ -26,8 +26,11 @@ struct Winner {
 struct Winners {
     Winner element[property_count];
     Vec<Winner> variables;
+    Vec<Winner> overridden_defaults;
 
     auto target(const Declaration &declaration) -> Winner *;
+    void retain_default(const Winner &candidate);
+    auto reverted(const Winner &candidate) const -> const Declaration *;
 };
 
 struct Cascade : Winners {
@@ -44,6 +47,6 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
 void copy_property(Property property, ComputedStyle &style, LineHeight &metadata, const ComputedStyle &other,
                    const LineHeight &other_metadata);
 void set_property(Property property, ComputedStyle &style, LineHeight &metadata, const Declaration &declaration,
-                  const ComputedStyle &parent, Scalar root_em, Size viewport = {});
+                  const ComputedStyle &parent, Scalar root_em, const Computation &context = {});
 
 } // namespace veccss::css

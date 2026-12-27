@@ -33,6 +33,7 @@ class Placement {
 
     // Definite items reserve their full spans before auto-placement.
     auto resolve() -> bool;
+    void transpose();
 };
 
 struct Track {

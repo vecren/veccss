@@ -11,7 +11,8 @@ namespace veccss::css {
 enum class Resolution { Specified,
                         Inherit,
                         Initial,
-                        Unset };
+                        Unset,
+                        Revert };
 auto resolution(ref<str> value) -> Resolution;
 
 struct Decimal {
@@ -38,20 +39,62 @@ struct Transform {
     Vec<Length> x, y;
 };
 
+struct Computation {
+    Size viewport, container;
+    const Document *document {};
+    NodeId node { no_node };
+    auto sibling(bool count) const -> Scalar;
+};
+
+struct NumberTerm {
+    enum class Op { Constant,
+                    SiblingIndex,
+                    SiblingCount,
+                    SignLength,
+                    Sign,
+                    Add,
+                    Subtract,
+                    Multiply,
+                    Divide,
+                    Minimum,
+                    Maximum };
+    Op op;
+    Scalar value {};
+    Length length;
+};
+
+struct DeferredNumber {
+    usize index;
+    Vec<NumberTerm> terms;
+    auto evaluate(Scalar em, Scalar root_em, const Computation &context) const -> Scalar;
+};
+
 struct Calculation {
     // Preserve the type and percentage basis even when a coefficient becomes zero.
     Vec<Length> terms;
     Scalar number {};
+    Vec<NumberTerm> expression;
     auto is_number() const -> bool { return terms.is_empty(); }
     auto multiply(Scalar factor) -> bool;
-    auto add(const Calculation &other, Scalar sign) -> bool;
+    auto add(Calculation &&other, Scalar sign) -> bool;
+    auto combine(Calculation &&other, NumberTerm::Op op) -> bool;
 };
+
+auto parse_easing(ref<str> value, Vec<DeferredNumber> *numbers, usize index) -> Option<Easing>;
+
+constexpr auto computed_count(Scalar value, Index minimum = 0) -> Index {
+    if (!(value > minimum))
+        return minimum;
+    if (value >= Scalar(~Index {}))
+        return ~Index {};
+    return Index(value + .5);
+}
 
 auto numeric(ref<str> value) -> Option<Decimal>;
 auto milliseconds(ref<str> value) -> Option<Scalar>;
 auto length(ref<str> value, bool allow_auto = false) -> Option<Length>;
-auto computed_length(Length input, Scalar em_size, Scalar root_em, Size viewport = {}) -> Length;
-auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, Size viewport) -> Length;
+auto computed_length(Length input, Scalar em_size, Scalar root_em, const Computation &context = {}) -> Length;
+auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, const Computation &context) -> Length;
 auto as_border_width(ref<str> value) -> Option<Length>;
 auto nonnegative_number(ref<str> value) -> Option<Scalar>;
 auto aspect_ratio(ref<str> value) -> Option<AspectRatio>;
@@ -69,7 +112,7 @@ auto intrinsic_width(ref<str> value) -> Option<Length>;
 auto valid(Property property, ref<str> value) -> bool;
 auto calculation(ref<str> value) -> Option<Calculation>;
 auto calculated_length(ref<str> value) -> Option<Length>;
-auto grid_length(ref<str> value, bool allow_auto = false) -> Option<Length>;
+auto nonnegative_length(ref<str> value, bool allow_auto = false) -> Option<Length>;
 auto transform_list(ref<str> value) -> Option<Transform>;
 
 } // namespace veccss::css

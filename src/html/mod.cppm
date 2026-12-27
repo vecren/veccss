@@ -42,6 +42,8 @@ struct HtmlDocument {
     using ContentReplaced = dyn<rstd::Fn<void(NodeId, slice<NodeId>)>>;
     auto allows_shadow(ref<str> name) const -> bool;
     auto inline_sheet(NodeId id) -> Result<StyleSheet, Error> { return inline_sheet(id, {}, nullptr); }
+    auto import_node(const Document &source, NodeId child, NodeId document, bool deep, usize limit,
+                     Option<ref<Reclaim>> reclaim = {}) -> Result<NodeId, Error>;
     auto clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim = {},
                     NodeId document = no_node) -> Result<NodeId, Error>;
     enum class SelectionUpdate { Changed,
@@ -51,6 +53,17 @@ struct HtmlDocument {
                                   Option<ref<ContentReplaced>> replaced, NodeId pending_option) -> Result<empty, Error>;
 
 #if LITO_FEAT_HTML5
+    enum class AdoptionMode { Node,
+                              Insertion };
+    struct Adoption {
+        struct Transfer {
+            NodeId source, destination;
+        };
+        NodeId root, changed_parent;
+        Vec<Transfer> transfers;
+    };
+    auto adopt_from(Document &source, NodeId child, NodeId document, AdoptionMode mode, usize limit, Option<ref<Reclaim>> reclaim = {})
+        -> Result<Adoption, Error>;
     enum class TableCollection { Bodies,
                                  Rows,
                                  Cells };

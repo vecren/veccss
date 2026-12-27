@@ -127,13 +127,16 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             const auto ink = shadow.inset ? box : Rect { caster.x - edge, caster.y - edge, caster.width + 2 * edge, caster.height + 2 * edge };
             if (!visible(ink))
                 break;
-            const auto extend = [&](Scalar radius) {
+            const auto spread_axis = [&](Scalar radius) {
                 auto value = radius + spread;
                 if (spread > radius) {
                     const auto fraction = 1 - radius / spread;
                     value -= spread * fraction * fraction * fraction;
                 }
                 return max(0., value);
+            };
+            const auto extend = [&](CornerRadius r) {
+                return CornerRadius { spread_axis(r.x), spread_axis(r.y) };
             };
             const CornerRadii extended { extend(corners.top_left), extend(corners.top_right), extend(corners.bottom_right), extend(corners.bottom_left) };
             auto color = draw.color;
@@ -149,7 +152,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             [[fallthrough]];
         case Kind::Fill:
             if (draw.bounds.width > 0 && draw.bounds.height > 0)
-                fill(draw.bounds, !clip_corners && corners.uniform() ? corners.top_left : 0.);
+                fill(draw.bounds, !clip_corners && corners.uniform() ? corners.top_left.x : 0.);
             break;
         case Kind::Segment:
         case Kind::Border: {

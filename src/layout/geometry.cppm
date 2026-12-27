@@ -40,6 +40,7 @@ auto corner_radius(Rect box, const ComputedStyle &style) -> CornerRadii;
 auto inner_radius(Rect box, Rect inner, CornerRadii radius) -> CornerRadii;
 
 auto flex_alignment(const FlexStyle &container, const ComputedStyle &item) -> FlexAlign;
+auto self_alignment(FlexAlign value, const ComputedStyle &item, bool horizontal, bool reverse) -> FlexAlign;
 auto content_height_basis(const ComputedStyle &style, Option<Scalar> height, Scalar vertical,
                           Scalar margin, bool stretch) -> Option<Scalar>;
 

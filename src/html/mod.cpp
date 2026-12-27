@@ -57,6 +57,7 @@ auto omit_from_selection(const Node &item) -> bool {
 
 enum class CopyKind { Clone,
                       Selection,
+                      Adopt,
                       Parsed };
 enum class CopyEdge { Child,
                       Template,
@@ -81,7 +82,7 @@ auto copy_descendants(const Document &source, NodeId root, NodeId result, bool d
             }
         }
         const auto shadow = source.node(src).shadow_root;
-        if (shadow != no_node && (kind == CopyKind::Parsed || source.node(shadow).shadow_options.clonable)) {
+        if (shadow != no_node && (kind == CopyKind::Parsed || kind == CopyKind::Adopt || source.node(shadow).shadow_options.clonable)) {
             const auto copy = visit(CopyEdge::Shadow, shadow, dst);
             if (copy == no_node)
                 return false;
@@ -119,8 +120,9 @@ auto count_descendants(const Document &source, NodeId root, bool deep, CopyKind 
     });
 }
 
+template <class Record = decltype([](NodeId, NodeId) {})>
 auto copy_subtree(Document &target, const Document &source, NodeId root, bool deep, CopyKind kind,
-                  NodeId document = no_node) -> NodeId {
+                  NodeId document = no_node, Record record = {}) -> NodeId {
     if (document == no_node)
         document = &target == &source ? source.node(root).document : target.root();
     auto copy = [&](NodeId id) {
@@ -153,15 +155,19 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
         return result;
     };
     const auto result = copy(root);
+    record(root, result);
     copy_descendants(source, root, result, deep, kind, [&](CopyEdge edge, NodeId src, NodeId parent) {
+        NodeId next;
         if (edge == CopyEdge::Template)
-            return target.ensure_template_contents(parent);
-        if (edge == CopyEdge::Shadow) {
+            next = target.ensure_template_contents(parent);
+        else if (edge == CopyEdge::Shadow) {
             const auto &shadow = source.node(src);
-            return target.attach_shadow(parent, shadow.mode, shadow.shadow_options).unwrap();
+            next = target.attach_shadow(parent, shadow.mode, shadow.shadow_options).unwrap();
+        } else {
+            next = copy(src);
+            target.append_child(parent, next);
         }
-        const auto next = copy(src);
-        target.append_child(parent, next);
+        record(src, next);
         return next;
     });
     return result;
@@ -234,21 +240,53 @@ auto HtmlDocument::refresh_selected_content(NodeId root, usize limit, Option<ref
 
 auto HtmlDocument::clone_node(NodeId id, bool deep, usize limit, Option<ref<Reclaim>> reclaim, NodeId document)
     -> Result<NodeId, Error> {
-    if (!tree.contains(id) || tree.node(id).host != no_node ||
-        (document != no_node && (!tree.contains(document) || tree.node(document).kind != NodeKind::Document ||
-                                 tree.node(id).kind == NodeKind::Document)))
+    return import_node(tree, id, document, deep, limit, reclaim);
+}
+
+auto HtmlDocument::import_node(const Document &source, NodeId child, NodeId document, bool deep, usize limit,
+                               Option<ref<Reclaim>> reclaim) -> Result<NodeId, Error> {
+    if (!source.contains(child) || source.node(child).host != no_node ||
+        (document == no_node ? &tree != &source
+                             : !tree.contains(document) || tree.node(document).kind != NodeKind::Document ||
+                                   source.node(child).kind == NodeKind::Document))
         return Err(Error::InvalidInput);
     usize count { 1 };
-    const auto owner = document == no_node ? tree.node(id).document : document;
-    const bool needs_document = tree.node(id).kind == NodeKind::Document || tree.node(owner).template_document == no_node;
-    if (count > limit || !count_descendants(tree, id, deep, CopyKind::Clone, count, limit, needs_document))
+    const auto owner = document == no_node ? source.node(child).document : document;
+    const bool needs_document = source.node(child).kind == NodeKind::Document || tree.node(owner).template_document == no_node;
+    if (count > limit || !count_descendants(source, child, deep, CopyKind::Clone, count, limit, needs_document))
         return Err(Error::Limit);
-    if (!can_insert(count, limit, reclaim) || !tree.contains(id) || (document != no_node && !tree.contains(document)))
+    if (!can_insert(count, limit, reclaim) || !source.contains(child) || !tree.contains(owner))
         return Err(Error::Limit);
-    return Ok(copy_subtree(tree, tree, id, deep, CopyKind::Clone, document));
+    return Ok(copy_subtree(tree, source, child, deep, CopyKind::Clone, document));
 }
 
 #if LITO_FEAT_HTML5
+auto HtmlDocument::adopt_from(Document &source, NodeId child, NodeId document, AdoptionMode mode, usize limit, Option<ref<Reclaim>> reclaim)
+    -> Result<Adoption, Error> {
+    if (&source == &tree || !source.contains(child) ||
+        source.node(child).kind == NodeKind::Document || !tree.contains(document) || tree.node(document).kind != NodeKind::Document)
+        return Err(Error::InvalidInput);
+    // Insertion takes a fragment's children, leaving the fragment in its original document.
+    const bool contents = mode == AdoptionMode::Insertion && source.node(child).kind == NodeKind::DocumentFragment;
+    if (!contents && source.node(child).host != no_node)
+        return Err(Error::InvalidInput);
+    usize count { 1 };
+    if (!count_descendants(source, child, true, CopyKind::Adopt, count, limit, tree.node(document).template_document == no_node) ||
+        !can_insert(count, limit, reclaim))
+        return Err(Error::Limit);
+    Adoption result { no_node, contents ? child : source.node(child).parent, Vec<Adoption::Transfer>::with_capacity(count) };
+    if (!contents && result.changed_parent != no_node && !source.remove_child(result.changed_parent, child))
+        return Err(Error::InvalidInput);
+    // The parser can still hold indices in the source arena until its open elements are popped.
+    result.root = copy_subtree(tree, source, child, true, CopyKind::Adopt, document, [&](NodeId from, NodeId to) {
+        if (!contents || from != child)
+            result.transfers.push({ from, to });
+    });
+    if (contents)
+        source.replace_children(child).unwrap();
+    return Ok(rstd::move(result));
+}
+
 auto HtmlDocument::parse_document(ref<str> markup, usize limit, Option<ref<Reclaim>> reclaim, bool declarative_shadow_roots)
     -> Result<NodeId, Error> {
     auto parsed = parse_html(markup, None(), { .declarative_shadow_roots = Some(bool(declarative_shadow_roots)) }, false);

@@ -204,7 +204,7 @@ auto DocumentLayout::rounded_border(BoxEdges border, const ComputedStyle &style)
     Scalar width {};
     bool rounded {};
     for (unsigned i {}; i < 4; ++i) {
-        rounded |= style.border_radius[i] != Length {};
+        rounded |= style.border_radius[i] != BorderRadius {};
         if (widths[i] <= 0)
             continue;
         if (style.border_style[i] != BorderStyle::Solid || (width && width != widths[i]))

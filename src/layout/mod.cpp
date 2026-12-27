@@ -20,8 +20,8 @@ void Layout::ScrollPosition::apply(auto &position, Option<Rect> &rect, Point scr
 }
 
 auto CornerRadii::normalized(Rect bounds) const -> CornerRadii {
-    const auto horizontal = max(top_left + top_right, bottom_left + bottom_right);
-    const auto vertical = max(top_left + bottom_left, top_right + bottom_right);
+    const auto horizontal = max(top_left.x + top_right.x, bottom_left.x + bottom_right.x);
+    const auto vertical = max(top_left.y + bottom_left.y, top_right.y + bottom_right.y);
     Scalar factor = 1;
     if (horizontal > bounds.width && horizontal > 0)
         factor = max(0., bounds.width) / horizontal;
@@ -30,14 +30,26 @@ auto CornerRadii::normalized(Rect bounds) const -> CornerRadii {
     return scaled(factor);
 }
 
+auto CornerRadii::inner(Rect box, Rect inside) const -> CornerRadii {
+    const auto left = inside.x - box.x, top = inside.y - box.y;
+    const auto right = box.width - inside.width - left, bottom = box.height - inside.height - top;
+    const auto inset = [](CornerRadius r, Scalar x, Scalar y) {
+        return CornerRadius { max(0., r.x - x), max(0., r.y - y) };
+    };
+    return CornerRadii { inset(top_left, left, top), inset(top_right, right, top), inset(bottom_right, right, bottom), inset(bottom_left, left, bottom) }.normalized(inside);
+}
+
 auto RoundedClip::contains(Point point) const -> bool {
     if (!bounds.contains(point))
         return false;
     if (!radius)
         return true;
     const auto x = point.x - bounds.x, y = point.y - bounds.y;
-    const auto inside = [](Scalar dx, Scalar dy, Scalar r) {
-        return dx >= r || dy >= r || (r - dx) * (r - dx) + (r - dy) * (r - dy) <= r * r;
+    const auto inside = [](Scalar dx, Scalar dy, CornerRadius r) {
+        if (dx >= r.x || dy >= r.y)
+            return true;
+        const auto u = 1 - dx / r.x, v = 1 - dy / r.y;
+        return u * u + v * v <= 1;
     };
     return inside(x, y, radius.top_left) && inside(bounds.width - x, y, radius.top_right) &&
            inside(bounds.width - x, bounds.height - y, radius.bottom_right) &&
@@ -277,6 +289,17 @@ auto Layout::collect_hits(Point point, Vec<NodeId> *all) const -> Option<NodeId>
 
 auto Layout::hit_test(Point point) const -> Option<NodeId> {
     return collect_hits(point, nullptr);
+}
+
+auto Layout::hits_default_summary(NodeId id, Point point) const -> bool {
+    const auto bounds = geometry(id);
+    if (!bounds)
+        return false;
+    const auto &box = boxes_[bounds_[usize(id)]->first];
+    return box.summary_height > 0 &&
+           bounds->content_transform()
+               .map_rect({ -bounds->scroll_left, -bounds->scroll_top, bounds->content_size.width, box.summary_height })
+               .contains(point);
 }
 
 auto Layout::hit_test_all(Point point) const -> Vec<NodeId> {

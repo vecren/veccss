@@ -43,6 +43,8 @@ auto Document::release_detached(slice<NodeId> roots) -> usize {
         if (node(id).template_document != no_node)
             release(node(id).template_document);
         for (auto i = start; i < free_.len(); ++i) {
+            if (!disclosure_order_.is_empty())
+                disclosure_order_.remove(free_[i]);
             controls_.remove(free_[i]);
             option_texts_.remove(free_[i]);
             if (slots_.remove(free_[i]))
@@ -254,7 +256,7 @@ auto Document::replace_children(NodeId parent, NodeId child) -> Result<empty, In
     return insert_nodes(parent, child, no_node, Insertion::ReplaceAll);
 }
 
-auto Document::validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode) const
+auto Document::validate_insertion(NodeId parent, NodeId child, NodeId reference, Insertion mode, const Document &source) const
     -> Result<empty, InsertionError> {
     if (!contains(parent))
         return Err(InsertionError::Hierarchy);
@@ -263,28 +265,28 @@ auto Document::validate_insertion(NodeId parent, NodeId child, NodeId reference,
         return Err(InsertionError::Hierarchy);
     if (mode == Insertion::ReplaceAll && child == no_node)
         return Ok(empty {});
-    if (!contains(child) || host_including_contains(child, parent))
+    if (!source.contains(child) || (this == &source && host_including_contains(child, parent)))
         return Err(InsertionError::Hierarchy);
-    if (mode == Insertion::Move && tree_root(child, true) != tree_root(parent, true))
+    if (mode == Insertion::Move && (this != &source || tree_root(child, true) != tree_root(parent, true)))
         return Err(InsertionError::Hierarchy);
     const bool replacing = mode == Insertion::Replace;
     if ((replacing || reference != no_node) && (!contains(reference) || node(reference).parent != parent))
         return Err(InsertionError::NotFound);
-    const auto kind = node(child).kind;
+    const auto kind = source.node(child).kind;
     if (kind == NodeKind::Document || (kind == NodeKind::DocumentType && target != NodeKind::Document))
         return Err(InsertionError::Hierarchy);
-    if (mode == Insertion::Move && kind != NodeKind::Element && !node(child).is_character_data())
+    if (mode == Insertion::Move && kind != NodeKind::Element && !source.node(child).is_character_data())
         return Err(InsertionError::Hierarchy);
     const bool fragment = kind == NodeKind::DocumentFragment;
     bool element = kind == NodeKind::Element;
     if (target == NodeKind::Document) {
-        if (node(child).is_text())
+        if (source.node(child).is_text())
             return Err(InsertionError::Hierarchy);
         if (fragment) {
-            for (auto id : node(child).children) {
-                if (node(id).is_text() || (element && node(id).kind == NodeKind::Element))
+            for (auto id : source.node(child).children) {
+                if (source.node(id).is_text() || (element && source.node(id).kind == NodeKind::Element))
                     return Err(InsertionError::Hierarchy);
-                element |= node(id).kind == NodeKind::Element;
+                element |= source.node(id).kind == NodeKind::Element;
             }
         }
     }
@@ -307,7 +309,7 @@ auto Document::validate_insertion(NodeId parent, NodeId child, NodeId reference,
 }
 
 auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, Insertion mode) -> Result<empty, InsertionError> {
-    if (auto valid = validate_insertion(parent, child, reference, mode); !valid)
+    if (auto valid = validate_insertion(parent, child, reference, mode, *this); !valid)
         return Err(valid.unwrap_err());
     const bool replacing = mode == Insertion::Replace;
     if (replacing && child == reference)
@@ -460,7 +462,7 @@ auto Document::move_before(NodeId parent, NodeId child, NodeId reference) -> Res
                 break;
             }
     }
-    if (auto valid = validate_insertion(parent, child, reference, Insertion::Move); !valid)
+    if (auto valid = validate_insertion(parent, child, reference, Insertion::Move, *this); !valid)
         return Err(valid.unwrap_err());
     const auto old_owner = containing_select(node(child).parent);
     const auto new_owner = containing_select(parent);

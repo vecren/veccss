@@ -13,7 +13,9 @@ namespace {
 constexpr auto default_css = R"css(
 html, body, div, p, blockquote, address, center, form, fieldset, pre, noscript,
 article, aside, footer, header, main, nav, section, figure, figcaption, search,
-noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6 { display:block; }
+noframes, frameset, dl, dt, dd, ol, ul, dir, menu, hr, h1, h2, h3, h4, h5, h6, details, summary { display:block; }
+details > summary:first-of-type::before { content:"▸ "; }
+details[open] > summary:first-of-type::before { content:"▾ "; }
 head, title, style, script, meta, base, link, frame, param, template { display:none; }
 input, textarea, select, button { display:inline-block; font:13.333333px Arial; background:white; color:black; border:1px solid #767676; text-align:start; text-indent:0; }
 input { border:2px inset #767676; padding:1px 2px; }

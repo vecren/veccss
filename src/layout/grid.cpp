@@ -229,6 +229,14 @@ auto Placement::resolve() -> bool {
     return true;
 }
 
+void Placement::transpose() {
+    const auto old_rows = rows;
+    rows = columns;
+    columns = old_rows;
+    for (auto &cell : cells)
+        cell = { cell.id, cell.column, cell.row, cell.row_span, cell.span };
+}
+
 Axis::Axis(Index count, const TrackList &specified, Scalar gap, Option<Scalar> available, LengthResolver resolve,
            slice<Cell> cells, bool columns, GridTrack implicit)
     : gap_(gap) {
@@ -378,10 +386,13 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
     const auto &container = style(id);
     const auto &alignment = container.alignment();
     const grid::LengthResolver resolve { container.font_size };
-    const auto column_gap = resolve(alignment.column_gap, width.unwrap_or(0.));
-    const auto row_gap = resolve(alignment.row_gap, height.unwrap_or(0.));
-    const grid::TrackList column_list(container.grid.columns.as_slice(), container.grid.column_repeat, container.grid.column_lines, column_gap, width, resolve, min_width);
-    const grid::TrackList row_list(container.grid.rows.as_slice(), container.grid.row_repeat, container.grid.row_lines, row_gap, height, resolve);
+    const bool vertical = container.writing_direction().vertical();
+    const auto inline_size = vertical ? height : width;
+    const auto block_size = vertical ? width : height;
+    const auto column_gap = resolve(alignment.column_gap, inline_size ? *inline_size : 0.);
+    const auto row_gap = resolve(alignment.row_gap, block_size ? *block_size : 0.);
+    const grid::TrackList column_list(container.grid.columns.as_slice(), container.grid.column_repeat, container.grid.column_lines, column_gap, inline_size, resolve, vertical ? 0 : min_width);
+    const grid::TrackList row_list(container.grid.rows.as_slice(), container.grid.row_repeat, container.grid.row_lines, row_gap, block_size, resolve, vertical ? min_width : 0);
     grid::Placement placement(row_list.count(), column_list.count());
     Vec<NodeId> positioned;
     Vec<NodeId> ordered;
@@ -394,9 +405,13 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
     }
     if (!placement.resolve())
         return Err(Error::Limit);
-    grid::Axis columns(placement.columns, column_list, column_gap, width, resolve, placement.cells.as_slice(), true);
-    grid::Axis rows(placement.rows, row_list, row_gap, height, resolve, placement.cells.as_slice(), false, container.grid.auto_rows.clone());
-    const bool stretch = alignment.justify == FlexAlign::Stretch;
+    // Auto-placement follows logical lines. Fragment measurement uses physical width and height.
+    if (vertical)
+        placement.transpose();
+    const auto gap_x = vertical ? row_gap : column_gap, gap_y = vertical ? column_gap : row_gap;
+    grid::Axis columns(placement.columns, vertical ? row_list : column_list, gap_x, width, resolve, placement.cells.as_slice(), true, vertical ? container.grid.auto_rows.clone() : GridTrack {});
+    grid::Axis rows(placement.rows, vertical ? column_list : row_list, gap_y, height, resolve, placement.cells.as_slice(), false, vertical ? GridTrack {} : container.grid.auto_rows.clone());
+    const bool stretch = (vertical ? alignment.align_content : alignment.justify) == FlexAlign::Stretch;
     const bool min_content = !width && mode == IntrinsicWidth::MinContent;
     for (const auto &cell : placement.cells) {
         if (cell.span > 1)
@@ -428,7 +443,7 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
     const auto total = columns.distribute(width, stretch, min_content);
     if (!valid_extent(total))
         return Err(Error::Limit);
-    return Ok(GridLayout { rstd::move(placement), rstd::move(positioned), rstd::move(columns), rstd::move(rows), total, row_gap });
+    return Ok(GridLayout { rstd::move(placement), rstd::move(positioned), rstd::move(columns), rstd::move(rows), total, gap_y });
 }
 
 auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth,
@@ -440,14 +455,16 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
     auto &[placement, positioned, columns, rows, total, row_gap] = *tracks;
     const auto &container = style(id);
     const auto &alignment = container.alignment();
-    auto align = [&](const ComputedStyle &item) {
-        return item.flex.align_self ? *item.flex.align_self : alignment.align;
+    const auto axes = container.writing_direction();
+    const auto content_x = axes.vertical() ? alignment.align_content : alignment.justify;
+    const auto content_y = axes.vertical() ? alignment.justify : alignment.align_content;
+    const auto item_alignment = [&](const ComputedStyle &item, bool horizontal) {
+        const auto &justify = item.grid.justify_self ? item.grid.justify_self : container.grid.justify_items;
+        const auto value = horizontal == axes.vertical() ? (item.flex.align_self ? *item.flex.align_self : alignment.align)
+                                                         : (justify ? *justify : FlexAlign::Stretch);
+        return self_alignment(value, item, horizontal, axes.reversed(horizontal));
     };
-    const auto justify = [&](const ComputedStyle &item) {
-        const auto &value = item.grid.justify_self ? item.grid.justify_self : container.grid.justify_items;
-        return value ? *value : FlexAlign::Stretch;
-    };
-    const auto gaps = spacing(alignment.justify, width - total, usize(max(1u, columns.count())));
+    const auto gaps = spacing(content_x, width - total, usize(max(1u, columns.count())));
 
     struct Fragment {
         FragmentMark begin, end;
@@ -462,9 +479,9 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto begin = mark();
         Placement box;
         const auto &format = style(cell.id);
-        box.fit_width = justify(format) != FlexAlign::Stretch;
+        box.fit_width = item_alignment(format, true) != FlexAlign::Stretch;
         box.containing_height = rows.definite_extent(cell.row, cell.row_span);
-        if (align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
+        if (item_alignment(format, false) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
             !document_.node(cell.id).is_replaced())
             box.outer_height = box.containing_height;
         BlockFlow flow;
@@ -490,13 +507,15 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         if (cell.row_span > 1)
             rows.accommodate(cell.row, cell.row_span, fragments[i].height);
     }
-    const auto extent = rows.distribute(height, alignment.align_content == FlexAlign::Stretch);
+    const auto extent = rows.distribute(height, content_y == FlexAlign::Stretch);
     if (!valid_extent(extent))
         return Err(Error::Limit);
-    auto vertical = spacing(alignment.align_content, height.unwrap_or(Scalar(extent)) - extent, usize(max(1u, rows.count())));
+    const auto used_height = height.unwrap_or(Scalar(extent));
+    auto vertical = spacing(content_y, used_height - extent, usize(max(1u, rows.count())));
     // A cyclic percentage gap contributes zero percent to intrinsic sizing, then resolves against the used size.
-    if (!height && alignment.row_gap.unit == LengthUnit::Percent)
-        vertical.extra += max(0., alignment.row_gap.used(extent, container.font_size)) - row_gap;
+    const auto &gap_y = axes.vertical() ? alignment.column_gap : alignment.row_gap;
+    if (!height && gap_y.unit == LengthUnit::Percent)
+        vertical.extra += max(0., gap_y.used(extent, container.font_size)) - row_gap;
     for (usize i {}; i < placement.cells.len(); ++i) {
         const auto &cell = placement.cells[i];
         const auto &fragment = fragments[i];
@@ -509,7 +528,7 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto margin = resolve_edges(format.margin, area_width, format.font_size);
         auto &box = result_.boxes_[fragment.begin.boxes];
         if ((free > 0 || (free < 0 && cell.row_span == 1 && row.zero_flex())) &&
-            align(format) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
+            item_alignment(format, false) == FlexAlign::Stretch && format.height.unit == LengthUnit::Auto &&
             !document_.node(cell.id).is_replaced()) {
             auto &bounds = box.bounds;
             const auto limits = height_limits(format, Some(rows.extent(cell.row, cell.row_span, vertical.extra)), border.vertical() + padding.vertical());
@@ -519,13 +538,18 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
             update_decoration(fragment.begin.draws, bounds, border, padding, format, box.shared_borders);
         }
         auto x = column.offset + gaps.offset + column.preceding * gaps.extra;
+        if (axes.reversed(true))
+            x = width - x - area_width;
         if (format.margin.left.unit != LengthUnit::Auto && format.margin.right.unit != LengthUnit::Auto) {
             const auto remaining = area_width - box.bounds.width - margin.horizontal();
-            const auto offset = spacing(justify(format), remaining, usize(1)).offset;
-            x += container.direction == Direction::Rtl ? remaining - offset : offset;
+            const auto offset = spacing(item_alignment(format, true), remaining, usize(1)).offset;
+            x += axes.reversed(true) ? remaining - offset : offset;
         }
-        const auto y = row.offset + vertical.offset + row.preceding * vertical.extra +
-                       spacing(align(format), free, usize(1)).offset;
+        const auto remaining_y = rows.extent(cell.row, cell.row_span, vertical.extra) - box.bounds.height - margin.vertical();
+        auto y = row.offset + vertical.offset + row.preceding * vertical.extra +
+                 spacing(item_alignment(format, false), remaining_y, usize(1)).offset;
+        if (axes.reversed(false))
+            y = used_height - y - box.bounds.height - margin.vertical();
         if (&cell == first) {
             const auto baseline = box.first_baseline ? box.first_baseline : box.last_baseline;
             first_baseline = Some(y + margin.top + (baseline ? *baseline : box.bounds.height));
@@ -534,9 +558,13 @@ auto DocumentLayout::grid(NodeId id, Point origin, Scalar width, Option<Scalar> 
         translate(fragment.begin, fragment.end, { origin.x + x, origin.y + y });
     }
     for (auto child : positioned) {
-        const auto fraction = spacing(align(style(child)), 1, usize(1)).offset;
-        const Point anchor { origin.x, origin.y + height.unwrap_or(Scalar(extent)) * fraction };
-        defer_positioned({ child, anchor, link, depth + 1, { 0, fraction } });
+        const auto fraction = [&](bool horizontal) {
+            const auto amount = spacing(item_alignment(style(child), horizontal), 1, usize(1)).offset;
+            return axes.reversed(horizontal) ? 1 - amount : amount;
+        };
+        const Point offset { fraction(true), fraction(false) };
+        const Point anchor { origin.x + width * offset.x, origin.y + used_height * offset.y };
+        defer_positioned({ child, anchor, link, depth + 1, offset });
     }
     return Ok(Scalar(extent));
 }

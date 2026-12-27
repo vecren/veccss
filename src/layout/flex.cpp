@@ -165,7 +165,7 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
         const auto horizontal = border.horizontal() + padding.horizontal();
         const auto vertical = border.vertical() + padding.vertical();
         FlexItem item { child };
-        item.align = flex_alignment(flex, format);
+        item.align = self_alignment(flex_alignment(flex, format), format, !row, reverse_cross);
         item.extras = row ? horizontal + margin.horizontal() : vertical + margin.vertical();
         item.grow = format.flex.grow;
         item.shrink = format.flex.shrink;

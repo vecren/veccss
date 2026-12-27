@@ -18,6 +18,8 @@ auto Document::retarget(NodeId target, NodeId against) const -> NodeId {
 
 void Document::invalidate_children(NodeId parent) {
     hover_path_.clear();
+    if (!disclosure_order_.is_empty())
+        disclosure_order_.remove(parent);
     if (slots_.is_empty())
         return;
     slots_dirty_ = true;
@@ -158,7 +160,37 @@ auto Document::take_slot_changes() -> Vec<NodeId> {
     return rstd::exchange(signaled_slots_, Vec<NodeId> {});
 }
 
+auto Document::main_summary(NodeId id) const -> NodeId {
+    if (contains(id) && node(id).is_details())
+        for (auto child : node(id).children)
+            if (node(child).is_html() && node(child).name.as_str() == "summary"_str)
+                return child;
+    return no_node;
+}
+
 auto Document::layout_children(NodeId id) const -> slice<NodeId> {
+    if (node(id).is_details()) {
+        const auto summary = main_summary(id);
+        const auto children = node(id).children.as_slice();
+        if (!unqualified_attribute(id, "open"_str)) {
+            if (summary != no_node)
+                for (usize i {}; i < children.len(); ++i)
+                    if (children[i] == summary)
+                        return children.subslice(i, usize(1));
+            return {};
+        }
+        if (summary == no_node || children[usize()] == summary)
+            return children;
+        if (auto saved = disclosure_order_.get(id))
+            return (*saved)->as_slice();
+        auto order = Vec<NodeId>::with_capacity(children.len());
+        order.push(NodeId(summary));
+        for (auto child : children)
+            if (child != summary)
+                order.push(NodeId(child));
+        disclosure_order_.insert(NodeId(id), rstd::move(order));
+        return disclosure_order_.get(id).unwrap()->as_slice();
+    }
     const auto shadow = node(id).shadow_root;
     if (shadow != no_node)
         return node(shadow).children.as_slice();
@@ -171,6 +203,8 @@ auto Document::layout_children(NodeId id) const -> slice<NodeId> {
 auto Document::layout_parent(NodeId id) const -> NodeId {
     const auto parent = node(id).parent;
     if (parent == no_node)
+        return no_node;
+    if (node(parent).is_details() && !unqualified_attribute(parent, "open"_str) && main_summary(parent) != id)
         return no_node;
     if (node(parent).shadow_root != no_node)
         return assigned_slot(id);

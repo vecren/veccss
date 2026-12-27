@@ -177,6 +177,7 @@ constexpr Keyword<Property> properties[] {
     { "text-align"_str, P::Align },
     { "direction"_str, P::Direction },
     { "writing-mode"_str, P::WritingMode },
+    { "container-type"_str, P::ContainerType },
     { "vertical-align"_str, P::VerticalAlign },
     { "text-decoration"_str, P::Decoration },
     { "list-style-type"_str, P::ListStyle },
@@ -280,6 +281,8 @@ constexpr Keyword<Wrap> flex_wrap[] {
     { "wrap-reverse"_str, Wrap::Reverse },
 };
 constexpr Keyword<FlexAlign> align_items[] {
+    { "self-start"_str, FlexAlign::SelfStart },
+    { "self-end"_str, FlexAlign::SelfEnd },
     { "start"_str, FlexAlign::Start },
     { "flex-start"_str, FlexAlign::Start },
     { "end"_str, FlexAlign::End },
@@ -342,6 +345,11 @@ constexpr Keyword<TextAlign> alignments[] {
     { "right"_str, TextAlign::Right },
     { "center"_str, TextAlign::Center },
     { "justify"_str, TextAlign::Justify },
+};
+constexpr Keyword<ContainerType> container_types[] {
+    { "normal"_str, ContainerType::Normal },
+    { "inline-size"_str, ContainerType::InlineSize },
+    { "size"_str, ContainerType::Size },
 };
 constexpr Keyword<WritingMode> writing_modes[] {
     { "horizontal-tb"_str, WritingMode::HorizontalTb },
@@ -434,6 +442,7 @@ constinit const slice<Keyword<BackgroundOrigin>> background_boxes = slice<Keywor
 constinit const slice<Keyword<BackgroundRepeat>> repeat_keywords = slice<Keyword<BackgroundRepeat>>::from_array(table::repeat_keywords);
 constinit const slice<Keyword<TextAlign>> alignments = slice<Keyword<TextAlign>>::from_array(table::alignments);
 constinit const slice<Keyword<WritingMode>> writing_modes = slice<Keyword<WritingMode>>::from_array(table::writing_modes);
+constinit const slice<Keyword<ContainerType>> container_types = slice<Keyword<ContainerType>>::from_array(table::container_types);
 constinit const slice<Keyword<Direction>> directions = slice<Keyword<Direction>>::from_array(table::directions);
 constinit const slice<Keyword<VerticalAlign>> verticals = slice<Keyword<VerticalAlign>>::from_array(table::verticals);
 constinit const slice<Keyword<ListStyle>> marker_styles = slice<Keyword<ListStyle>>::from_array(table::marker_styles);
@@ -446,7 +455,8 @@ constinit const slice<Keyword<Scalar>> physical_units = slice<Keyword<Scalar>>::
 auto physical_property(Property property, WritingMode mode, Direction direction) -> Property {
     if (property < P::InlineSize || property >= P::Count)
         return property;
-    const bool vertical = mode != WritingMode::HorizontalTb;
+    const WritingDirection axes { mode, direction };
+    const bool vertical = axes.vertical();
     if (property < P::MarginInlineStart) {
         constexpr Property dimensions[] { P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight };
         return dimensions[(unsigned(property) - unsigned(P::InlineSize)) ^ unsigned(vertical)];
@@ -454,7 +464,7 @@ auto physical_property(Property property, WritingMode mode, Direction direction)
     constexpr Property edges[] { P::MarginTop, P::PaddingTop, P::BorderTop, P::BorderTopStyle, P::BorderTopColor };
     const auto offset = unsigned(property) - unsigned(P::MarginInlineStart);
     const bool block = (offset & 2) != 0, end = (offset & 1) != 0;
-    const bool reverse = block ? mode == WritingMode::VerticalRl : direction == Direction::Rtl;
+    const bool reverse = axes.reversed(block == vertical);
     const auto side = block == vertical ? (end != reverse ? 1u : 3u) : (end != reverse ? 2u : 0u);
     return Property(unsigned(edges[offset / 4]) + side);
 }
@@ -667,6 +677,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
     };
     if (name == "writing-mode"_str)
         return keyword(writing_modes, writing_mode);
+    if (name == "container-type"_str)
+        return keyword(container_types, container_type);
     if (name == "float"_str)
         return keyword(float_sides, floating);
     if (name == "clear"_str)
@@ -747,8 +759,16 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         }
         return output;
     };
-    if (name == "border-radius"_str)
-        return sides(border_radius, dimension);
+    if (name == "border-radius"_str) {
+        String axes[4][2];
+        for (unsigned i {}; i < 4; ++i) {
+            axes[i][0] = dimension(border_radius[i].x);
+            axes[i][1] = dimension(border_radius[i].y);
+        }
+        return radius_shorthand([&](unsigned i, bool vertical) {
+            return axes[i][vertical].as_str();
+        });
+    }
     if (name == "border-style"_str)
         return sides(border_style, [&](BorderStyle value) {
             return keyword(border_styles, value);
@@ -765,8 +785,15 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(values, dimension);
     }
     const auto p = lookup(name, properties);
-    if (p && *p >= P::BorderTopLeftRadius && *p <= P::BorderBottomLeftRadius)
-        return dimension(border_radius[unsigned(*p) - unsigned(P::BorderTopLeftRadius)]);
+    if (p && *p >= P::BorderTopLeftRadius && *p <= P::BorderBottomLeftRadius) {
+        const auto &radius = border_radius[unsigned(*p) - unsigned(P::BorderTopLeftRadius)];
+        auto text = dimension(radius.x);
+        if (radius.x != radius.y) {
+            text.push_ascii(' ');
+            text.push_str(dimension(radius.y).as_str());
+        }
+        return text;
+    }
     if (p && *p >= P::InlineSize)
         return property_value(property_name(physical_property(*p, writing_mode, direction)), reference_box);
     if (p && *p == P::OverflowWrap)

@@ -155,7 +155,7 @@ struct StyleResolver::Substitution {
 
 auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &metadata,
                             const ComputedStyle &parent, const LineHeight &parent_flags, NodeId variable_parent,
-                            Vec<Variable> &variables, bool root) -> Option<String> {
+                            Vec<Variable> &variables, const Computation &context, bool root) -> Option<String> {
     const LineHeight default_flags;
     variables.clear();
     Substitution substitution { *this, variable_parent, cascade, variables };
@@ -166,7 +166,13 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
     Vec<Declaration> expanded;
     for (auto &winner : cascade.element) {
         const auto *source = winner.declaration;
-        if (!source || source->name.is_empty())
+        if (!source)
+            continue;
+        if (source->resolved == Resolution::Revert) {
+            winner.declaration = cascade.reverted(winner);
+            continue;
+        }
+        if (source->name.is_empty())
             continue;
         auto value = substitution.expand(source->value.as_str());
         Vec<Declaration> parsed;
@@ -174,9 +180,14 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
             assign_fixed(parsed, source->name.as_str(), trim(value->as_str()), source->important);
         // Resolve a shorthand once, leaving independently overridden longhands untouched.
         for (auto &entry : parsed) {
-            auto &target = cascade.element[unsigned(entry.property)].declaration;
+            auto &slot = cascade.element[unsigned(entry.property)];
+            auto &target = slot.declaration;
             if (!target || target->name != source->name || target->value != source->value || target->important != source->important)
                 continue;
+            if (entry.resolved == Resolution::Revert) {
+                target = cascade.reverted(slot);
+                continue;
+            }
             if (expanded.is_empty())
                 expanded.reserve(usize(property_count));
             expanded.push(rstd::move(entry));
@@ -194,7 +205,7 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
         const auto *declaration = cascade.element[static_cast<unsigned>(property)].declaration;
         const auto resolved = declaration ? declaration->resolved : Resolution::Unset;
         if (resolved == Resolution::Specified)
-            set_property(property, style, metadata, *declaration, parent, root_em, viewport);
+            set_property(property, style, metadata, *declaration, parent, root_em, context);
         else if (resolved == Resolution::Inherit || (resolved == Resolution::Unset && inherited(property)))
             copy_property(property, style, metadata, parent, parent_flags);
         else if (property >= P::BorderTopColor && property <= P::BorderLeftColor)
@@ -257,14 +268,14 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
     return None();
 }
 
-auto StyleResolver::generated(Option<Box<Winners>> &winners, NodeId host, bool after) -> Option<Box<GeneratedText>> {
+auto StyleResolver::generated(Option<Box<Winners>> &winners, NodeId host, bool after, const Computation &context) -> Option<Box<GeneratedText>> {
     if (!winners)
         return None();
     auto &parent = styles[usize(host)];
     ComputedStyle box;
     LineHeight metadata;
     Vec<Variable> variables;
-    auto content = compute(**winners, box, metadata, parent, metadata_[usize(host)].line, host, variables);
+    auto content = compute(**winners, box, metadata, parent, metadata_[usize(host)].line, host, variables, context);
     // CSSOM can read a pseudo-element even when it generates no layout fragments.
     bool participates = content && box.display != Display::None;
     if (participates && box.floating != FloatSide::None && !out_of_flow(box.position)) {
@@ -363,7 +374,8 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
     info.box_parent = parent.display == Display::Contents ? metadata_[usize(parent_id)].box_parent : parent_id;
     const auto &box_parent = info.box_parent == no_node ? defaults : styles[usize(info.box_parent)];
     const bool root = !has_root && node.kind == NodeKind::Element && node.parent == document.root();
-    compute(cascade, style, info.line, parent, parent_flags, info.variable_parent, info.variables, root);
+    Computation context { viewport, parent_id == no_node ? viewport : metadata_[usize(parent_id)].container, &document, id };
+    compute(cascade, style, info.line, parent, parent_flags, info.variable_parent, info.variables, context, root);
     if (style.display == Display::Contents && node.kind == NodeKind::Element) {
         const auto tag = node.name.as_str();
         if (node.parent == document.root())
@@ -394,8 +406,17 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
         style.underline |= parent.underline;
         style.strike |= parent.strike;
     }
-    style.before = generated(cascade.parts[unsigned(PseudoElement::Before)], id, false);
-    style.after = generated(cascade.parts[unsigned(PseudoElement::After)], id, true);
+    if (style.container_type != ContainerType::Normal && style.display != Display::Contents && style.display != Display::Inline) {
+        const bool both = style.container_type == ContainerType::Size;
+        const bool vertical = style.writing_direction().vertical();
+        if ((both || !vertical) && style.width.unit == LengthUnit::Px)
+            context.container.width = style.width.value;
+        if ((both || vertical) && style.height.unit == LengthUnit::Px)
+            context.container.height = style.height.value;
+    }
+    info.container = context.container;
+    style.before = generated(cascade.parts[unsigned(PseudoElement::Before)], id, false, context);
+    style.after = generated(cascade.parts[unsigned(PseudoElement::After)], id, true, context);
     if (node.role == ContentRole::Progress) {
         auto background = [&](PseudoElement part) {
             auto &winners = cascade.parts[unsigned(part)];
@@ -404,7 +425,7 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
             ComputedStyle box;
             LineHeight metadata;
             Vec<Variable> variables;
-            compute(**winners, box, metadata, style, info.line, id, variables);
+            compute(**winners, box, metadata, style, info.line, id, variables, context);
             return box.display == Display::None || box.visibility != Visibility::Visible ? Color {} : box.background;
         };
         style.progress_track = background(PseudoElement::ProgressBar);
