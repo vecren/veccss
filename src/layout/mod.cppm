@@ -52,6 +52,7 @@ struct InlineImage {
     VerticalAlign vertical_align { VerticalAlign::Baseline };
     NodeId id { no_node };
     Option<Scalar> baseline;
+    bool replacement {};
     auto ascent() const -> Scalar { return baseline ? *baseline : size.height; }
     auto operator==(const InlineImage &) const -> bool = default;
 };
@@ -559,7 +560,31 @@ struct ImageDimensions {
     ImageSizing sizing { ImageSizing::Natural };
 };
 
+struct InlinePlaceholder {
+    Size size;
+    Scalar baseline;
+};
+
+// A placeholder reserves Layout::bounds for a child painted by the host.
+struct InlineContent {
+    enum class Kind { Text,
+                      Placeholder,
+                      Paragraph };
+    using Value = rstd::Choice<rstd::choice_case<Kind::Text, void>,
+                               rstd::choice_case<Kind::Placeholder, InlinePlaceholder>,
+                               rstd::choice_case<Kind::Paragraph, rstd::sync::Arc<ParagraphLayout>>>;
+    ref<str> text;
+    Value value;
+
+    explicit InlineContent(ref<str> text) : text(text), value(Value::with<Kind::Text>()) {}
+    InlineContent(ref<str> text, InlinePlaceholder box)
+        : text(text), value(Value::with<Kind::Placeholder>(box)) {}
+    InlineContent(ref<str> text, rstd::sync::Arc<ParagraphLayout> paragraph)
+        : text(text), value(Value::with<Kind::Paragraph>(rstd::move(paragraph))) {}
+};
+
 struct LayoutOptions {
+    using InlineMeasure = dyn<rstd::Fn<Option<InlineContent>(NodeId, const TextStyle &, Scalar)>>;
     using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
     using SvgSize = dyn<rstd::Fn<ImageDimensions(NodeId)>>;
     using ImageWithoutNaturalSize = dyn<rstd::Fn<bool(ref<str>)>>;
@@ -587,6 +612,7 @@ struct LayoutOptions {
     ParagraphCache *paragraphs {};
     slice<ScrollOffset> scroll_offsets {};
     Scalar scroll_x {};
+    Option<ref<InlineMeasure>> inline_measure;
 };
 
 #if LITO_FEAT_INCREMENTAL_STYLE

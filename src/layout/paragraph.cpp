@@ -261,6 +261,8 @@ auto DocumentLayout::place_object(const Paragraph &source, usize index, Rect bou
     const auto &placement = source.placements[index];
     if (const auto &box = placement.box) {
         translate(box->begin, box->end, { bounds.x, bounds.y });
+        if (placed.replacement)
+            result_.boxes_.push({ .id = placed.id, .bounds = bounds, .content_size = placed.size });
         return Ok(empty {});
     }
     const auto start = mark();
@@ -558,6 +560,42 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
     // Text runs and moved images produce hit boxes separately, but share DOM order.
     if (!intrinsic && !node.link.is_empty())
         link_index(id);
+    if (!node.is_text() && options_.inline_measure) {
+        auto measure = *options_.inline_measure;
+        if (auto content = (*measure)(id, text_style(format), width)) {
+            using Kind = InlineContent::Kind;
+            auto &value = content->value;
+            if (value.is<Kind::Text>()) {
+                paragraph.append(content->text, format, link);
+                return Ok(empty {});
+            }
+            Size size;
+            Option<Scalar> baseline;
+            const auto begin = mark();
+            if (value.is<Kind::Placeholder>()) {
+                const auto &box = value.as<Kind::Placeholder>();
+                size = box.size;
+                if (!valid_extent(box.baseline) || box.baseline > size.height)
+                    return Err(Error::Backend);
+                baseline = Some(Scalar(box.baseline));
+            } else {
+                auto &line = value.as<Kind::Paragraph>();
+                size = line->size;
+                baseline = line->last_baseline;
+                if (!intrinsic)
+                    result_.draws_.push({ .kind = Layout::Kind::Text,
+                                          .bounds = { 0, 0, size.width, size.height },
+                                          .paragraph = Some(rstd::move(line)) });
+            }
+            if (!valid_extent(size.width) || !valid_extent(size.height))
+                return Err(Error::Backend);
+            paragraph.object(id, content->text, format, size, link, { Some(Paragraph::AtomicBox { begin, mark() }) }, baseline);
+            paragraph.images[paragraph.images.len() - usize(1)].replacement = true;
+            // Keep the text run even for a standalone object so it remains selectable.
+            paragraph.atomic_only = false;
+            return Ok(empty {});
+        }
+    }
     if (node.is_text())
         paragraph.append(node.text.as_str(), format, link);
     else if (node.role == ContentRole::LineBreak)
