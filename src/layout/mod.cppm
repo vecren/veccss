@@ -156,6 +156,7 @@ struct ImagePaint {
     Option<ImageGradientPaint> gradient;
     bool mask {};
     bool reversed {};
+    Option<Rect> vector_viewport;
 };
 
 struct CornerRadius {
@@ -184,6 +185,7 @@ struct CornerRadii {
         return { top_left.scaled(scale), top_right.scaled(scale), bottom_right.scaled(scale), bottom_left.scaled(scale) };
     }
     auto normalized(Rect bounds) const -> CornerRadii;
+    auto spread(Size size, Scalar left, Scalar top, Scalar right, Scalar bottom) const -> CornerRadii;
     auto inner(Rect box, Rect inside) const -> CornerRadii;
 };
 
@@ -248,6 +250,12 @@ struct PaintedBackdrop {
     Scalar sigma;
     Scalar opacity;
 };
+struct PaintedFilters {
+    slice<FilterOperation> operations;
+    LinearTransform linear;
+    Color current;
+    Option<Rect> clip;
+};
 struct PaintedShadow {
     RoundedClip box, caster;
     Rect ink;
@@ -292,6 +300,7 @@ struct ScrollIntoView {
     bool nearest_container {};
 };
 auto clamp_scroll_offset(Point offset, Size content, Size port) -> Point;
+auto clamp_scroll_offset(Point offset, Size content, Size port, const ComputedStyle &style) -> Point;
 struct BoxGeometry {
     // The padding box is visual. Layout dimensions and scroll offsets are unscaled.
     Rect padding_box;
@@ -345,6 +354,7 @@ class Layout {
     enum class Kind { Fill,
                       Shadow,
                       Backdrop,
+                      Filter,
                       Background,
                       Border,
                       Segment,
@@ -352,6 +362,7 @@ class Layout {
                       Dotted,
                       Text,
                       Image,
+                      InlineSvg,
                       Mask,
                       Frame };
     struct GlyphRun {
@@ -378,11 +389,12 @@ class Layout {
         Scalar border_width {}, join_start {}, join_end {};
         Scalar scale { 1 };
         Index rounded_clip { no_node };
-        usize masked_draws {};
+        usize grouped_draws {};
         Option<rstd::sync::Arc<Shadow>> shadow;
         Scalar backdrop_sigma {};
         Option<rstd::sync::Arc<Vec<GlyphRun>>> text_clip;
         Option<rstd::prelude::Box<TransformedRect>> transformed;
+        FilterList filters;
         auto local_transform() const -> BoxTransform { return BoxTransform::from_bounds(transformed ? (*transformed)->local : bounds, scale); }
         auto transform() const -> BoxTransform {
             const auto local = local_transform();
@@ -485,6 +497,7 @@ class Layout {
     // Origin of the first fragment's padding edge, in document coordinates.
     auto padding_origin(NodeId id) const -> Option<Point>;
     auto geometry(NodeId id) const -> Option<BoxGeometry>;
+    auto overflow_clip_bounds(NodeId id) const -> Option<Rect>;
     auto hit_test(Point point) const -> Option<NodeId>;
     auto hits_default_summary(NodeId id, Point point) const -> bool;
     auto hit_test_all(Point point) const -> Vec<NodeId>;
@@ -503,6 +516,12 @@ class Layout {
                         BeginMask,
                         EndLayer };
     using MaskPaint = dyn<rstd::Fn<void(MaskOp)>>;
+    struct FilterPaint {
+        using Push = dyn<rstd::Fn<void(const PaintedFilters &)>>;
+        using Pop = dyn<rstd::Fn<void()>>;
+        ref<Push> push;
+        ref<Pop> pop;
+    };
     struct ClipPaint {
         using Push = dyn<rstd::Fn<void(const RoundedClip &)>>;
         using Pop = dyn<rstd::Fn<void()>>;
@@ -514,7 +533,7 @@ class Layout {
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
                Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {},
                Option<ref<SnapBackground>> snap_background = {}, Option<ref<ShadowPaint>> shadows = {},
-               Option<ref<BackdropPaint>> backdrops = {}) const;
+               Option<ref<BackdropPaint>> backdrops = {}, Option<FilterPaint> filters = {}) const;
 };
 
 // Retains paragraph measurements from the last layout. Clear when fonts or the text backend change.

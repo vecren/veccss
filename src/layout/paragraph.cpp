@@ -79,13 +79,13 @@ void Paragraph::append(ref<str> source, const ComputedStyle &style, Link link) {
 }
 
 void Paragraph::generated(const Option<Box<GeneratedText>> &content, Link link,
-                          Scalar width, Option<Scalar> height, Option<usize> container) {
+                          Scalar width, Option<Scalar> height, InlineContainers containers) {
     if (!content || !(*content)->participates || (*content)->is_flow_block())
         return;
     const auto &style = (*content)->style;
     if ((*content)->is_box()) {
         if (out_of_flow(style.position))
-            position({ .id = no_node, .link = link, .generated = &style }, container);
+            position({ .id = no_node, .link = link, .generated = &style }, containers.for_child(style.position), containers.paint_parent);
         else
             object(no_node, ""_str, style, generated_size(style, width, height), link, { .relative = relative_offset(style, width, height), .generated = &style });
         return;
@@ -118,10 +118,10 @@ void Paragraph::line_break(const ComputedStyle &style, Link link) {
     add("\n"_str, text_style(style), link);
 }
 
-void Paragraph::position(PositionedChild child, Option<usize> container) {
+void Paragraph::position(PositionedChild child, Option<usize> container, Option<usize> paint_parent) {
     // A zero-length range captures the static position without advancing the line.
     const auto offset = byte_index(text);
-    positioned.push({ rstd::move(child), inlines.len(), container });
+    positioned.push({ rstd::move(child), inlines.len(), container, paint_parent });
     inlines.push({ { offset, offset }, no_node });
 }
 
@@ -181,7 +181,7 @@ auto DocumentLayout::place_link(usize occurrence, ref<str> target, Rect bounds) 
     auto &link = result_.link_occurrences_[occurrence];
     if (bounds.width > 0 && bounds.height > 0)
         link.boxes.push(static_cast<Index>(result_.links_.len().to_primitive()));
-    result_.links_.push({ String::make(target), bounds, link.id, {}, style(link.id).pointer_events && style(link.id).visibility == Visibility::Visible });
+    result_.links_.push({ String::make(target), bounds, link.id, {}, style(link.id).allows_pointer() });
     return true;
 }
 
@@ -248,12 +248,21 @@ auto DocumentLayout::measure_paragraph(const Paragraph &source, const ComputedSt
     return layout_text(owner, request);
 }
 
-void DocumentLayout::paint_generated(const ComputedStyle &format, Rect bounds, Scalar width) {
+void DocumentLayout::paint_generated(const ComputedStyle &format, Rect bounds, Scalar width, Option<usize> group) {
     const auto start = mark();
     const auto border = border_edges(format, width);
     const auto padding = padding_edges(format, width);
     update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
     apply_object_effects(start, mark(), format, bounds);
+    if (!group)
+        group = paint_group(no_node, &format);
+    if (group) {
+        foreground(start);
+        contexts_[current_context_].children.push(usize(*group));
+        auto &context = contexts_[*group];
+        context.begin = start;
+        context.contents = context.end = mark();
+    }
 }
 
 auto DocumentLayout::place_object(const Paragraph &source, usize index, Rect bounds, Scalar width) -> Result<empty, Error> {
@@ -282,11 +291,10 @@ auto DocumentLayout::place_object(const Paragraph &source, usize index, Rect bou
     const auto content = inset(inset(bounds, border), padding);
     result_.boxes_.push({ placed.id, bounds, { border.left, border.top }, { border.right, border.bottom }, {}, { content.width, content.height }, { padding.left, padding.top } });
     update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
-    const auto radius = inner_radius(bounds, content, corner_radius(bounds, format));
     if (node.has_image())
-        draw_image(placed.id, format, content, intrinsic_size(placed.id).size, radius);
+        draw_image(result_.boxes_[start.boxes], content, intrinsic_size(placed.id).size);
     else if (node.role == ContentRole::Frame)
-        draw_frame(placed.id, format, content, radius);
+        draw_frame(placed.id, format, content, inner_radius(bounds, content, corner_radius(bounds, format)));
     apply_object_effects(start, mark(), format, bounds);
     return Ok(empty {});
 }
@@ -422,14 +430,17 @@ auto DocumentLayout::position_inlines(const Paragraph &source, slice<InlineGeome
         child.anchor.x += anchor.x;
         child.anchor.y += anchor.y;
         const auto index = positioned_.len();
+        if (entry.paint_parent)
+            child.paint_group = paint_group(child.id, child.generated, entry.paint_parent);
         defer_positioned(rstd::move(child));
         if (!entry.container)
             continue;
+        const auto &container = style(source.inlines[*entry.container].id);
         Rect bounds { origin.x, origin.y };
         if (!geometry.is_empty()) {
             const auto &fragments = geometry[*entry.container];
             if (fragments.first) {
-                const bool rtl = style(source.inlines[*entry.container].id).direction == Direction::Rtl;
+                const bool rtl = container.direction == Direction::Rtl;
                 const auto &start = *fragments.first;
                 const auto &end = fragments.last;
                 const auto x = rtl ? end.x : start.x;
@@ -437,7 +448,7 @@ auto DocumentLayout::position_inlines(const Paragraph &source, slice<InlineGeome
                 bounds = { x, start.y, max(0., right - x), max(0., end.y + end.height - start.y) };
             }
         }
-        auto placed = place_positioned(index, bounds, ContainingBlock::Positioned);
+        auto placed = place_positioned(index, bounds, container.establishes_containing_block(BoxPosition::Fixed) ? ContainingBlock::Transformed : ContainingBlock::Positioned);
         if (!placed)
             return Err(placed.unwrap_err());
     }
@@ -548,7 +559,7 @@ auto DocumentLayout::paragraph(Paragraph &source, const ComputedStyle &style, Po
 }
 
 auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth,
-                                    Option<Scalar> height, Option<IntrinsicWidth> intrinsic, Option<usize> container)
+                                    Option<Scalar> height, Option<IntrinsicWidth> intrinsic, InlineContainers containers)
     -> Result<empty, Error> {
     if (depth > max_depth)
         return Err(Error::Limit);
@@ -644,30 +655,47 @@ auto DocumentLayout::inline_content(Paragraph &paragraph, NodeId id, Scalar widt
         const auto border = border_edges(format, width);
         const auto margin = resolve_edges(format.margin, width, format.font_size);
         const auto index = paragraph.inlines.len();
-        const bool track = options_.inline_boxes || format.position == BoxPosition::Relative || format.clips_text();
-        if (format.position == BoxPosition::Relative)
-            container = Some(usize(index));
+        const bool positioned = format.establishes_containing_block(BoxPosition::Absolute);
+        const bool track = options_.inline_boxes || positioned || format.clips_text();
+        if (positioned)
+            containers.positioned = Some(usize(index));
+        if (format.establishes_containing_block(BoxPosition::Fixed))
+            containers.fixed = Some(usize(index));
+        // Inline descendants may paint in a different stacking context from their containing block.
+        const auto enclosing = current_context_;
+        if (!intrinsic) {
+            if (auto group = paint_group(id)) {
+                current_context_ = *group;
+                containers.paint_parent = group;
+                contexts_[enclosing].children.push(usize(*group));
+                contexts_[*group].begin = contexts_[*group].contents = mark();
+            }
+        }
         if (track) {
             paragraph.spacing(margin.left, format, inherited_link, InlineEdge::Start);
             const auto begin = byte_index(paragraph.text) + (paragraph.pending_space && !paragraph.line_start ? 1u : 0u);
             paragraph.inlines.push({ { begin, begin }, id });
             paragraph.spacing(padding.left + border.left, format, link, InlineEdge::Start);
         }
-        paragraph.generated(format.before, link, width, height, container);
+        paragraph.generated(format.before, link, width, height, containers);
         if (node.role == ContentRole::Image && node.children.is_empty())
             paragraph.append(node.attribute("alt"_str).unwrap_or(""_str), format, link);
         for (Vec<NodeId> flat; auto child : box_children(id, flat)) {
             const auto &child_style = style(child);
             if (out_of_flow(child_style.position)) {
                 if (!intrinsic && item_kind(document_.node(child), child_style) == ItemKind::Positioned)
-                    paragraph.position({ child, {}, link, depth + 1 }, container);
+                    paragraph.position({ child, {}, link, depth + 1 }, containers.for_child(child_style.position), containers.paint_parent);
                 continue;
             }
-            auto visited = inline_content(paragraph, child, width, link, depth + 1, height, intrinsic, container);
+            auto visited = inline_content(paragraph, child, width, link, depth + 1, height, intrinsic, containers);
             if (visited.is_err())
                 return Err(visited.unwrap_err());
         }
-        paragraph.generated(format.after, link, width, height, container);
+        paragraph.generated(format.after, link, width, height, containers);
+        if (current_context_ != enclosing) {
+            contexts_[current_context_].end = mark();
+            current_context_ = enclosing;
+        }
         if (track) {
             paragraph.spacing(padding.right + border.right, format, link, InlineEdge::End);
             auto &range = paragraph.inlines[index].range;

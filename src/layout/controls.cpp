@@ -182,7 +182,8 @@ auto DocumentLayout::control(NodeId id, Point origin, Scalar width, Scalar exten
     const auto &format = style(id);
     const auto kind = document_.control_kind(id);
     if (kind == ControlKind::Checkbox || kind == ControlKind::Radio) {
-        if (format.visibility == Visibility::Visible && document_.control_checked(id)) {
+        const bool mixed = kind == ControlKind::Checkbox && document_.matches_indeterminate(id);
+        if (format.visibility == Visibility::Visible && (mixed || document_.control_checked(id))) {
             const auto side = min(width, extent);
             const auto x = origin.x + (width - side) / 2, y = origin.y + (extent - side) / 2;
             const auto color = document_.control_disabled(id) ? disabled_text_color : control_accent;
@@ -192,6 +193,10 @@ auto DocumentLayout::control(NodeId id, Point origin, Scalar width, Scalar exten
             }
             fill({ x, y, side, side }, color, side / 9);
             const auto unit = side / 12;
+            if (mixed) {
+                fill({ x + 2 * unit, y + 5 * unit, 8 * unit, 2 * unit }, { 255, 255, 255, 255 });
+                return Ok(Scalar(extent));
+            }
             for (int col = 2; col < 10; ++col) {
                 const auto row = col <= 4 ? 3 + col : 11 - col;
                 fill({ x + unit * col, y + unit * row, unit, unit * 2.5 }, { 255, 255, 255, 255 });

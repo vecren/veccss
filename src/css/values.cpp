@@ -18,6 +18,11 @@ struct Length::Expression {
                            Maximum };
     Operation operation;
     Vec<Length> operands;
+    Option<css::DeferredNumber> factor;
+
+    auto multiplier(Scalar em, Scalar root_em, const css::Computation &context) const -> Scalar {
+        return factor ? factor->evaluate(em, root_em, context) : 1.;
+    }
 
     static auto combine(Operation op, Scalar left, Scalar right) -> Scalar {
         if (op == Operation::Minimum)
@@ -30,6 +35,12 @@ struct Length::Expression {
         if (operands.len() == usize(1))
             return operands.pop().unwrap();
         return Length(SharedExpression::make(Expression { op, rstd::move(operands) }));
+    }
+    static auto product(Vec<Length> operands, Vec<css::NumberTerm> factor) -> Length {
+        return Length(SharedExpression::make(Expression {
+            Operation::Sum,
+            rstd::move(operands),
+            Some(css::DeferredNumber { {}, rstd::move(factor) }) }));
     }
     static auto compute(Operation op, slice<Length> operands, Scalar em_size, Scalar root_em, const css::Computation &context) -> Length;
 };
@@ -51,6 +62,15 @@ auto Length::same_expression(const Length &other) const -> bool {
     const auto &a = *expression_, &b = *other.expression_;
     if (a.operation != b.operation || a.operands.len() != b.operands.len())
         return false;
+    if (a.factor.is_some() != b.factor.is_some())
+        return false;
+    if (a.factor) {
+        if (a.factor->terms.len() != b.factor->terms.len())
+            return false;
+        for (usize i {}; i < a.factor->terms.len(); ++i)
+            if (a.factor->terms[i] != b.factor->terms[i])
+                return false;
+    }
     for (usize i {}; i < a.operands.len(); ++i)
         if (a.operands[i] != b.operands[i])
             return false;
@@ -62,7 +82,7 @@ auto Length::evaluate(Scalar basis, Scalar font) const -> Scalar {
     Scalar result = terms[usize()].used(basis, font);
     for (usize i(1); i < terms.len(); ++i)
         result = Expression::combine(expression_->operation, result, terms[i].used(basis, font));
-    return value * result;
+    return value * result * expression_->multiplier(font, 16, {});
 }
 
 auto Length::has_percentage() const -> bool {
@@ -72,6 +92,40 @@ auto Length::has_percentage() const -> bool {
         if (term.has_percentage())
             return true;
     return false;
+}
+
+auto Length::interpolate(const Length &other, Scalar progress) const -> Length {
+    if (!progress || *this == other)
+        return *this;
+    if (progress == 1)
+        return other;
+    return combine(other, 1 - progress, progress);
+}
+
+auto Length::combine(const Length &other, Scalar left, Scalar right) const -> Length {
+    if (!right && left == 1)
+        return *this;
+    if (!left && right == 1)
+        return other;
+    if (!calculated_ && !other.calculated_) {
+        const auto offset = used(0, 0) * left + other.used(0, 0) * right;
+        if (unit == LengthUnit::Px && other.unit == LengthUnit::Px)
+            return { offset };
+        return { (unit == LengthUnit::Percent ? value * left : 0.) +
+                     (other.unit == LengthUnit::Percent ? other.value * right : 0.),
+                 LengthUnit::Percent,
+                 offset };
+    }
+    Vec<Length> terms;
+    auto scale = [&](Length term, Scalar weight) {
+        term.value *= weight;
+        if (!term.calculated_)
+            term.offset_ *= weight;
+        terms.push(rstd::move(term));
+    };
+    scale(*this, left);
+    scale(other, right);
+    return Expression::make(Expression::Operation::Sum, rstd::move(terms));
 }
 
 auto Length::computed_value() const -> String {
@@ -146,16 +200,28 @@ auto numeric(ref<str> value) -> Option<Decimal> {
         return None();
     return Some(Decimal { length, cursor.position() });
 }
-auto milliseconds(ref<str> value) -> Option<Scalar> {
+static auto time_dimension(Scalar number, ref<str> unit, bool *ms_unit) -> Option<Scalar> {
+    if (ms_unit)
+        *ms_unit = same_keyword(unit, "ms"_str);
+    if (same_keyword(unit, "ms"_str))
+        return Some(Scalar(number));
+    if (same_keyword(unit, "s"_str))
+        return Some(number * 1000);
+    return None();
+}
+
+auto milliseconds(ref<str> value, bool *ms_unit) -> Option<Scalar> {
     const auto number = numeric(value);
     if (!number)
         return None();
-    auto unit = part(value, number->length, value->len());
-    if (same_keyword(unit, "ms"_str))
-        return Some(Scalar(number->number));
-    if (same_keyword(unit, "s"_str))
-        return Some(number->number * 1000);
-    return None();
+    return time_dimension(number->number, part(value, number->length, value->len()), ms_unit);
+}
+
+void append_time(String &text, Scalar ms, bool ms_unit) {
+    const Scalar value = ms == 0 ? 0 : ms_unit ? ms
+                                               : ms / 1000;
+    text.push_str(rstd::format("{}", value).as_str());
+    text.push_str(ms_unit ? "ms"_str : "s"_str);
 }
 
 auto dimension(Scalar number, ref<str> unit) -> Option<Length> {
@@ -568,6 +634,8 @@ auto valid(Property property, ref<str> value) -> bool {
         return lookup(value, clear_sides).is_some();
     case P::BorderCollapse:
         return lookup(value, border_collapse).is_some();
+    case P::CaptionSide:
+        return lookup(value, caption_side).is_some();
     case P::TableLayout:
         return lookup(value, table_layout).is_some();
     case P::BoxSizing:
@@ -597,12 +665,25 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::TransitionProperty:
         return lookup(value, transition_properties).is_some();
     case P::TransitionTimingFunction:
+    case P::TransitionBehavior:
+    case P::AnimationName:
+    case P::AnimationDuration:
+    case P::AnimationDelay:
+    case P::AnimationIterationCount:
+    case P::AnimationDirection:
+    case P::AnimationFillMode:
+    case P::AnimationPlayState:
+    case P::AnimationTimeline:
+    case P::AnimationRangeStart:
+    case P::AnimationRangeEnd:
+    case P::AnimationComposition:
     case P::AnimationTimingFunction:
     case P::TransitionDuration:
     case P::TransitionDelay:
     case P::BoxShadow:
     case P::TextShadow:
     case P::BackdropFilter:
+    case P::Filter:
     case P::FeatureSettings:
     case P::VariationSettings:
     case P::Translate:
@@ -611,6 +692,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
+    case P::OverflowClipMargin:
     case P::Opacity:
         return false;
     case P::Top:
@@ -688,26 +770,9 @@ auto valid(Property property, ref<str> value) -> bool {
         return object_position(value).is_some();
     case P::ImageRendering:
         return lookup(value, image_renderings).is_some();
-    case P::Contain: {
-        if (same_keyword(value, "none"_str) || same_keyword(value, "strict"_str) || same_keyword(value, "content"_str))
-            return true;
-        constexpr Keyword<unsigned> types[] {
-            { "size"_str, 1 },
-            { "inline-size"_str, 1 },
-            { "layout"_str, 2 },
-            { "style"_str, 4 },
-            { "paint"_str, 8 },
-        };
-        Tokenizer cursor { value };
-        unsigned mask {};
-        while (cursor.skip_space(), !cursor.end()) {
-            const auto bit = lookup(cursor.read_components(""_str, true), slice<Keyword<unsigned>>::from_array(types));
-            if (!bit || (mask & *bit))
-                return false;
-            mask |= *bit;
-        }
-        return mask != 0;
-    }
+    case P::Contain:
+    case P::WillChange:
+        return false;
     case P::OutlineStyle:
         return same_keyword(value, "none"_str) || same_keyword(value, "auto"_str);
     case P::BackgroundOrigin:
@@ -836,6 +901,8 @@ auto sign_value(Scalar value) -> Scalar { return value > 0 ? 1 : value < 0 ? -1
 
 auto binary_number(NumberTerm::Op op, Scalar a, Scalar b) -> Scalar {
     using Op = NumberTerm::Op;
+    if (f64(a).is_nan() || f64(b).is_nan() || (op == Op::Divide && a == 0 && b == 0))
+        return f64::NAN_.to_primitive();
     switch (op) {
     case Op::Add:
         return a + b;
@@ -883,16 +950,23 @@ auto DeferredNumber::evaluate(Scalar em, Scalar root_em, const Computation &cont
         }
         }
     }
-    return stack.pop().unwrap();
+    const auto number = stack.pop().unwrap();
+    return f64(number).is_nan() ? 0 : number;
 }
 
 auto Calculation::combine(Calculation &&other, NumberTerm::Op op) -> bool {
     using Op = NumberTerm::Op;
+    if (op == Op::Multiply)
+        exponent += other.exponent;
+    else if (op == Op::Divide)
+        exponent -= other.exponent;
+    else if (exponent != other.exponent)
+        return false;
     if (expression.is_empty() && other.expression.is_empty()) {
-        if (op == Op::Divide && other.number == 0)
+        if (op == Op::Divide && other.number == 0 && number != 0)
             return false;
         number = binary_number(op, number, other.number);
-        return valid_number(number);
+        return valid_number(number) || f64(number).is_nan();
     }
     if (expression.is_empty())
         expression.push({ Op::Constant, number });
@@ -918,6 +992,20 @@ auto Calculation::multiply(Scalar factor) -> bool {
     return true;
 }
 
+auto Calculation::scale(Calculation &&factor, bool divide) -> bool {
+    if (factor.expression.is_empty())
+        return (!divide || factor.number != 0) && multiply(divide ? 1 / factor.number : factor.number);
+    if (divide) {
+        Calculation reciprocal { .number = 1 };
+        if (!reciprocal.combine(rstd::move(factor), NumberTerm::Op::Divide))
+            return false;
+        factor = rstd::move(reciprocal);
+    }
+    auto product = Length::Expression::product(rstd::move(terms), rstd::move(factor.expression));
+    terms.push(rstd::move(product));
+    return true;
+}
+
 auto Calculation::add(Calculation &&other, Scalar sign) -> bool {
     if (is_number() != other.is_number())
         return false;
@@ -931,6 +1019,9 @@ auto Calculation::add(Calculation &&other, Scalar sign) -> bool {
 
 struct CalculationParser {
     Tokenizer cursor;
+    CalculationUnit unit;
+    String specified;
+    usize copied {};
 
     auto function(unsigned depth, bool parentheses = false) -> Option<Calculation> {
         using Operation = Length::Expression::Operation;
@@ -963,6 +1054,7 @@ struct CalculationParser {
             return None();
         auto result = sum(depth);
         if (sign && result) {
+            result->exponent = 0;
             if (!cursor.take(')'))
                 return None();
             if (!result->is_number()) {
@@ -1012,7 +1104,13 @@ struct CalculationParser {
             return None();
         if (amount->length == token->len())
             return Some(Calculation { .number = amount->number });
-        const auto term = dimension(amount->number, part(token, amount->length, token->len()));
+        const auto suffix = part(token, amount->length, token->len());
+        if (unit == CalculationUnit::Time) {
+            if (auto ms = time_dimension(amount->number, suffix, nullptr))
+                return Some(Calculation { .number = *ms, .exponent = 1 });
+        } else if (unit == CalculationUnit::Percent && suffix == "%"_str)
+            return Some(Calculation { .number = amount->number, .exponent = 1 });
+        const auto term = dimension(amount->number, suffix);
         if (!term)
             return None();
         Calculation result;
@@ -1020,30 +1118,44 @@ struct CalculationParser {
         return Some(rstd::move(result));
     }
     auto product(unsigned depth) -> Option<Calculation> {
+        cursor.skip_space();
+        const auto start = cursor.position();
         auto result = operand(depth);
         if (!result)
             return None();
         for (;;) {
             const auto end = cursor.checkpoint();
+            const auto left_end = cursor.position();
             cursor.skip_space();
             const bool divide = cursor.take('/');
             if (!divide && !cursor.take('*')) {
                 cursor.rewind(end);
                 return result;
             }
+            cursor.skip_space();
+            const auto right_start = cursor.position();
             auto rhs = operand(depth);
             if (!rhs)
                 return None();
             if (result->is_number() && rhs->is_number()) {
                 if (!result->combine(rhs.unwrap(), divide ? NumberTerm::Op::Divide : NumberTerm::Op::Multiply))
                     return None();
-            } else if (!rhs->expression.is_empty() || !result->expression.is_empty()) {
+            } else if (rhs->exponent || result->exponent) {
                 return None();
             } else if (rhs->is_number()) {
-                if ((divide && rhs->number == 0) || !result->multiply(divide ? 1 / rhs->number : rhs->number))
+                if (!result->scale(rhs.unwrap(), divide))
                     return None();
             } else {
-                if (divide || !result->is_number() || !rhs->multiply(result->number))
+                if (divide || !result->is_number())
+                    return None();
+                if (!result->expression.is_empty() && start >= copied && rhs->terms.len() == usize(1) && rhs->terms[usize()].is_simple()) {
+                    specified.push_str(cursor.view(copied, start));
+                    specified.push_str(cursor.view(right_start, cursor.position()));
+                    specified.push_str(" * "_str);
+                    specified.push_str(cursor.view(start, left_end));
+                    copied = cursor.position();
+                }
+                if (!rhs->scale(result.unwrap(), false))
                     return None();
                 result = rstd::move(rhs);
             }
@@ -1067,11 +1179,19 @@ struct CalculationParser {
     }
 };
 
-auto calculation(ref<str> value) -> Option<Calculation> {
-    CalculationParser parser { Tokenizer(value) };
+auto calculation(ref<str> value, CalculationUnit unit) -> Option<Calculation> {
+    CalculationParser parser { Tokenizer(value), unit };
     auto result = parser.function(1);
     if (!parser.cursor.end())
         return None();
+    if (result && parser.copied != usize()) {
+        parser.specified.push_str(parser.cursor.view(parser.copied, parser.cursor.position()));
+        result->specified = rstd::move(parser.specified);
+    }
+    if (result && f64(result->number).is_nan()) {
+        result->was_nan = true;
+        result->number = 0;
+    }
     return result;
 }
 
@@ -1322,9 +1442,10 @@ auto Length::Expression::compute(Operation op, slice<Length> operands, Scalar em
         auto part = term.calculated_ ? compute(term.expression_->operation, term.expression_->operands.as_slice(), em_size, root_em, context)
                                      : computed_length(term, em_size, root_em, context);
         if (term.calculated_) {
-            part.value *= term.value;
+            const auto multiplier = term.value * term.expression_->multiplier(em_size, root_em, context);
+            part.value *= multiplier;
             if (!part.calculated_)
-                part.offset_ *= term.value;
+                part.offset_ *= multiplier;
         }
         if (part.unit == LengthUnit::Px) {
             pixels = fixed ? combine(op, pixels, part.value) : part.value;

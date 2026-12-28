@@ -63,6 +63,7 @@ struct NumberTerm {
     Op op;
     Scalar value {};
     Length length;
+    auto operator==(const NumberTerm &) const -> bool = default;
 };
 
 struct DeferredNumber {
@@ -76,8 +77,12 @@ struct Calculation {
     Vec<Length> terms;
     Scalar number {};
     Vec<NumberTerm> expression;
+    String specified;
+    int exponent {};
+    bool was_nan {};
     auto is_number() const -> bool { return terms.is_empty(); }
     auto multiply(Scalar factor) -> bool;
+    auto scale(Calculation &&factor, bool divide) -> bool;
     auto add(Calculation &&other, Scalar sign) -> bool;
     auto combine(Calculation &&other, NumberTerm::Op op) -> bool;
 };
@@ -93,12 +98,14 @@ constexpr auto computed_count(Scalar value, Index minimum = 0) -> Index {
 }
 
 auto numeric(ref<str> value) -> Option<Decimal>;
-auto milliseconds(ref<str> value) -> Option<Scalar>;
+auto milliseconds(ref<str> value, bool *ms_unit = nullptr) -> Option<Scalar>;
+void append_time(String &, Scalar ms, bool ms_unit);
 auto length(ref<str> value, bool allow_auto = false) -> Option<Length>;
 auto computed_length(Length input, Scalar em_size, Scalar root_em, const Computation &context = {}) -> Length;
 auto computed_sum(slice<Length> terms, Scalar em_size, Scalar root_em, const Computation &context) -> Length;
 auto as_border_width(ref<str> value) -> Option<Length>;
 auto nonnegative_number(ref<str> value) -> Option<Scalar>;
+auto number_or_percent(ref<str> value) -> Option<Scalar>;
 auto aspect_ratio(ref<str> value) -> Option<AspectRatio>;
 auto object_position(ref<str> value, Property property = P::ObjectPosition) -> Option<ObjectPosition>;
 auto background_size(ref<str> value) -> Option<BackgroundSize>;
@@ -112,7 +119,10 @@ auto family(ref<str> value) -> Option<FontFamilies>;
 auto decorations(ref<str> value) -> Option<Decorations>;
 auto intrinsic_width(ref<str> value) -> Option<Length>;
 auto valid(Property property, ref<str> value) -> bool;
-auto calculation(ref<str> value) -> Option<Calculation>;
+enum class CalculationUnit { Number,
+                             Time,
+                             Percent };
+auto calculation(ref<str> value, CalculationUnit unit = CalculationUnit::Number) -> Option<Calculation>;
 auto calculated_length(ref<str> value) -> Option<Length>;
 auto nonnegative_length(ref<str> value, bool allow_auto = false) -> Option<Length>;
 auto transform_list(Property property, ref<str> value) -> Option<Transform>;

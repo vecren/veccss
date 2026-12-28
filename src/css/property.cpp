@@ -16,6 +16,7 @@ constexpr Keyword<Property> properties[] {
     { "clear"_str, P::Clear },
     { "box-sizing"_str, P::BoxSizing },
     { "border-collapse"_str, P::BorderCollapse },
+    { "caption-side"_str, P::CaptionSide },
     { "table-layout"_str, P::TableLayout },
     { "border-spacing"_str, P::BorderSpacing },
     { "position"_str, P::Position },
@@ -32,6 +33,7 @@ constexpr Keyword<Property> properties[] {
     { "z-index"_str, P::ZIndex },
     { "overflow-x"_str, P::OverflowX },
     { "overflow-y"_str, P::OverflowY },
+    { "overflow-clip-margin"_str, P::OverflowClipMargin },
     { "text-overflow"_str, P::TextOverflow },
     { "line-clamp"_str, P::LineClamp },
     { "-webkit-line-clamp"_str, P::WebkitLineClamp },
@@ -45,7 +47,19 @@ constexpr Keyword<Property> properties[] {
     { "transition-property"_str, P::TransitionProperty },
     { "transition-duration"_str, P::TransitionDuration },
     { "transition-delay"_str, P::TransitionDelay },
+    { "transition-behavior"_str, P::TransitionBehavior },
     { "transition-timing-function"_str, P::TransitionTimingFunction },
+    { "animation-name"_str, P::AnimationName },
+    { "animation-duration"_str, P::AnimationDuration },
+    { "animation-delay"_str, P::AnimationDelay },
+    { "animation-iteration-count"_str, P::AnimationIterationCount },
+    { "animation-direction"_str, P::AnimationDirection },
+    { "animation-fill-mode"_str, P::AnimationFillMode },
+    { "animation-play-state"_str, P::AnimationPlayState },
+    { "animation-timeline"_str, P::AnimationTimeline },
+    { "animation-range-start"_str, P::AnimationRangeStart },
+    { "animation-range-end"_str, P::AnimationRangeEnd },
+    { "animation-composition"_str, P::AnimationComposition },
     { "animation-timing-function"_str, P::AnimationTimingFunction },
     { "flex-direction"_str, P::FlexDirection },
     { "flex-wrap"_str, P::FlexWrap },
@@ -85,6 +99,8 @@ constexpr Keyword<Property> properties[] {
     { "border-bottom-right-radius"_str, P::BorderBottomRightRadius },
     { "border-bottom-left-radius"_str, P::BorderBottomLeftRadius },
     { "backdrop-filter"_str, P::BackdropFilter },
+    { "filter"_str, P::Filter },
+    { "-webkit-filter"_str, P::Filter },
     { "box-shadow"_str, P::BoxShadow },
     { "text-shadow"_str, P::TextShadow },
     { "width"_str, P::Width },
@@ -96,6 +112,7 @@ constexpr Keyword<Property> properties[] {
     { "object-position"_str, P::ObjectPosition },
     { "image-rendering"_str, P::ImageRendering },
     { "contain"_str, P::Contain },
+    { "will-change"_str, P::WillChange },
     { "outline-style"_str, P::OutlineStyle },
     { "background-origin"_str, P::BackgroundOrigin },
     { "background-clip"_str, P::BackgroundClip },
@@ -147,6 +164,8 @@ constexpr Keyword<Property> properties[] {
     { "min-block-size"_str, P::MinBlockSize },
     { "max-inline-size"_str, P::MaxInlineSize },
     { "max-block-size"_str, P::MaxBlockSize },
+    { "overflow-inline"_str, P::OverflowInline },
+    { "overflow-block"_str, P::OverflowBlock },
     { "margin-inline-start"_str, P::MarginInlineStart },
     { "margin-inline-end"_str, P::MarginInlineEnd },
     { "margin-block-start"_str, P::MarginBlockStart },
@@ -214,6 +233,10 @@ constexpr Keyword<bool> border_collapse[] {
     { "separate"_str, false },
     { "collapse"_str, true },
 };
+constexpr Keyword<bool> caption_side[] {
+    { "top"_str, false },
+    { "bottom"_str, true },
+};
 constexpr Keyword<bool> table_layout[] {
     { "auto"_str, false },
     { "fixed"_str, true },
@@ -253,6 +276,7 @@ constexpr Keyword<Overflow> overflows[] {
     { "clip"_str, Overflow::Clip },
     { "scroll"_str, Overflow::Scroll },
     { "auto"_str, Overflow::Auto },
+    { "overlay"_str, Overflow::Auto },
 };
 constexpr Keyword<TextOverflow> text_overflows[] {
     { "clip"_str, TextOverflow::Clip },
@@ -263,6 +287,25 @@ constexpr Keyword<TransitionProperty> transition_properties[] {
     { "none"_str, TransitionProperty::None },
     { "opacity"_str, TransitionProperty::Opacity },
     { "transform"_str, TransitionProperty::Transform },
+    { "margin-top"_str, TransitionProperty::MarginTop },
+    { "margin-right"_str, TransitionProperty::MarginRight },
+    { "margin-bottom"_str, TransitionProperty::MarginBottom },
+    { "margin-left"_str, TransitionProperty::MarginLeft },
+    { "top"_str, TransitionProperty::Top },
+    { "right"_str, TransitionProperty::Right },
+    { "bottom"_str, TransitionProperty::Bottom },
+    { "left"_str, TransitionProperty::Left },
+    { "width"_str, TransitionProperty::Width },
+    { "height"_str, TransitionProperty::Height },
+    { "background-color"_str, TransitionProperty::BackgroundColor },
+    { "background"_str, TransitionProperty::Background },
+    { "margin"_str, TransitionProperty::Margin },
+    { "inset"_str, TransitionProperty::Inset },
+    { "display"_str, TransitionProperty::Display },
+    { "visibility"_str, TransitionProperty::Visibility },
+    { "filter"_str, TransitionProperty::Filter },
+    { "-webkit-filter"_str, TransitionProperty::Filter },
+    { "-webkit-transform"_str, TransitionProperty::Transform },
 };
 constexpr Keyword<TimingFunction> timing_functions[] {
     { "ease"_str, TimingFunction::Ease },
@@ -424,6 +467,7 @@ constexpr Keyword<Scalar> physical_units[] {
 constinit const slice<Keyword<Property>> properties = slice<Keyword<Property>>::from_array(table::properties);
 constinit const slice<Keyword<Display>> displays = slice<Keyword<Display>>::from_array(table::displays);
 constinit const slice<Keyword<bool>> border_collapse = slice<Keyword<bool>>::from_array(table::border_collapse);
+constinit const slice<Keyword<bool>> caption_side = slice<Keyword<bool>>::from_array(table::caption_side);
 constinit const slice<Keyword<bool>> table_layout = slice<Keyword<bool>>::from_array(table::table_layout);
 constinit const slice<Keyword<bool>> box_sizing = slice<Keyword<bool>>::from_array(table::box_sizing);
 constinit const slice<Keyword<BoxPosition>> positions = slice<Keyword<BoxPosition>>::from_array(table::positions);
@@ -462,8 +506,8 @@ auto physical_property(Property property, WritingMode mode, Direction direction)
     const WritingDirection axes { mode, direction };
     const bool vertical = axes.vertical();
     if (property < P::MarginInlineStart) {
-        constexpr Property dimensions[] { P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight };
-        return dimensions[(unsigned(property) - unsigned(P::InlineSize)) ^ unsigned(vertical)];
+        constexpr Property axes[] { P::Width, P::Height, P::MinWidth, P::MinHeight, P::MaxWidth, P::MaxHeight, P::OverflowX, P::OverflowY };
+        return axes[(unsigned(property) - unsigned(P::InlineSize)) ^ unsigned(vertical)];
     }
     constexpr Property edges[] { P::MarginTop, P::PaddingTop, P::BorderTop, P::BorderTopStyle, P::BorderTopColor };
     const auto offset = unsigned(property) - unsigned(P::MarginInlineStart);
@@ -476,8 +520,36 @@ auto physical_property(Property property, WritingMode mode, Direction direction)
 auto inherited(Property property) -> bool {
     return property == P::Color || property == P::TextFillColor || property == P::Fill || property == P::Stroke || property == P::TextShadow ||
            property == P::ImageRendering || property == P::PointerEvents ||
-           property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing ||
+           property == P::Visibility || property == P::BorderCollapse || property == P::BorderSpacing || property == P::CaptionSide ||
            (property >= P::Family && property != P::VerticalAlign && property != P::Decoration);
+}
+
+auto containment_text(Containment value, bool compress) -> String {
+    if (!value)
+        return String::make("none"_str);
+    if (compress && value.layout && value.style && value.paint && !value.inline_size)
+        return String::make(value.size ? "strict"_str : "content"_str);
+    String result;
+    const auto add = [&](bool set, ref<str> name) {
+        if (set) {
+            if (!result.is_empty())
+                result.push_ascii(' ');
+            result.push_str(name);
+        }
+    };
+    add(value.size, "size"_str);
+    add(value.inline_size, "inline-size"_str);
+    add(value.layout, "layout"_str);
+    add(value.style, "style"_str);
+    add(value.paint, "paint"_str);
+    return result;
+}
+
+auto clip_margin_text(BackgroundOrigin box, ref<str> offset) -> String {
+    if (box == BackgroundOrigin::PaddingBox)
+        return String::make(offset);
+    const auto name = box == BackgroundOrigin::ContentBox ? "content-box"_str : "border-box"_str;
+    return offset == "0px"_str ? String::make(name) : rstd::format("{} {}", name, offset);
 }
 
 auto property_name(Property property) -> ref<str> {
@@ -717,6 +789,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return keyword(box_sizing, border_box);
     if (name == "border-collapse"_str)
         return String::make(border_collapse ? "collapse"_str : "separate"_str);
+    if (name == "caption-side"_str)
+        return keyword(caption_side, caption_bottom);
     if (name == "table-layout"_str)
         return String::make(fixed_table ? "fixed"_str : "auto"_str);
     if (name == "border-spacing"_str)
@@ -884,8 +958,22 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
         return dimension(values[(unsigned(*p) - unsigned(P::MarginTop)) % 4]);
     }
+    if (name == "overflow"_str) {
+        auto value = keyword(overflows, overflow_x);
+        if (overflow_x != overflow_y) {
+            value.push_ascii(' ');
+            value.push_str(keyword(overflows, overflow_y).as_str());
+        }
+        return value;
+    }
     if (name == "overflow-x"_str || name == "overflow-y"_str)
         return keyword(overflows, name == "overflow-x"_str ? overflow_x : overflow_y);
+    if (name == "overflow-clip-margin"_str)
+        return clip_margin_text(overflow_clip_margin.box, Length(overflow_clip_margin.offset).computed_value().as_str());
+    if (name == "contain"_str)
+        return containment_text(contained, true);
+    if (name == "will-change"_str)
+        return will_change ? (*will_change)->names.clone() : String::make("auto"_str);
     if (name == "text-overflow"_str)
         return keyword(text_overflows, text_overflow);
     if (name == "visibility"_str)
@@ -932,10 +1020,40 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return rstd::format("{}", font_weight);
     if (name == "opacity"_str)
         return rstd::format("{}", opacity);
+    if (name == "transition"_str)
+        return transition.lists ? transition_shorthand(transition, **transition.lists, false) : transition_shorthand(transition, {}, false);
+    if (transition.lists && name->starts_with("transition-"_str)) {
+        const auto &lists = **transition.lists;
+        auto property = lookup(name, properties);
+        if (property && *property >= P::TransitionProperty && *property <= P::TransitionBehavior) {
+            const auto &values = lists.*transition_member(*property);
+            if (values)
+                return transition_value(*property, values);
+        }
+        if (name == "transition-timing-function"_str && lists.curves) {
+            String text;
+            for (const auto &curve : **lists.curves) {
+                if (!text.is_empty())
+                    text.push_str(", "_str);
+                text.push_str(curve.serialize().as_str());
+            }
+            return text;
+        }
+    }
     if (name == "transition-property"_str)
         return keyword(transition_properties, transition.property);
+    if (name == "transition-behavior"_str)
+        return String::make(transition.discrete ? "allow-discrete"_str : "normal"_str);
     if (name == "transition-timing-function"_str)
         return transition.easing();
+    if (name == "animation"_str)
+        return animation ? animation_shorthand(**animation, animation_timing, false) : animation_shorthand({}, animation_timing, false);
+    if (name->starts_with("animation-"_str)) {
+        if (name == "animation-range"_str)
+            return animation ? animation_range((**animation).range_starts, (**animation).range_ends) : String::make("normal"_str);
+        if (auto property = lookup(name, properties); property && ((*property >= P::AnimationName && *property <= P::AnimationRangeEnd) || *property == P::AnimationComposition))
+            return animation ? animation_value(*property, (**animation).*animation_member(*property), false, !(**animation).default_timeline()) : animation_value(*property, {});
+    }
     if (name == "animation-timing-function"_str) {
         if (!animation_timing)
             return String::make("ease"_str);
@@ -965,6 +1083,22 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return serialize_color(name == "color"_str ? color : background);
     if (name == "backdrop-filter"_str)
         return backdrop_blur ? rstd::format("blur({}px)", *backdrop_blur) : String::make("none"_str);
+    if (name == "filter"_str || name == "-webkit-filter"_str) {
+        if (filters.is_empty())
+            return String::make("none"_str);
+        String result;
+        for (const auto &op : filters.items()) {
+            if (!result.is_empty())
+                result.push_ascii(' ');
+            if (op.kind == FilterOperation::Kind::Blur)
+                result.push_str(rstd::format("blur({}px)", op.sigma).as_str());
+            else if (op.kind == FilterOperation::Kind::Brightness)
+                result.push_str(rstd::format("brightness({})", op.amount).as_str());
+            else
+                result.push_str(rstd::format("drop-shadow({} {}px {}px {}px)", serialize_color(op.shadow_color(color)), op.offset.x, op.offset.y, op.sigma).as_str());
+        }
+        return result;
+    }
     if (name == "box-shadow"_str || name == "text-shadow"_str) {
         const bool box = name == "box-shadow"_str;
         const auto &shadows = box ? box_shadows : text_shadows;

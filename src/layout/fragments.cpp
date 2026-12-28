@@ -23,27 +23,40 @@ void DocumentLayout::foreground(FragmentMark first) {
             result_.boxes_[i].hit_part = Layout::Box::HitPart::Foreground;
 }
 
-auto DocumentLayout::paint_group(NodeId id, const ComputedStyle *generated) -> Option<usize> {
+auto DocumentLayout::effect_count(const ComputedStyle &style) -> unsigned {
+    return unsigned(style.has_mask() && style.visibility == Visibility::Visible) + unsigned(!style.filters.is_empty());
+}
+
+void DocumentLayout::group_effects(Vec<Layout::Draw> &draws, usize first, usize end, unsigned count) {
+    for (; count && first < end; --count, ++first) {
+        auto &draw = draws[first];
+        if (draw.kind != Layout::Kind::Mask && draw.kind != Layout::Kind::Filter)
+            break;
+        draw.grouped_draws = end - first - usize(1);
+    }
+}
+
+auto DocumentLayout::paint_group(NodeId id, const ComputedStyle *generated, Option<usize> parent_group) -> Option<usize> {
     const auto &format = generated ? *generated : style(id);
     const auto parent = generated ? no_node : document_.node(id).parent;
     const bool root = !generated && (parent == document_.root() || document_.node(id).top_layer != TopLayerKind::None);
     const bool positioned = format.position != BoxPosition::Static;
-    const bool indexed = !format.z_auto && (positioned || (parent != no_node &&
-                                                           (style(parent).is_flex() || style(parent).is_grid())));
-    const bool isolated = root || indexed || format.position == BoxPosition::Fixed || format.position == BoxPosition::Sticky ||
-                          format.has_transform() || format.backdrop_blur || format.opacity < 1 || format.has_mask();
+    const bool may_index = positioned || (parent != no_node && (style(parent).is_flex() || style(parent).is_grid()));
+    const bool indexed = !format.z_auto && may_index;
+    const bool isolated = root || indexed || format.stacking_hint(may_index) || format.layout_containment() || format.position == BoxPosition::Fixed || format.position == BoxPosition::Sticky ||
+                          format.has_transform() || format.has_filter_effect() || format.opacity < 1 || format.has_mask();
     if (!isolated && !positioned)
         return None();
     const auto index = contexts_.len();
     PaintGroup group {};
-    group.masked = format.has_mask() && format.visibility == Visibility::Visible;
+    group.effects = effect_count(format);
     if (!generated)
         group.opacity = format.opacity;
-    reorder_ |= group.masked || group.opacity < 1;
+    reorder_ |= group.effects || group.opacity < 1;
     group.isolated = isolated;
     if (!root) {
         group.level = Some(indexed ? int(format.z_index) : 0);
-        contexts_[current_context_].layers.push(usize(index));
+        contexts_[parent_group.unwrap_or(usize(current_context_))].layers.push(usize(index));
         reorder_ = true;
     }
     contexts_.push(rstd::move(group));
@@ -177,8 +190,7 @@ void DocumentLayout::stack(Scalar width, Scalar height) {
         for (auto i : layers)
             if (*contexts_[i].level >= 0)
                 self(self, contexts_[i], fixed, sticky, opacity);
-        if (context.masked && first_draw < draws.len())
-            draws[first_draw].masked_draws = draws.len() - first_draw - usize(1);
+        group_effects(draws, first_draw, draws.len(), context.effects);
     };
     visit(visit, contexts_[usize()], false, no_node, 1);
     for (auto &link : result_.link_occurrences_)
@@ -253,37 +265,87 @@ void DocumentLayout::apply_transform(FragmentMark start, FragmentMark end, const
 
 void DocumentLayout::apply_object_effects(FragmentMark start, FragmentMark end, const ComputedStyle &format, Rect box) {
     apply_transform(start, end, format, box);
-    if (format.visibility == Visibility::Visible && format.has_mask() && start.draws < end.draws)
-        result_.draws_[start.draws].masked_draws = end.draws - start.draws - usize(1);
+    group_effects(result_.draws_, start.draws, end.draws, effect_count(format));
     if (format.opacity < 1)
         for (auto i = start.draws; i < end.draws; ++i)
             if (result_.draws_[i].kind != Layout::Kind::Mask)
                 result_.draws_[i].opacity *= format.opacity;
 }
 
-auto DocumentLayout::scroll_extent(FragmentMark first, FragmentMark end, Point edge) const -> Point {
-    for (auto i = first.boxes; i < end.boxes; ++i) {
-        const auto &box = result_.boxes_[i];
-        const auto visual = box.visual_bounds();
-        const auto rect = box.clip ? clipped(visual, *box.clip) : visual;
-        if (rect.width > 0)
-            edge.x = max(edge.x, rect.x + rect.width);
-        if (rect.height > 0)
-            edge.y = max(edge.y, rect.y + rect.height);
-        if (!box.clip && !box.transform.linear.identity()) {
-            edge.x = max(edge.x, box.bounds.x + box.bounds.width);
-            edge.y = max(edge.y, box.bounds.y + box.bounds.height);
+auto DocumentLayout::overflow_bounds(FragmentMark first, FragmentMark end, Rect port, BoxEdges padding, Rect *measured, bool item_margins) const -> Rect {
+    Scalar left = port.x, right = port.x + port.width;
+    Scalar top = port.y, bottom = port.y + port.height;
+    auto padded_left = left, padded_right = right, padded_top = top, padded_bottom = bottom;
+    auto include = [&](Rect rect) {
+        if (rect.width > 0) {
+            left = min(left, rect.x);
+            right = max(right, rect.x + rect.width);
         }
+        if (rect.height > 0) {
+            top = min(top, rect.y);
+            bottom = max(bottom, rect.y + rect.height);
+        }
+    };
+    auto cursor = first.draws;
+    auto text = [&](usize limit) {
+        for (; cursor < limit; ++cursor) {
+            const auto &draw = result_.draws_[cursor];
+            if (draw.kind != Layout::Kind::Text)
+                continue;
+            auto rect = draw.clip ? clipped(draw.bounds, *draw.clip) : draw.bounds;
+            rect.height = 0;
+            include(rect);
+        }
+    };
+    for (auto i = first.boxes; i < end.boxes;) {
+        const auto &box = result_.boxes_[i];
+        const auto bounds = box.bounds;
+        auto area = bounds;
+        auto next = i + usize(1);
+        if (i < overflow_.len()) {
+            const auto &child = overflow_[i];
+            if (child.boxes_end > i && child.boxes_end <= end.boxes) {
+                area = child.local;
+                area.x += bounds.x;
+                area.y += bounds.y;
+                next = child.boxes_end;
+                if (child.draws_begin >= cursor && child.draws_end <= end.draws) {
+                    text(child.draws_begin);
+                    cursor = child.draws_end;
+                }
+                if (measured && !out_of_flow(style(box.id).position)) {
+                    const auto &format = style(box.id);
+                    auto margin = resolve_edges(format.margin, port.width - padding.horizontal(), format.font_size);
+                    if (!item_margins) {
+                        // A block's trailing margin may have collapsed outside its parent.
+                        margin.top = min(0., margin.top);
+                        margin.bottom = min(0., margin.bottom);
+                    }
+                    padded_left = min(padded_left, bounds.x - margin.left - padding.left);
+                    padded_top = min(padded_top, bounds.y - margin.top - padding.top);
+                    padded_right = max(padded_right, bounds.x + bounds.width + margin.right + padding.right);
+                    padded_bottom = max(padded_bottom, bounds.y + bounds.height + margin.bottom + padding.bottom);
+                }
+            }
+        }
+        auto visual = box.transform.map_rect(area);
+        include(box.clip ? clipped(visual, *box.clip) : visual);
+        if (!box.clip && !box.transform.linear.identity())
+            include(bounds);
+        i = next;
     }
-    for (auto i = first.draws; i < end.draws; ++i) {
-        const auto &draw = result_.draws_[i];
-        if (draw.kind != Layout::Kind::Text)
-            continue;
-        const auto rect = draw.clip ? clipped(draw.bounds, *draw.clip) : draw.bounds;
-        if (rect.width > 0)
-            edge.x = max(edge.x, rect.x + rect.width);
+    text(end.draws);
+    if (measured) {
+        const auto x = min(left, padded_left);
+        const auto y = min(top, padded_top);
+        *measured = { x, y, max(right, padded_right) - x, max(bottom, padded_bottom) - y };
     }
-    return edge;
+    return { left, top, right - left, bottom - top };
+}
+
+auto DocumentLayout::scroll_extent(FragmentMark first, FragmentMark end, Point edge) const -> Point {
+    const auto bounds = overflow_bounds(first, end, { 0, 0, edge.x, edge.y });
+    return { bounds.x + bounds.width, bounds.y + bounds.height };
 }
 
 auto DocumentLayout::scroll_offset(NodeId id) const -> Point {
@@ -294,14 +356,10 @@ auto DocumentLayout::scroll_offset(NodeId id) const -> Point {
     return {};
 }
 
-void DocumentLayout::apply_overflow(NodeId id, Rect port, FragmentMark contents, FragmentMark end, Scalar extent) {
-    auto &owner = result_.boxes_[contents.boxes - usize(1)];
-    const auto edge = scroll_extent(contents, end, { port.x + port.width, port.y + max(port.height, extent) });
-    owner.scroll_width = edge.x - port.x;
-    owner.scroll_height = edge.y - port.y;
-    const auto offset = scroll_offset(id);
-    owner.scroll_left = max(0., min(offset.x, owner.scroll_width - port.width));
-    owner.scroll_top = max(0., min(offset.y, owner.scroll_height - port.height));
+void DocumentLayout::apply_overflow(Layout::Box &owner, Rect port, FragmentMark contents, FragmentMark end) {
+    const auto offset = clamp_scroll_offset(scroll_offset(owner.id), { owner.scroll_width, owner.scroll_height }, { port.width, port.height }, style(owner.id));
+    owner.scroll_left = offset.x;
+    owner.scroll_top = offset.y;
     if (owner.scroll_top || owner.scroll_left)
         map_fragments(contents, end, { { -owner.scroll_left, -owner.scroll_top } }, Mapping::Scroll);
     // An inner scrollport consumes its sticky descendants before clipping.
@@ -315,23 +373,34 @@ void DocumentLayout::apply_overflow(NodeId id, Rect port, FragmentMark contents,
             translate(group.begin, group.end, position.offset({}));
             return false;
         });
-    clip_overflow(owner, contents, end, port);
 }
 
-void DocumentLayout::clip_overflow(Layout::Box &owner, FragmentMark contents, FragmentMark end, Rect port) {
+auto DocumentLayout::overflow_clip_edge(const ComputedStyle &format, Rect border, Rect port, Rect content, bool scroller) -> Rect {
+    const auto &margin = format.overflow_clip_margin;
+    if (margin.box == BackgroundOrigin::BorderBox && scroller)
+        return port;
+    const auto box = margin.box == BackgroundOrigin::BorderBox    ? border
+                     : margin.box == BackgroundOrigin::ContentBox ? content
+                                                                  : port;
+    const auto d = -margin.offset;
+    const auto edge = inset(box, { d, d, d, d });
+    return scroller ? clipped(edge, port) : edge;
+}
+
+void DocumentLayout::clip_overflow(Layout::Box &owner, FragmentMark contents, FragmentMark end, Rect border_box, Rect base, Rect port) {
     const auto &format = style(owner.id);
-    if (format.overflow_x == Overflow::Visible) {
+    if (!format.clips_x()) {
         port.x = -max_extent;
         port.width = max_extent * 2;
-    } else if (format.overflow_y == Overflow::Visible) {
+    } else if (!format.clips_y()) {
         port.y = -max_extent;
         port.height = max_extent * 2;
     }
-    const auto radius = format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible
+    const auto radius = !format.clips_x() || !format.clips_y()
                             ? CornerRadii {}
-                            : inner_radius(owner.bounds, port, corner_radius(owner.bounds, format));
+                            : inner_radius(base, port, inner_radius(border_box, base, corner_radius(border_box, format)));
     const auto needs_shape = [&] {
-        if (format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible)
+        if (!format.clips_x() || !format.clips_y())
             return false;
         for (auto id = owner.id; id != no_node && id != document_.root(); id = document_.layout_parent(id)) {
             const auto linear = style(id).transform_linear();
@@ -340,11 +409,10 @@ void DocumentLayout::clip_overflow(Layout::Box &owner, FragmentMark contents, Fr
         }
         return false;
     };
-    if (radius || needs_shape()) {
-        owner.overflow_clip = Index(result_.rounded_clips_.len().to_primitive());
-        result_.rounded_clips_.push({ { {}, radius } });
-    }
-    clip_fragments(contents, end, port, owner.overflow_clip);
+    const Rect local { port.x - owner.bounds.x - owner.border.x, port.y - owner.bounds.y - owner.border.y, port.width, port.height };
+    owner.overflow_clip = Index(result_.rounded_clips_.len().to_primitive());
+    result_.rounded_clips_.push({ { local, radius } });
+    clip_fragments(contents, end, port, radius || needs_shape() ? owner.overflow_clip : no_node);
 }
 
 void DocumentLayout::clip_fragments(FragmentMark contents, FragmentMark end, Rect port, Index rounded) {
@@ -353,8 +421,19 @@ void DocumentLayout::clip_fragments(FragmentMark contents, FragmentMark end, Rec
         if (item.rounded_clip == no_node)
             item.rounded_clip = rounded;
     };
-    for (auto i = contents.draws; i < end.draws; ++i)
-        clip(result_.draws_[i]);
+    // Clip the filtered result. Source pixels outside the port can cast a shadow into it.
+    auto filter_end = contents.draws;
+    for (auto i = contents.draws; i < end.draws; ++i) {
+        auto &draw = result_.draws_[i];
+        if (i < filter_end) {
+            if (draw.rounded_clip == no_node)
+                draw.rounded_clip = rounded;
+            continue;
+        }
+        clip(draw);
+        if (draw.kind == Layout::Kind::Filter)
+            filter_end = i + usize(1) + draw.grouped_draws;
+    }
     for (auto i = contents.boxes; i < end.boxes; ++i)
         clip(result_.boxes_[i]);
     for (auto i = contents.links; i < end.links; ++i)
@@ -380,11 +459,56 @@ void DocumentLayout::finish_block(FragmentMark start, FragmentMark end, const Bl
         if (box.last_baseline && flow.height > 0)
             *box.last_baseline += shift;
     }
-    if (result_.is_scroll_container(box.id, format))
-        apply_overflow(box.id, inset(box.bounds, border), flow.begin, end, flow.height + padding.vertical());
-    else if (box.id != result_.viewport_overflow_ && (format.overflow_x == Overflow::Clip || format.overflow_y == Overflow::Clip))
-        clip_overflow(box, flow.begin, end, inset(box.bounds, border));
+    const bool scroller = result_.is_scroll_container(box.id, format) && !document_.node(box.id).is_svg_viewport();
+    auto border_box = box.bounds;
+    if (format.is_table()) {
+        border_box.y += box.content_offset.y - border.top - padding.top;
+        border_box.height = box.content_size.height + border.vertical() + padding.vertical();
+    }
+    const auto port = inset(border_box, border);
+    Rect area;
+    auto propagated = overflow_bounds(flow.begin, end, port, padding, &area, format.is_flex() || format.is_grid());
+    const auto extent = flow.height + padding.vertical();
+    if (extent > port.height) {
+        if (format.overflow_reversed(false)) {
+            const auto above = max(0., area.y - (port.y + port.height - extent));
+            area.y -= above;
+            area.height += above;
+        } else {
+            area.height = max(area.height, port.y + extent - area.y);
+        }
+    }
+    box.scroll_width = format.overflow_reversed(true) ? port.x + port.width - area.x
+                                                      : area.x + area.width - port.x;
+    box.scroll_height = format.overflow_reversed(false) ? port.y + port.height - area.y
+                                                        : area.y + area.height - port.y;
+    if (scroller)
+        apply_overflow(box, port, flow.begin, end);
+    if (box.id != result_.viewport_overflow_ && format.clips_overflow()) {
+        const auto edge = overflow_clip_edge(format, border_box, port, inset(port, padding), scroller);
+        clip_overflow(box, flow.begin, end, border_box, port, edge);
+        const auto visible = clipped(propagated, edge);
+        if (format.clips_x()) {
+            propagated.x = visible.x;
+            propagated.width = visible.width;
+        }
+        if (format.clips_y()) {
+            propagated.y = visible.y;
+            propagated.height = visible.height;
+        }
+    }
+    // Keep the propagated bounds local so that a later flex/grid placement can move the subtree.
+    const auto left = min(0., propagated.x - box.bounds.x);
+    const auto top = min(0., propagated.y - box.bounds.y);
+    const auto right = max(box.bounds.width, propagated.x + propagated.width - box.bounds.x);
+    const auto bottom = max(box.bounds.height, propagated.y + propagated.height - box.bounds.y);
+    if (overflow_.len() <= start.boxes)
+        overflow_.resize_with(start.boxes + usize(1), [] {
+            return OverflowFragment {};
+        });
+    overflow_[start.boxes] = { { left, top, right - left, bottom - top }, end.boxes, start.draws, end.draws };
     apply_transform(start, end, format, box.bounds);
+    group_effects(result_.draws_, start.draws, end.draws, effect_count(format));
 }
 
 void DocumentLayout::order_foreground(usize first, usize first_context) {

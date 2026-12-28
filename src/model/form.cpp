@@ -50,21 +50,22 @@ auto Document::image_button(NodeId id) const -> bool {
            names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "image"_str);
 }
 
+auto Document::labelable(NodeId id) const -> bool {
+    if (!contains(id) || !node(id).is_html())
+        return false;
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    if (form_associated(id))
+        return true;
+#endif
+    const auto kind = control_kind(id);
+    const auto name = node(id).name.as_str();
+    return (kind != ControlKind::None && kind != ControlKind::Hidden) ||
+           name == "meter"_str || name == "output"_str || name == "progress"_str;
+}
+
 auto Document::label_control(NodeId id) const -> NodeId {
     if (!contains(id) || !node(id).is_html() || node(id).name.as_str() != "label"_str)
         return no_node;
-    const auto labelable = [&](NodeId candidate) {
-        if (candidate == no_node || !node(candidate).is_html())
-            return false;
-        const auto kind = control_kind(candidate);
-        const auto name = node(candidate).name.as_str();
-#if LITO_FEAT_INTERACTIVE_CONTROLS
-        if (form_associated(candidate))
-            return true;
-#endif
-        return (kind != ControlKind::None && kind != ControlKind::Hidden) ||
-               name == "meter"_str || name == "output"_str || name == "progress"_str;
-    };
     if (auto name = unqualified_attribute(id, "for"_str)) {
         const auto target = element_by_id(tree_root(id), *name, true);
         return labelable(target) ? target : no_node;
@@ -74,6 +75,17 @@ auto Document::label_control(NodeId id) const -> NodeId {
         if (labelable(*child))
             return *child;
     return no_node;
+}
+
+auto Document::control_labels(NodeId id) const -> Vec<NodeId> {
+    Vec<NodeId> result;
+    if (!labelable(id))
+        return result;
+    auto cursor = subtree(tree_root(id));
+    while (auto item = cursor.next())
+        if (label_control(*item) == id)
+            result.push(NodeId(*item));
+    return result;
 }
 
 auto Document::form_owner(NodeId id) const -> NodeId {
@@ -127,7 +139,12 @@ auto Document::submit_button(NodeId id) const -> bool {
     const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
     if (node(id).role == ContentRole::TextInput)
         return names_equal(type, "submit"_str) || names_equal(type, "image"_str);
-    return !names_equal(type, "button"_str) && !names_equal(type, "reset"_str);
+    if (names_equal(type, "submit"_str))
+        return true;
+    const auto parent = node(id).parent;
+    return !names_equal(type, "button"_str) && !names_equal(type, "reset"_str) &&
+           !unqualified_attribute(id, "command"_str) && !unqualified_attribute(id, "commandfor"_str) &&
+           (parent == no_node || node(parent).role != ContentRole::Select);
 }
 
 auto Document::will_validate(NodeId id) const -> bool {
@@ -169,6 +186,50 @@ auto Document::value_missing(NodeId id) const -> bool {
     return !names_equal(type, "color"_str) && !names_equal(type, "range"_str) && control_value(id)->is_empty();
 }
 
+auto Document::type_mismatch(NodeId id) const -> bool {
+    if (node(id).role != ContentRole::TextInput || input_type(id).name != "email"_str)
+        return false;
+    const auto bytes = control_value(id)->as_bytes();
+    if (bytes.is_empty())
+        return false;
+    const bool multiple = unqualified_attribute(id, "multiple"_str).is_some();
+    const auto local_char = [](u8 c) {
+        if (rstd::ascii::is_alnum(c))
+            return true;
+        for (auto allowed : ".!#$%&'*+-/=?^_`{|}~"_str->as_bytes())
+            if (allowed == c)
+                return true;
+        return false;
+    };
+    usize start {};
+    for (;;) {
+        auto pos = start;
+        while (pos < bytes.len() && bytes[pos] != u8('@')) {
+            if (!local_char(bytes[pos]))
+                return true;
+            ++pos;
+        }
+        if (pos == start || pos == bytes.len())
+            return true;
+        ++pos;
+        for (;;) {
+            const auto first = pos;
+            while (pos < bytes.len() && (rstd::ascii::is_alnum(bytes[pos]) || bytes[pos] == u8('-')))
+                ++pos;
+            if (first == pos || pos - first > usize(63) || bytes[first] == u8('-') || bytes[pos - usize(1)] == u8('-'))
+                return true;
+            if (pos == bytes.len())
+                return false;
+            const auto separator = bytes[pos++];
+            if (multiple && separator == u8(','))
+                break;
+            if (separator != u8('.'))
+                return true;
+        }
+        start = pos;
+    }
+}
+
 auto Document::validity(NodeId id) const -> Option<bool> {
     if (!contains(id) || !node(id).is_html())
         return None();
@@ -177,7 +238,7 @@ auto Document::validity(NodeId id) const -> Option<bool> {
         if (!custom_validity(item)->is_empty())
             return true;
 #endif
-        return value_missing(item);
+        return value_missing(item) || type_mismatch(item);
     };
     const auto name = node(id).name.as_str();
     if (name == "form"_str || name == "fieldset"_str) {

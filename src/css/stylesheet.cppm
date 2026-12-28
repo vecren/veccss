@@ -20,9 +20,22 @@ struct Rule {
     SelectorList prelude;
     Vec<Declaration> declarations;
     MediaQuery query;
+    Option<rstd::sync::Arc<AnimationRule>> keyframes;
+};
+
+struct KeyframeBlock {
+    Vec<Scalar> offsets;
+    Vec<rstd::sync::Arc<Declaration>> entries;
+    static auto selectors(ref<str>) -> Vec<Scalar>;
+    static auto read(Tokenizer &) -> Option<KeyframeBlock>;
+    void set_declarations(Vec<Declaration> &&);
+#if LITO_FEAT_CSSOM
+    auto into_rule() && -> KeyframeRule;
+#endif
 };
 
 auto read_style_rule(Tokenizer &cursor, ref<str> prelude, MediaQuery query) -> Option<Rule>;
+auto read_keyframes(ref<str> name, ref<str> content, MediaQuery query) -> Option<Rule>;
 
 #if LITO_FEAT_CSSOM
 struct SheetRule {

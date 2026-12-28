@@ -9,7 +9,7 @@ namespace veccss::html::detail {
 class ParserEvents {
     HtmlDocument &result_;
     Option<Error> &failure_;
-    bool pause_scripts_;
+    bool incremental_;
     NodeId script_ { no_node };
     struct Observations {
         ParserObservation direct, subtree;
@@ -24,10 +24,10 @@ class ParserEvents {
     auto mutation(NodeId target, bool inert, bool character_data = false) -> ParserMutation *;
 
   public:
-    ParserEvents(HtmlDocument &result, Option<Error> &failure, bool pause_scripts)
-        : result_(result), failure_(failure), pause_scripts_(pause_scripts) {}
-    auto recording() const -> bool { return pause_scripts_ || !observed_.is_empty(); }
-    auto pausing() const -> bool { return pause_scripts_; }
+    ParserEvents(HtmlDocument &result, Option<Error> &failure, bool incremental)
+        : result_(result), failure_(failure), incremental_(incremental) {}
+    auto recording() const -> bool { return incremental_ || !observed_.is_empty(); }
+    auto incremental() const -> bool { return incremental_; }
     auto paused() const -> bool { return script_ != no_node; }
     void pause(NodeId script) { script_ = script; }
     auto take_script() -> NodeId { return rstd::exchange(script_, no_node); }

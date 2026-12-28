@@ -11,12 +11,19 @@ import :css.rule_index;
 using namespace rstd::prelude;
 
 namespace veccss::css {
+class StyleEffects;
 
 struct StylePass {
     RelativeMatches relative;
     rstd::collections::HashMap<String, Vec<Declaration>> shared_hints;
     InlineCache *inline_cache {};
     Vec<Declaration> local_style;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    StyleEffects *effects {};
+    bool parent_rendered {};
+    bool track_transitions {};
+    Option<ComputedStyle> previous;
+#endif
 
     auto inline_style(NodeId id, Option<ref<str>> value) -> const Vec<Declaration> *;
 };
@@ -54,8 +61,8 @@ class StyleResolver {
 
   public:
     struct Resolved {
-        NodeId parent;
         bool displayed, accepts_opacity;
+        bool accepts_display {}, exiting {};
     };
 
     Vec<ComputedStyle> styles;
@@ -65,6 +72,12 @@ class StyleResolver {
                  Option<Scalar> height, Option<ref<RuleIndex::Observe>> observe = {});
     void reset_root();
     auto resolve(const Document &document, NodeId id, StylePass &pass) -> Resolved;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    auto substitute(NodeId, const Declaration &) const -> Vec<Declaration>;
+    auto animation_rule(const Document &document, NodeId id, const String &name) const -> const rstd::sync::Arc<AnimationRule> * {
+        return rules.animation_rule(document, metadata_[usize(id)].shadow, name);
+    }
+#endif
     auto variable(NodeId id, ref<str> name) const -> Option<ref<str>>;
 };
 

@@ -94,7 +94,7 @@ void offer(Cascade &cascade, const Vec<Declaration> &declarations, unsigned orig
 }
 
 namespace {
-auto resolved_color(ref<str> text, Color inherited_color, Color current_color, bool foreground = false) -> Option<Color> {
+auto resolved_components(ref<str> text, Color inherited_color, Color current_color, bool foreground, RgbSpace space) -> Option<ColorComponents> {
     auto convert = [](Color source) {
         return licolor::css::Color { licolor::css::Space::Srgb,
                                      { f64(source.red / 255.0), f64(source.green / 255.0), f64(source.blue / 255.0) },
@@ -106,16 +106,13 @@ auto resolved_color(ref<str> text, Color inherited_color, Color current_color, b
     auto value = licolor::css::resolve(parsed.unwrap(), { .current_color = Some(convert(current_color)), .inherited_color = Some(convert(inherited_color)), .for_color_property = foreground });
     if (value.is_err())
         return None();
-    auto srgb = licolor::css::convert(value.unwrap(), licolor::css::Space::Srgb);
-    auto byte = [](f64 channel) -> unsigned char {
-        const auto scalar = channel.to_primitive();
-        if (!__builtin_isfinite(scalar) || scalar <= 0)
-            return 0;
-        if (scalar >= 1)
-            return 255;
-        return static_cast<unsigned char>(scalar * 255 + .5);
-    };
-    return Some(Color { byte(srgb.channels[0]), byte(srgb.channels[1]), byte(srgb.channels[2]), byte(srgb.alpha) });
+    const auto rgb = licolor::css::convert(value.unwrap(), space == RgbSpace::DisplayP3 ? licolor::css::Space::DisplayP3 : licolor::css::Space::Srgb);
+    return Some(ColorComponents { rgb.channels[0].to_primitive(), rgb.channels[1].to_primitive(), rgb.channels[2].to_primitive(), rgb.alpha.to_primitive() });
+}
+
+auto resolved_color(ref<str> text, Color inherited_color, Color current_color, bool foreground = false) -> Option<Color> {
+    auto result = resolved_components(text, inherited_color, current_color, foreground, RgbSpace::Srgb);
+    return result ? Some(result->rgba8()) : None<Color>();
 }
 
 auto mask_layer(ComputedStyle &style) -> MaskLayer & {
@@ -150,6 +147,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::BorderCollapse:
         style.border_collapse = other.border_collapse;
+        break;
+    case P::CaptionSide:
+        style.caption_bottom = other.caption_bottom;
         break;
     case P::TableLayout:
         style.fixed_table = other.fixed_table;
@@ -203,6 +203,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::OverflowY:
         style.overflow_y = other.overflow_y;
         break;
+    case P::OverflowClipMargin:
+        style.overflow_clip_margin = other.overflow_clip_margin;
+        break;
     case P::TextOverflow:
         style.text_overflow = other.text_overflow;
         break;
@@ -227,20 +230,56 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::Opacity:
         style.opacity = other.opacity;
         break;
+    case P::TransitionProperty:
     case P::TransitionDelay:
-        style.transition.delay_ms = other.transition.delay_ms;
-        break;
     case P::TransitionDuration:
-        style.transition.duration_ms = other.transition.duration_ms;
+    case P::TransitionBehavior:
+    case P::TransitionTimingFunction: {
+        auto &destination = style.transition;
+        const auto &source = other.transition;
+        if (property == P::TransitionProperty)
+            destination.property = source.property;
+        if (property == P::TransitionDelay)
+            destination.delay_ms = source.delay_ms;
+        if (property == P::TransitionDuration)
+            destination.duration_ms = source.duration_ms;
+        if (property == P::TransitionBehavior)
+            destination.discrete = source.discrete;
+        if (property == P::TransitionTimingFunction)
+            destination.timing = source.timing;
+        if (destination.lists || source.lists) {
+            if (!destination.lists)
+                destination.lists = Some(Box<TransitionLists>::make());
+            if (property == P::TransitionTimingFunction)
+                (**destination.lists).curves = source.lists ? (**source.lists).curves.clone() : EasingList {};
+            else {
+                const auto member = transition_member(property);
+                (**destination.lists).*member = source.lists ? ((**source.lists).*member).clone() : TransitionList {};
+            }
+        }
         break;
-    case P::TransitionTimingFunction:
-        style.transition.timing = other.transition.timing;
+    }
+    case P::AnimationName:
+    case P::AnimationDuration:
+    case P::AnimationDelay:
+    case P::AnimationIterationCount:
+    case P::AnimationDirection:
+    case P::AnimationFillMode:
+    case P::AnimationTimeline:
+    case P::AnimationRangeStart:
+    case P::AnimationRangeEnd:
+    case P::AnimationComposition:
+    case P::AnimationPlayState: {
+        const auto member = animation_member(property);
+        if (other.animation || style.animation) {
+            if (!style.animation)
+                style.animation = Some(Box<AnimationStyle>::make());
+            (**style.animation).*member = other.animation ? ((**other.animation).*member).clone() : AnimationList {};
+        }
         break;
+    }
     case P::AnimationTimingFunction:
         style.animation_timing = other.animation_timing.clone();
-        break;
-    case P::TransitionProperty:
-        style.transition.property = other.transition.property;
         break;
     case P::FlexDirection:
         style.flex.direction = other.flex.direction;
@@ -356,6 +395,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::BackdropFilter:
         style.backdrop_blur = other.backdrop_blur;
         break;
+    case P::Filter:
+        style.filters = other.filters.clone();
+        break;
     case P::BoxShadow:
         style.box_shadows = other.box_shadows.clone();
         break;
@@ -389,6 +431,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         break;
     case P::Contain:
         style.contained = other.contained;
+        break;
+    case P::WillChange:
+        style.will_change = other.will_change.clone();
         break;
     case P::OutlineStyle:
         style.focus_outline = other.focus_outline;
@@ -609,6 +654,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::BorderCollapse:
         style.border_collapse = lookup(value, border_collapse).unwrap();
         break;
+    case P::CaptionSide:
+        style.caption_bottom = lookup(value, caption_side).unwrap();
+        break;
     case P::TableLayout:
         style.fixed_table = lookup(value, table_layout).unwrap();
         break;
@@ -666,6 +714,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::OverflowY:
         style.overflow_y = lookup(value, overflows).unwrap();
         break;
+    case P::OverflowClipMargin:
+        style.overflow_clip_margin = { declaration.clip_box, computed_sum(declaration.terms.as_slice(), style.font_size, root_em, context).value };
+        break;
     case P::TextOverflow:
         style.text_overflow = lookup(value, text_overflows).unwrap();
         break;
@@ -701,12 +752,78 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::Opacity:
         style.opacity = *declaration.number;
         break;
+    case P::TransitionProperty:
     case P::TransitionDelay:
-        style.transition.delay_ms = *declaration.number;
+    case P::TransitionBehavior:
+    case P::TransitionDuration: {
+        auto values = declaration.transitions.clone();
+        if (!declaration.numbers.is_empty()) {
+            Vec<TransitionItem> items;
+            for (const auto &item : **values)
+                items.push({ item.transition });
+            for (const auto &number : declaration.numbers) {
+                auto &entry = items[number.index].transition;
+                const auto ms = number.evaluate(em_size, root_em, context);
+                if (property == P::TransitionDelay)
+                    entry.delay_ms = ms;
+                else
+                    entry.duration_ms = rstd::cmp::max(0., ms);
+            }
+            values = Some(rstd::sync::Arc<Vec<TransitionItem>>::make(rstd::move(items)));
+        }
+        const auto &list = **values;
+        const auto &item = list[usize()];
+        auto &current = style.transition;
+        if (property == P::TransitionProperty)
+            current.property = item.transition.property;
+        else if (property == P::TransitionDelay)
+            current.delay_ms = item.transition.delay_ms;
+        else if (property == P::TransitionBehavior)
+            current.discrete = item.transition.discrete;
+        else
+            current.duration_ms = item.transition.duration_ms;
+        if (list.len() > usize(1) || (property == P::TransitionProperty && !item.name.is_empty())) {
+            if (!current.lists)
+                current.lists = Some(Box<TransitionLists>::make());
+            (**current.lists).*transition_member(property) = rstd::move(values);
+        }
         break;
-    case P::TransitionDuration:
-        style.transition.duration_ms = *declaration.number;
+    }
+    case P::AnimationName:
+    case P::AnimationDuration:
+    case P::AnimationDelay:
+    case P::AnimationIterationCount:
+    case P::AnimationDirection:
+    case P::AnimationFillMode:
+    case P::AnimationTimeline:
+    case P::AnimationRangeStart:
+    case P::AnimationRangeEnd:
+    case P::AnimationComposition:
+    case P::AnimationPlayState: {
+        if (!style.animation)
+            style.animation = Some(Box<AnimationStyle>::make());
+        auto values = declaration.animation.clone();
+        if (property >= P::AnimationTimeline && property <= P::AnimationRangeEnd)
+            values = computed_attachments(values, em_size, root_em, context);
+        if (!declaration.numbers.is_empty()) {
+            Vec<AnimationSettings> items;
+            for (const auto &item : **values)
+                items.push({ .duration_auto = item.duration_auto, .timing = item.timing });
+            for (const auto &number : declaration.numbers) {
+                auto &entry = items[number.index].timing;
+                const auto n = number.evaluate(em_size, root_em, context);
+                if (property == P::AnimationDelay)
+                    entry.delay_ms = n;
+                else if (property == P::AnimationIterationCount)
+                    entry.iterations = Some(rstd::cmp::max(0., n));
+                else
+                    entry.duration_ms = rstd::cmp::max(0., n);
+            }
+            values = Some(rstd::sync::Arc<Vec<AnimationSettings>>::make(rstd::move(items)));
+        }
+        (**style.animation).*animation_member(property) = rstd::move(values);
         break;
+    }
     case P::TransitionTimingFunction:
     case P::AnimationTimingFunction: {
         auto values = declaration.easing.clone();
@@ -718,15 +835,17 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
                 curve = curve.computed();
             values = Some(rstd::sync::Arc<Vec<Easing>>::make(rstd::move(curves)));
         }
-        if (property == P::TransitionTimingFunction)
+        if (property == P::TransitionTimingFunction) {
             style.transition.timing = (**values)[usize()];
-        else
+            if ((**values).len() > usize(1)) {
+                if (!style.transition.lists)
+                    style.transition.lists = Some(Box<TransitionLists>::make());
+                (**style.transition.lists).curves = rstd::move(values);
+            }
+        } else
             style.animation_timing = rstd::move(values);
         break;
     }
-    case P::TransitionProperty:
-        style.transition.property = lookup(value, transition_properties).unwrap();
-        break;
     case P::FlexDirection:
         style.flex.direction = lookup(value, flex_directions).unwrap();
         break;
@@ -865,14 +984,23 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.border_radius[unsigned(property) - unsigned(P::BorderTopLeftRadius)] = { x, declaration.terms.len() == usize(1) ? x : axis(usize(1)) };
     } break;
     case P::BackdropFilter:
-        style.backdrop_blur = same_keyword(value, "none"_str) ? None<Scalar>() : Some(dimension().used(0, style.font_size));
+        style.backdrop_blur = same_keyword(value, "none"_str) ? None<Scalar>() : Some(rstd::cmp::max(0., dimension().used(0, style.font_size)));
         break;
+    case P::Filter:
     case P::BoxShadow:
     case P::TextShadow: {
         const auto px = [&](const Length &term) {
             const Length terms[] { term };
             return computed_sum(slice<Length>::from_array(terms), em_size, root_em, context).value;
         };
+        if (property == P::Filter) {
+            Vec<FilterOperation> operations;
+            if (declaration.filters)
+                for (const auto &filter : **declaration.filters)
+                    operations.push({ filter.kind, rstd::cmp::max(0., px(filter.sigma)), { px(filter.x), px(filter.y) }, filter.color, filter.amount });
+            style.filters = FilterList(rstd::move(operations));
+            break;
+        }
         auto &shadows = property == P::BoxShadow ? style.box_shadows : style.text_shadows;
         shadows.reserve(declaration.shadows.len());
         for (const auto &shadow : declaration.shadows) {
@@ -910,7 +1038,10 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.image_rendering = lookup(value, image_renderings).unwrap();
         break;
     case P::Contain:
-        style.contained = !same_keyword(value, "none"_str);
+        style.contained = declaration.containment;
+        break;
+    case P::WillChange:
+        style.will_change = declaration.will_change.clone();
         break;
     case P::OutlineStyle:
         style.focus_outline = same_keyword(value, "auto"_str);
@@ -1125,6 +1256,21 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
 
 namespace veccss {
 using namespace css;
+
+auto ColorComponents::rgba8() const -> Color {
+    auto byte = [](double scalar) -> unsigned char {
+        if (!f64(scalar).is_finite() || scalar <= 0)
+            return 0;
+        if (scalar >= 1)
+            return 255;
+        return static_cast<unsigned char>(scalar * 255 + .5);
+    };
+    return { byte(red), byte(green), byte(blue), byte(alpha) };
+}
+
+auto parse_color_components(ref<str> value, RgbSpace space, Color current) -> Option<ColorComponents> {
+    return resolved_components(value, current, current, false, space);
+}
 
 auto parse_color(ref<str> value, Color current) -> Option<Color> {
     return resolved_color(value, current, current);

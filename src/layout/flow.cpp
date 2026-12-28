@@ -374,7 +374,7 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
         if (list_item && document_.node(child).list_value)
             list_number = *document_.node(child).list_value;
         const auto start = mark();
-        auto laid_out = block(child, { origin.x, estimate - margin.top }, width, item.link, item.depth, list_number, { .containing_height = height, .floats = &floats, .margins = &child_margins });
+        auto laid_out = block(child, { origin.x, estimate - margin.top }, width, item.link, item.depth, list_number, { .containing_height = height, .floats = &floats, .margins = &child_margins, .reverse_x = format.writing_direction().reversed(true) });
         if (laid_out.is_err())
             return Err(laid_out.unwrap_err());
         resolve_start(anchor.position(child_margins.before), start);
@@ -402,7 +402,7 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
     if (flushed.is_err())
         return Err(flushed.unwrap_err());
     if (overlap) {
-        if (margins && format.position == BoxPosition::Static && !format.has_transform() && !format.backdrop_blur && format.opacity == 1)
+        if (margins && format.position == BoxPosition::Static && !format.has_transform() && !format.has_filter_effect() && format.opacity == 1)
             margins->overlap = true;
         else
             paint_start = Some(FragmentMark(flow_start));
@@ -418,6 +418,17 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
     y = inflow.finish(y);
     if (format.clears_floats_after || !inherited)
         y = max(y, max(floats.left, floats.right));
-    return Ok(Scalar(max(0.0, y - origin.y)));
+    const auto extent = max(0.0, y - origin.y);
+    if (height && format.writing_direction().reversed(false)) {
+        auto end = y;
+        for (auto i = float_start.count; i < floats.exclusions.len(); ++i)
+            end = max(end, floats.exclusions[i].bottom);
+        const auto shift = *height - max(0., end - origin.y);
+        if (shift) {
+            translate(flow_start, mark(), { 0, shift });
+            floats.translate(float_start, shift, floats.exclusions.len());
+        }
+    }
+    return Ok(Scalar(extent));
 }
 } // namespace veccss

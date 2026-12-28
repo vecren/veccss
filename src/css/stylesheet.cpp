@@ -306,6 +306,11 @@ void read_rules(Vec<Rule> &rules, Vec<FontFace> &faces, ref<str> source, MediaQu
                         read_rules(rules, faces, content, query, depth + 1, order);
                     order.add(depth, RuleType::Supports, first, rules.len() - first);
                 }
+            } else if (name && (same_keyword(name->as_str(), "keyframes"_str) || same_keyword(name->as_str(), "-webkit-keyframes"_str))) {
+                if (auto rule = read_keyframes(condition.read_components(""_str), content, query)) {
+                    order.add(depth, RuleType::Keyframes, rules.len(), usize(1));
+                    rules.push(rstd::move(rule).unwrap());
+                }
             } else if (name && same_keyword(name->as_str(), "font-face"_str)) {
                 condition.skip_space();
                 if (condition.end())

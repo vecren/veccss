@@ -6,10 +6,12 @@ using namespace rstd::prelude;
 namespace veccss::css {
 class RuleIndex;
 class InlineCache;
+struct KeyframeBlock;
 enum class RuleType : unsigned { Style = 1,
                                  Import = 3,
                                  Media = 4,
                                  FontFace = 5,
+                                 Keyframes = 7,
                                  Supports = 12 };
 }
 
@@ -198,6 +200,8 @@ struct Length {
     auto clone() const -> Length { return *this; }
     auto has_percentage() const -> bool;
     auto computed_value() const -> String;
+    auto interpolate(const Length &other, Scalar progress) const -> Length;
+    auto combine(const Length &other, Scalar left, Scalar right) const -> Length;
     constexpr auto is_simple() const -> bool { return !calculated_ && offset_ == 0; }
     constexpr auto is_intrinsic() const -> bool { return unit == LengthUnit::MinContent || unit == LengthUnit::MaxContent || unit == LengthUnit::FitContent; }
     constexpr auto operator==(const Length &other) const -> bool {
@@ -266,6 +270,18 @@ enum class BackgroundOrigin { BorderBox,
                               PaddingBox,
                               ContentBox,
                               Text };
+struct OverflowClipMargin {
+    BackgroundOrigin box { BackgroundOrigin::PaddingBox };
+    Scalar offset {};
+};
+struct Containment {
+    bool size {}, inline_size {}, layout {}, style {}, paint {};
+    explicit operator bool() const { return size || inline_size || layout || style || paint; }
+};
+struct WillChange {
+    String names;
+    bool position {}, transform {}, filter {}, stacking {}, z_index {};
+};
 struct BackgroundLayer {
     BackgroundOrigin origin { BackgroundOrigin::PaddingBox };
     BackgroundOrigin clip { BackgroundOrigin::BorderBox };
@@ -363,7 +379,27 @@ struct SvgPaint {
 enum class TransitionProperty { All,
                                 None,
                                 Opacity,
-                                Transform };
+                                Transform,
+                                MarginTop,
+                                MarginRight,
+                                MarginBottom,
+                                MarginLeft,
+                                Top,
+                                Right,
+                                Bottom,
+                                Left,
+                                Width,
+                                Height,
+                                BackgroundColor,
+                                Margin,
+                                Inset,
+                                Background,
+                                Display,
+                                Visibility,
+                                Filter,
+                                Custom,
+                                Unsupported };
+auto transition_name(TransitionProperty property) -> ref<str>;
 enum class TimingFunction { Ease,
                             Linear,
                             EaseIn,
@@ -372,9 +408,18 @@ enum class TimingFunction { Ease,
                             StepStart,
                             StepEnd,
                             CubicBezier,
-                            Steps };
+                            Steps,
+                            PiecewiseLinear };
 
 struct Easing {
+    struct Point {
+        Scalar input, output;
+        auto operator==(const Point &) const -> bool = default;
+    };
+    struct Linear {
+        Vec<Point> points;
+        String specified;
+    };
     enum class Position { End,
                           Start,
                           JumpStart,
@@ -384,21 +429,184 @@ struct Easing {
     Position position { Position::End };
     Scalar arguments[4] {};
     unsigned calculations {};
+    Option<rstd::sync::Arc<Linear>> linear;
+    Easing() = default;
+    explicit Easing(TimingFunction type) : kind(type) {}
+    Easing(const Easing &);
+    Easing(Easing &&) noexcept = default;
+    auto operator=(const Easing &) -> Easing &;
+    auto operator=(Easing &&) noexcept -> Easing & = default;
+    auto operator==(const Easing &) const -> bool;
 
     static auto parse(ref<str> input) -> Option<Easing>;
     auto computed() const -> Easing;
-    auto serialize() const -> String;
+    auto serialize(bool specified = false) const -> String;
+    auto sample(Scalar progress, bool before = false) const -> Scalar;
 };
 using EasingList = Option<rstd::sync::Arc<Vec<Easing>>>;
 
+struct AnimationTiming {
+    enum class Composite { Replace,
+                           Add,
+                           Accumulate };
+    enum class Timeline { Auto,
+                          None,
+                          Named,
+                          Scroll,
+                          View };
+    enum class Direction { Normal,
+                           Reverse,
+                           Alternate,
+                           AlternateReverse };
+    enum class Fill { None,
+                      Forwards,
+                      Backwards,
+                      Both };
+    Scalar duration_ms {}, delay_ms {};
+    Option<Scalar> iterations { Some(1.) };
+    Direction direction {};
+    Fill fill {};
+    bool paused {};
+    Composite composite {};
+    Timeline timeline {};
+    Easing easing;
+    auto operator==(const AnimationTiming &) const -> bool = default;
+    auto direction_name() const -> ref<str>;
+    auto fill_name() const -> ref<str>;
+    static auto composite_name(Composite value) -> ref<str>;
+};
+
+struct AnimationAttachment {
+    enum class Range { Normal,
+                       Cover,
+                       Contain,
+                       Entry,
+                       Exit,
+                       EntryCrossing,
+                       ExitCrossing };
+    enum class Axis { Block,
+                      Inline,
+                      X,
+                      Y };
+    enum class Scroller { Nearest,
+                          Root,
+                          Self };
+    struct Offset {
+        Vec<Length> terms;
+        String text;
+    };
+    Range range {};
+    Axis axis {};
+    Scroller scroller {};
+    Offset start, end;
+};
+
+struct TimingText {
+    String duration, delay, iterations;
+};
+struct AnimationSettings {
+    Option<String> name;
+    bool quoted {};
+    bool duration_auto { true }, duration_ms_unit {}, delay_ms_unit {};
+    AnimationTiming timing;
+    Option<Box<TimingText>> math;
+    Option<Box<AnimationAttachment>> attachment;
+};
+using AnimationList = Option<rstd::sync::Arc<Vec<AnimationSettings>>>;
+struct AnimationStyle {
+    AnimationList names, durations, delays, iterations, directions, fills, states, timelines, range_starts, range_ends, compositions;
+    auto default_timeline() const -> bool;
+};
+
+#if LITO_FEAT_INCREMENTAL_STYLE
+struct AnimationValue {
+    struct Data;
+    TransitionProperty property;
+    rstd::sync::Arc<Data> data;
+    AnimationValue(TransitionProperty, rstd::sync::Arc<Data>);
+    AnimationValue(AnimationValue &&) noexcept;
+    auto operator=(AnimationValue &&) noexcept -> AnimationValue &;
+    ~AnimationValue();
+    auto clone() const -> AnimationValue;
+    auto name() const -> ref<str>;
+    auto text() const -> String;
+    auto equivalent(const AnimationValue &) const -> bool;
+    static auto properties() -> Vec<ref<str>>;
+    static auto parse(ref<str> name, ref<str> value) -> Vec<AnimationValue>;
+};
+#endif
+
+struct AnimationKeyframe {
+    Scalar offset;
+    Option<Scalar> opacity;
+    Option<Easing> easing;
+    Option<AnimationTiming::Composite> composite;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    Vec<AnimationValue> values;
+#endif
+};
+#if LITO_FEAT_CSSOM
+class KeyframeRule {
+    rstd::sync::Arc<css::KeyframeBlock> block_;
+    explicit KeyframeRule(rstd::sync::Arc<css::KeyframeBlock>);
+    friend struct css::KeyframeBlock;
+    friend struct AnimationRule;
+    friend class StyleSheet;
+
+  public:
+    KeyframeRule(KeyframeRule &&) noexcept;
+    auto operator=(KeyframeRule &&) noexcept -> KeyframeRule &;
+    ~KeyframeRule();
+    static auto parse(ref<str> text) -> Option<KeyframeRule>;
+    auto clone() const -> KeyframeRule;
+    auto key_text() const -> String;
+    auto set_key_text(ref<str>) -> bool;
+    auto css_text() const -> String;
+    auto style_text() const -> String;
+    void set_style_text(ref<str>);
+    auto len() const -> usize;
+    auto item(usize index) const -> ref<str>;
+    auto property_value(ref<str>) const -> String;
+    auto set_property(ref<str> name, ref<str> value) -> bool;
+};
+#endif
+struct AnimationRule {
+    String name;
+    Vec<AnimationKeyframe> frames;
+    bool animates_display {}, animates_variables {};
+#if LITO_FEAT_CSSOM
+    Vec<KeyframeRule> blocks;
+    auto css_text() const -> String;
+#endif
+    void add(const css::KeyframeBlock &);
+};
+
 struct Transition {
     TransitionProperty property { TransitionProperty::All };
+    bool discrete {};
     Easing timing;
     Scalar duration_ms {}, delay_ms {};
     auto easing() const -> String;
     auto includes_opacity() const -> bool {
         return property == TransitionProperty::All || property == TransitionProperty::Opacity;
     }
+};
+
+struct TransitionItem {
+    Transition transition;
+    String name;
+    bool duration_ms_unit {}, delay_ms_unit {};
+    Option<Box<TimingText>> math;
+};
+using TransitionList = Option<rstd::sync::Arc<Vec<TransitionItem>>>;
+struct TransitionLists {
+    TransitionList properties, durations, delays, behaviors;
+    EasingList curves;
+};
+struct TransitionStyle : Transition {
+    Option<Box<TransitionLists>> lists;
+    auto matching(TransitionProperty key) const -> Option<Transition>;
+    auto enabled() const -> bool;
 };
 
 struct FontFeature {
@@ -419,6 +627,52 @@ struct Shadow {
     auto operator==(const Shadow &other) const -> bool {
         return offset.x == other.offset.x && offset.y == other.offset.y && blur == other.blur && spread == other.spread &&
                color == other.color && inset == other.inset;
+    }
+};
+struct FilterOperation {
+    enum class Kind { Blur,
+                      DropShadow,
+                      Brightness };
+    Kind kind;
+    Scalar sigma {};
+    Point offset;
+    Option<Color> color;
+    Scalar amount { 1 };
+    auto shadow_color(Color current) const -> Color { return color ? *color : current; }
+    auto operator==(const FilterOperation &other) const -> bool {
+        return kind == other.kind && sigma == other.sigma && amount == other.amount && offset.x == other.offset.x &&
+               offset.y == other.offset.y && color == other.color;
+    }
+};
+class FilterList {
+    using Operations = rstd::sync::Arc<Vec<FilterOperation>>;
+    Option<Operations> values_;
+
+  public:
+    FilterList() = default;
+    explicit FilterList(Vec<FilterOperation> values) {
+        if (!values.is_empty())
+            values_ = Some(Operations::make(rstd::move(values)));
+    }
+    auto clone() const -> FilterList {
+        FilterList copy;
+        copy.values_ = values_.clone();
+        return copy;
+    }
+    auto items() const -> slice<FilterOperation> {
+        return values_ ? (**values_).as_slice() : slice<FilterOperation> {};
+    }
+    auto is_empty() const -> bool { return !values_; }
+    auto operator==(const FilterList &other) const -> bool {
+        if (values_ && other.values_ && Operations::ptr_eq(*values_, *other.values_))
+            return true;
+        const auto a = items(), b = other.items();
+        if (a.len() != b.len())
+            return false;
+        for (usize i {}; i < a.len(); ++i)
+            if (a[i] != b[i])
+                return false;
+        return true;
     }
 };
 struct BorderRadius {
@@ -449,6 +703,14 @@ struct Scale {
 };
 struct ComputedStyle {
     auto writing_direction() const -> WritingDirection { return { writing_mode, direction }; }
+    auto overflow_reversed(bool horizontal) const -> bool {
+        const auto axes = writing_direction();
+        const bool reversed = axes.reversed(horizontal);
+        if (!is_flex())
+            return reversed;
+        const bool main_horizontal = flex.row() != axes.vertical();
+        return reversed != (horizontal == main_horizontal ? flex.reversed() : flex.wrap_reverse);
+    }
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
     auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
     auto has_transform() const -> bool { return transform || translate || rotate || scale; }
@@ -492,10 +754,12 @@ struct ComputedStyle {
         return display == Display::Inline || display == Display::InlineBlock ? Display::Block : display;
     }
     Display display { Display::Inline };
-    bool border_box {}, border_collapse {}, fixed_table {};
+    bool border_box {}, border_collapse {}, fixed_table {}, caption_bottom {};
     Size border_spacing {};
     BoxPosition position { BoxPosition::Static };
     bool pointer_events { true };
+    bool display_inert {};
+    auto allows_pointer() const -> bool { return pointer_events && !display_inert && visibility == Visibility::Visible; }
     Visibility visibility { Visibility::Visible };
     FloatSide floating { FloatSide::None };
     ClearSide clear { ClearSide::None };
@@ -505,6 +769,7 @@ struct ComputedStyle {
     int z_index {};
     bool z_auto { true };
     Overflow overflow_x { Overflow::Visible }, overflow_y { Overflow::Visible };
+    OverflowClipMargin overflow_clip_margin;
     TextOverflow text_overflow { TextOverflow::Clip };
     Index line_clamp {}, webkit_line_clamp {};
     bool webkit_box {}, webkit_vertical {};
@@ -512,8 +777,9 @@ struct ComputedStyle {
         return webkit_box && webkit_vertical && webkit_line_clamp ? webkit_line_clamp : line_clamp;
     }
     Scalar opacity { 1 };
-    Transition transition;
+    TransitionStyle transition;
     EasingList animation_timing;
+    Option<Box<AnimationStyle>> animation;
     Option<Box<TransformList>> transform;
     Option<Box<Translate>> translate;
     Option<Rotation> rotate;
@@ -542,6 +808,8 @@ struct ComputedStyle {
     BorderRadius border_radius[4];
     Vec<Shadow> box_shadows, text_shadows;
     Option<Scalar> backdrop_blur;
+    FilterList filters;
+    auto has_filter_effect() const -> bool { return backdrop_blur || !filters.is_empty(); }
     Length width { 0, LengthUnit::Auto }, height { 0, LengthUnit::Auto };
     Option<Length> max_width, max_height;
     Length min_width { 0, LengthUnit::Auto }, min_height { 0, LengthUnit::Auto };
@@ -559,7 +827,28 @@ struct ComputedStyle {
     auto has_mask() const -> bool { return mask && ((*mask)->image.has_url() || (*mask)->image.gradient); }
     auto background_layer(usize index) const -> BackgroundLayer;
     bool focus_outline { true };
-    bool contained {};
+    Containment contained;
+    Option<rstd::sync::Arc<WillChange>> will_change;
+    auto layout_containment() const -> bool { return contained.layout || contained.paint; }
+    auto establishes_containing_block(BoxPosition child, bool root = false) const -> bool {
+        if (!out_of_flow(child))
+            return true;
+        if (child == BoxPosition::Absolute && (position != BoxPosition::Static || (will_change && (*will_change)->position)))
+            return true;
+        if (!root && (has_filter_effect() || (will_change && (*will_change)->filter)))
+            return true;
+        return has_transform() || layout_containment() || (display != Display::Inline && will_change && (*will_change)->transform);
+    }
+    auto stacking_hint(bool indexed) const -> bool {
+        if (!will_change)
+            return false;
+        const auto &hint = **will_change;
+        return hint.stacking || hint.filter || hint.position || (hint.transform && display != Display::Inline) ||
+               (hint.z_index && indexed);
+    }
+    auto clips_x() const -> bool { return contained.paint || overflow_x != Overflow::Visible; }
+    auto clips_y() const -> bool { return contained.paint || overflow_y != Overflow::Visible; }
+    auto clips_overflow() const -> bool { return clips_x() || clips_y(); }
     auto has_background_image() const -> bool;
     auto clips_text() const -> bool {
         for (auto box : background_clips)
@@ -636,6 +925,13 @@ struct Font {
 };
 auto parse_font(ref<str> value) -> Option<Font>;
 auto parse_font_sources(ref<str> value) -> Option<Vec<String>>;
+enum class RgbSpace { Srgb,
+                      DisplayP3 };
+struct ColorComponents {
+    double red {}, green {}, blue {}, alpha {};
+    auto rgba8() const -> Color;
+};
+auto parse_color_components(ref<str> value, RgbSpace space, Color current = { 0, 0, 0, 255 }) -> Option<ColorComponents>;
 auto parse_color(ref<str> value, Color current = { 0, 0, 0, 255 }) -> Option<Color>;
 
 enum class PreferredColorScheme { Light,
@@ -696,6 +992,7 @@ class StyleSheet {
     explicit StyleSheet(rstd::sync::Arc<State> state);
 #if LITO_FEAT_CSSOM
     void detach_rules();
+    void replace_keyframes(usize index, AnimationRule &&animation);
 #endif
     friend class css::RuleIndex;
 #if LITO_FEAT_INCREMENTAL_STYLE
@@ -722,6 +1019,10 @@ class StyleSheet {
     using RuleType = css::RuleType;
     auto rule_count() const -> usize;
     auto rule_type(usize index) const -> Option<RuleType>;
+    auto keyframes(usize index) const [[clang::lifetimebound]] -> const AnimationRule *;
+    auto find_keyframe(usize index, ref<str> key) const -> Option<usize>;
+    auto set_keyframe(usize index, usize child, const KeyframeRule *rule) -> bool;
+    auto set_keyframes_name(usize index, ref<str> name) -> bool;
     auto style_rule_text(usize index) const -> String;
     auto selector_text(usize index) const [[clang::lifetimebound]] -> Option<ref<str>>;
     auto set_selector_text(usize index, ref<str> selector) -> bool;
@@ -802,6 +1103,7 @@ auto parse_transform_matrix(ref<str> source) -> Option<TransformMatrix>;
 // Missing keyframes contribute a fraction of the underlying cascaded value.
 struct OpacitySample {
     Scalar underlying {}, value {};
+    bool transition {};
     auto operator==(const OpacitySample &) const -> bool = default;
 };
 
@@ -810,6 +1112,33 @@ struct OpacityChange {
     Scalar from, to;
     Transition transition;
     bool cancel;
+};
+
+struct StyleInterpolation {
+    Option<AnimationValue> from, to;
+    Scalar progress;
+    AnimationTiming::Composite from_composite {}, to_composite {};
+};
+struct StyleSample {
+    TransitionProperty property;
+    Vec<StyleInterpolation> stack;
+    bool transition {};
+    String custom_name;
+};
+struct TransitionChange {
+    NodeHandle target;
+    Transition transition;
+    Option<AnimationValue> from, to;
+};
+
+struct StyleAnimation {
+    rstd::sync::Arc<AnimationRule> rule;
+    AnimationTiming timing;
+    usize index;
+};
+struct AnimationChange {
+    NodeHandle target;
+    Option<rstd::sync::Arc<Vec<StyleAnimation>>> animations;
 };
 
 class StyleCache {
@@ -833,8 +1162,12 @@ class StyleCache {
     auto set_inline_property(Document &, NodeId, ref<str> name, ref<str> value, bool important) -> bool;
 #endif
     auto set_animated_opacity(const Document &, NodeId, Option<OpacitySample>) -> bool;
+    auto set_animation_sample(const Document &, NodeId, StyleSample) -> bool;
+    auto transition_changes() const [[clang::lifetimebound]] -> slice<TransitionChange>;
+    auto underlying_value(NodeId id, TransitionProperty property) const -> String;
     auto underlying_opacity(NodeId) const -> Scalar;
     auto opacity_changes() const [[clang::lifetimebound]] -> slice<OpacityChange>;
+    auto animation_changes() const [[clang::lifetimebound]] -> slice<AnimationChange>;
     void clear();
     // Returns the number of nodes whose styles were recomputed.
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width = {},
@@ -862,4 +1195,9 @@ auto compute_styles(const Document &document, slice<StyleSheet> sheets, Option<S
 export template <>
 struct rstd::Impl<rstd::clone::Clone, veccss::GridTrack> : rstd::DefaultInImpl<rstd::clone::Clone, veccss::GridTrack> {
     auto clone() const -> veccss::GridTrack { return this->self().clone(); }
+};
+
+export template <>
+struct rstd::Impl<rstd::clone::Clone, veccss::Easing> : rstd::DefaultInImpl<rstd::clone::Clone, veccss::Easing> {
+    auto clone() const -> veccss::Easing { return this->self(); }
 };

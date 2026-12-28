@@ -633,6 +633,28 @@ void DocumentLayout::collapse_borders(NodeId id, TableGrid &grid) {
         cell.border = borders.insets(cell.row, cell.end_row, usize(cell.column), usize(cell.column + cell.columns));
 }
 
+auto DocumentLayout::table_captions(TableGrid &grid, Point origin, Scalar width, Link link, Index depth) -> Result<empty, Error> {
+    // Both caption groups are siblings of the grid, outside its overflow clip.
+    constexpr bool sides[] { false, true };
+    for (bool bottom : sides) {
+        if (bottom)
+            grid.bottom_begin = mark();
+        auto &extent = bottom ? grid.caption_bottom : grid.caption_top;
+        for (const auto child : grid.captions) {
+            if (style(child).caption_bottom != bottom)
+                continue;
+            auto caption = block(child, origin, width, link, depth + 1);
+            if (!caption)
+                return Err(caption.unwrap_err());
+            const auto height = caption.unwrap();
+            origin.y += height;
+            extent += height;
+        }
+    }
+    grid.grid_begin = mark();
+    return Ok(empty {});
+}
+
 auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar> height, Link link, Index depth, TableGrid &grid)
     -> Result<Scalar, Error> {
     auto &rows = grid.rows;
@@ -641,13 +663,6 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
     auto &columns = grid.columns.tracks;
     if (rows.is_empty() && captions.is_empty())
         return flow(id, origin, width, link, depth);
-    auto &caption_height = grid.caption_height;
-    for (auto child : captions) {
-        auto caption = block(child, { origin.x, origin.y + caption_height }, width, link, depth + 1);
-        if (caption.is_err())
-            return Err(caption.unwrap_err());
-        caption_height += caption.unwrap();
-    }
 
     if (columns.is_empty())
         return Ok(Scalar {});
@@ -755,7 +770,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
     if (height)
         grid.grow_rows({}, rows.len(), *height - 2 * dy, false);
     Vec<Scalar> tops;
-    auto bottom = origin.y + caption_height + dy;
+    auto bottom = origin.y + dy;
     for (const auto &row : rows) {
         tops.push(Scalar(bottom));
         bottom += row.height + dy;
@@ -818,7 +833,7 @@ auto DocumentLayout::table(NodeId id, Point origin, Scalar width, Option<Scalar>
         if (end != result_.draws_.len())
             order_foreground(first_column.draws, first_context);
     }
-    return Ok(Scalar(bottom - origin.y - caption_height));
+    return Ok(Scalar(bottom - origin.y));
 }
 
 void DocumentLayout::table_rules(const TableGrid &grid, Point origin, Scalar width, slice<Scalar> edges,

@@ -273,9 +273,9 @@ void Document::set_attribute(NodeId id, ref<str> name, ref<str> value, Namespace
     for (auto &attribute : attributes) {
         if (!names_equal(id, attribute.name.as_str(), name))
             continue;
-        auto previous = rstd::exchange(attribute.value, String::make(value));
+        attribute.value = String::make(value);
         if (attribute.namespace_uri()->is_empty())
-            attribute_changed(id, name, previous.as_str());
+            attribute_changed(id, attribute.name.as_str());
         return;
     }
     attributes.push({ String::make(name), String::make(value) });
@@ -291,9 +291,9 @@ void Document::set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str>
     for (auto &attribute : attributes) {
         if (attribute.namespace_uri() != uri || attribute.local_name() != incoming.local_name())
             continue;
-        auto previous = rstd::exchange(attribute, rstd::move(incoming));
+        attribute = rstd::move(incoming);
         if (attribute.namespace_uri()->is_empty())
-            attribute_changed(id, attribute.name.as_str(), previous.value.as_str());
+            attribute_changed(id, attribute.name.as_str());
         return;
     }
     attributes.push(rstd::move(incoming));
@@ -310,7 +310,7 @@ void Document::erase_attribute(NodeId id, usize index) {
     if ((role == TopLayerKind::Modal && names_equal(id, name, "open"_str)) ||
         (role == TopLayerKind::Popover && names_equal(id, name, "popover"_str)))
         set_top_layer(id, TopLayerKind::None);
-    attribute_changed(id, name, removed.value.as_str());
+    attribute_changed(id, name);
 }
 
 auto Document::remove_attribute(NodeId id, ref<str> name) -> bool {

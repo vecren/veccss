@@ -47,13 +47,25 @@ auto CornerRadii::normalized(Rect bounds) const -> CornerRadii {
     return scaled(factor);
 }
 
-auto CornerRadii::inner(Rect box, Rect inside) const -> CornerRadii {
-    const auto left = inside.x - box.x, top = inside.y - box.y;
-    const auto right = box.width - inside.width - left, bottom = box.height - inside.height - top;
-    const auto inset = [](CornerRadius r, Scalar x, Scalar y) {
-        return CornerRadius { max(0., r.x - x), max(0., r.y - y) };
+auto CornerRadii::spread(Size size, Scalar left, Scalar top, Scalar right, Scalar bottom) const -> CornerRadii {
+    const auto axis = [](Scalar radius, Scalar amount, Scalar coverage) {
+        auto value = radius + amount;
+        if (amount > radius && coverage < 1) {
+            const auto fraction = 1 - radius / amount;
+            value -= amount * fraction * fraction * fraction * (1 - coverage * coverage * coverage);
+        }
+        return max(0., value);
     };
-    return CornerRadii { inset(top_left, left, top), inset(top_right, right, top), inset(bottom_right, right, bottom), inset(bottom_left, left, bottom) }.normalized(inside);
+    const auto extend = [&](CornerRadius r, Scalar x, Scalar y) {
+        const auto coverage = size.width > 0 && size.height > 0 ? 2 * min(r.x / size.width, r.y / size.height) : 0.;
+        return CornerRadius { axis(r.x, x, coverage), axis(r.y, y, coverage) };
+    };
+    return { extend(top_left, left, top), extend(top_right, right, top), extend(bottom_right, right, bottom), extend(bottom_left, left, bottom) };
+}
+
+auto CornerRadii::inner(Rect box, Rect inside) const -> CornerRadii {
+    const auto left = box.x - inside.x, top = box.y - inside.y;
+    return spread({ box.width, box.height }, left, top, inside.width - box.width - left, inside.height - box.height - top).normalized(inside);
 }
 
 auto RoundedClip::contains(Point point) const -> bool {
@@ -91,6 +103,16 @@ auto clamp_scroll_offset(Point offset, Size content, Size port) -> Point {
              max(0., min(offset.y, content.height - port.height)) };
 }
 
+auto clamp_scroll_offset(Point offset, Size content, Size port, const ComputedStyle &style) -> Point {
+    auto clamp = [&](Scalar value, Scalar range, Overflow overflow, bool horizontal) -> Scalar {
+        if (!scrollable(overflow) || range <= 0)
+            return 0;
+        return style.overflow_reversed(horizontal) ? min(0., max(value, -range)) : max(0., min(value, range));
+    };
+    return { clamp(offset.x, content.width - port.width, style.overflow_x, true),
+             clamp(offset.y, content.height - port.height, style.overflow_y, false) };
+}
+
 auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> styles, NodeId target,
                               Size viewport, ScrollIntoView options) const -> Vec<ScrollOffset> {
     Vec<ScrollOffset> changes;
@@ -118,9 +140,12 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
                 return (start + end) / 2;
             return (mode == ScrollAlign::Start) != reverse ? start : end;
         };
-        const auto dx = align(options.inline_axis, local.x, local.width, port.width, padding.left, padding.right, margin.left, margin.right, container.direction == Direction::Rtl);
-        const auto dy = align(options.block, local.y, local.height, port.height, padding.top, padding.bottom, margin.top, margin.bottom, false);
-        const auto next = clamp_scroll_offset({ offset.x + dx, offset.y + dy }, content, port);
+        const auto axes = container.writing_direction();
+        const auto dx = align(axes.vertical() ? options.block : options.inline_axis, local.x, local.width, port.width, padding.left, padding.right, margin.left, margin.right, axes.reversed(true));
+        const auto dy = align(axes.vertical() ? options.inline_axis : options.block, local.y, local.height, port.height, padding.top, padding.bottom, margin.top, margin.bottom, axes.reversed(false));
+        const Point proposed { offset.x + dx, offset.y + dy };
+        const auto next = id == document.root() ? clamp_scroll_offset(proposed, content, port)
+                                                : clamp_scroll_offset(proposed, content, port, container);
         if (next.x != offset.x || next.y != offset.y) {
             changes.push({ document.handle(id), next.y, next.x });
             // Use the actual inner scroll distance when aligning the same target in the next port.
@@ -141,8 +166,7 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
             break;
         id = parent;
         const auto &ancestor = styles[usize(id)];
-        if (out_of_flow(position) && !ancestor.has_transform() && !ancestor.backdrop_blur && !ancestor.contained &&
-            (position == BoxPosition::Fixed || ancestor.position == BoxPosition::Static))
+        if (!ancestor.establishes_containing_block(position))
             continue;
         position = ancestor.position;
         if (document.layout_parent(id) == document.root() || !is_scroll_container(id, ancestor))
@@ -260,6 +284,16 @@ auto Layout::padding_origin(NodeId id) const -> Option<Point> {
 auto Layout::Box::geometry() const -> BoxGeometry {
     const auto padding = inset(bounds, { border.y, trailing.x, trailing.y, border.x });
     return { transform.map_rect(padding), { bounds.x, bounds.y }, max(padding.height, scroll_height), scroll_top, content_size, content_offset, { bounds.width, bounds.height }, { padding.width, padding.height }, border, transform.compose({ { padding.x, padding.y } }), max(padding.width, scroll_width), scroll_left };
+}
+
+auto Layout::overflow_clip_bounds(NodeId id) const -> Option<Rect> {
+    if (usize(id) >= bounds_.len() || !bounds_[usize(id)])
+        return None();
+    const auto index = boxes_[bounds_[usize(id)]->first].overflow_clip;
+    if (index == no_node)
+        return None();
+    const auto &shape = rounded_clips_[usize(index)].shape;
+    return Some(shape.mapping.map_rect(shape.bounds));
 }
 
 auto Layout::geometry(NodeId id) const -> Option<BoxGeometry> {

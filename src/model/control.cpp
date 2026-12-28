@@ -7,6 +7,38 @@ using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
+namespace {
+constexpr InputType input_types[] {
+    { .name = "text"_str, .selectable = true },
+    { .name = "search"_str, .selectable = true },
+    { .name = "tel"_str, .selectable = true },
+    { .name = "url"_str, .selectable = true },
+    { .name = "password"_str, .selectable = true },
+    { "email"_str },
+    { "color"_str },
+    { .name = "number"_str, .numeric = InputNumber::Number },
+    { .name = "range"_str, .numeric = InputNumber::Range },
+    { .name = "date"_str, .numeric = InputNumber::Date },
+    { .name = "month"_str, .numeric = InputNumber::Month },
+    { .name = "week"_str, .numeric = InputNumber::Week },
+    { .name = "time"_str, .numeric = InputNumber::Time },
+    { .name = "datetime-local"_str, .numeric = InputNumber::Local },
+    { "checkbox"_str, ControlKind::Checkbox, InputValueMode::DefaultOn },
+    { "radio"_str, ControlKind::Radio, InputValueMode::DefaultOn },
+    { "hidden"_str, ControlKind::Hidden, InputValueMode::Default },
+    { "submit"_str, ControlKind::Button, InputValueMode::Default },
+    { "image"_str, ControlKind::Button, InputValueMode::Default },
+    { "reset"_str, ControlKind::Button, InputValueMode::Default },
+    { "button"_str, ControlKind::Button, InputValueMode::Default },
+    { "file"_str, ControlKind::Text, InputValueMode::Filename },
+};
+} // namespace
+
+auto Document::input_type(NodeId id) const -> const InputType & {
+    const auto *type = control_state(id).input;
+    return type ? *type : input_types[0];
+}
+
 auto Document::control_state(NodeId id) const -> const ControlState & {
     static const ControlState empty;
     if (controls_.is_empty())
@@ -30,10 +62,12 @@ void Document::copy_control_state(NodeId target, const Document &source, NodeId 
         return;
     const auto &from = source.control_state(id);
 #if LITO_FEAT_INTERACTIVE_CONTROLS
-    if (from.value)
+    if (from.dirty_value && from.value)
         set_control_value(target, from.value->as_str());
     if (from.checked)
         set_control_checked(target, *from.checked, from.dirty_checked);
+    if (from.indeterminate)
+        set_control_indeterminate(target, true);
 #else
     if (from.checked)
         edit_control(target).checked = Some(bool(*from.checked));
@@ -59,9 +93,8 @@ auto Document::normalized_lines(ref<str> value, bool multiline) -> String {
     return text;
 }
 
-namespace {
-auto progress_number(ref<str> value, Scalar fallback) -> Scalar {
-    const auto text = value.trim_ascii();
+auto Document::parse_control_number(ref<str> value, bool strict) -> Option<double> {
+    const auto text = strict ? value : value.trim_ascii();
     const auto bytes = text->as_bytes();
     usize cursor {};
     auto take = [&](char c) {
@@ -76,11 +109,13 @@ auto progress_number(ref<str> value, Scalar fallback) -> Scalar {
             ++cursor;
         return cursor != start;
     };
-    take('+');
+    if (!take('-') && !strict)
+        take('+');
     const bool integer = digits();
-    const bool fraction = take('.') && digits();
-    if (!integer && !fraction)
-        return fallback;
+    const bool point = take('.');
+    const bool fraction = point && digits();
+    if ((!integer && !fraction) || (strict && point && !fraction))
+        return None();
     const auto exponent = cursor;
     if (take('e') || take('E')) {
         if (!take('+'))
@@ -88,14 +123,13 @@ auto progress_number(ref<str> value, Scalar fallback) -> Scalar {
         if (!digits())
             cursor = exponent;
     }
+    if (strict && cursor != bytes.len())
+        return None();
     auto number = rstd::from_str<f64>(text[Range<usize> { {}, cursor }]);
-    if (!number)
-        return fallback;
-    const auto result = number.unwrap();
-    return result.is_finite() && result.to_primitive() > 0 ? result.to_primitive() : fallback;
+    if (!number || !number->is_finite())
+        return None();
+    return Some(number->to_primitive());
 }
-
-} // namespace
 
 auto Document::is_option(const Node &node) -> bool {
     return node.is_html() && node.name.as_str() == "option"_str;
@@ -109,19 +143,8 @@ auto Document::control_kind(NodeId id) const -> ControlKind {
         return ControlKind::Text;
     if (target.role == ContentRole::Select)
         return ControlKind::Select;
-    if (target.role == ContentRole::TextInput) {
-        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
-        if (names_equal(type, "checkbox"_str))
-            return ControlKind::Checkbox;
-        if (names_equal(type, "radio"_str))
-            return ControlKind::Radio;
-        if (names_equal(type, "hidden"_str))
-            return ControlKind::Hidden;
-        if (names_equal(type, "button"_str) || names_equal(type, "submit"_str) || names_equal(type, "reset"_str) ||
-            names_equal(type, "image"_str))
-            return ControlKind::Button;
-        return ControlKind::Text;
-    }
+    if (target.role == ContentRole::TextInput)
+        return input_type(id).control;
     return target.is_html() && target.name.as_str() == "button"_str ? ControlKind::Button : ControlKind::None;
 }
 
@@ -166,6 +189,23 @@ auto Document::control_checked(NodeId id) const -> bool {
     return current ? *current : unqualified_attribute(id, "checked"_str).is_some();
 }
 
+auto Document::control_indeterminate(NodeId id) const -> bool {
+#if LITO_FEAT_INTERACTIVE_CONTROLS
+    return control_state(id).indeterminate;
+#else
+    return false;
+#endif
+}
+
+auto Document::matches_indeterminate(NodeId id) const -> bool {
+    if (node(id).role == ContentRole::Progress)
+        return !unqualified_attribute(id, "value"_str);
+    const auto kind = control_kind(id);
+    if (kind == ControlKind::Checkbox)
+        return control_indeterminate(id) && !unqualified_attribute(id, "switch"_str);
+    return kind == ControlKind::Radio && checked_radio(id) == no_node;
+}
+
 void Document::update_text_controls(NodeId id) {
     if (!option_texts_.is_empty()) {
         for (auto p = id; p != no_node; p = node(p).parent)
@@ -188,9 +228,18 @@ void Document::update_text_controls(NodeId id) {
 }
 
 auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
+    return control_kind(id) == ControlKind::Radio ? radio_peers(id) : Vec<NodeId> {};
+}
+
+auto Document::checked_radio(NodeId id) const -> NodeId {
+    for (auto peer : radio_group(id))
+        if (control_checked(peer))
+            return peer;
+    return no_node;
+}
+
+auto Document::radio_peers(NodeId id) const -> Vec<NodeId> {
     Vec<NodeId> result;
-    if (control_kind(id) != ControlKind::Radio)
-        return result;
     const auto name = unqualified_attribute(id, "name"_str).unwrap_or(""_str);
     if (name->is_empty()) {
         result.push(NodeId(id));
@@ -206,16 +255,33 @@ auto Document::radio_group(NodeId id) const -> Vec<NodeId> {
     return result;
 }
 
-void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
+void Document::attribute_changed(NodeId id, ref<str> name) {
+    if (!associated_radios_.is_empty() && names_equal(id, name, "id"_str))
+        refresh_radio_owners(no_node);
     hover_path_.clear();
     if (!slots_.is_empty() && (names_equal(id, name, "slot"_str) ||
                                (slots_.contains_key(id) && names_equal(id, name, "name"_str))))
         slots_dirty_ = true;
     auto &item = nodes_[usize(id)];
+    if (item.subtree_iframes && item.is_iframe() && tree_root(id, true) == root()) {
+        ++iframe_revision_;
+        if (names_equal(id, name, "srcdoc"_str) ||
+            (names_equal(id, name, "src"_str) && !unqualified_attribute(id, "srcdoc"_str))) {
+            for (auto &frame : connected_iframes_)
+                if (frame.element.id == id) {
+                    frame.source_revision = iframe_revision_;
+                    break;
+                }
+        }
+    }
     if (item.role == ContentRole::Progress && (names_equal(id, name, "max"_str) || names_equal(id, name, "value"_str))) {
         if (!item.progress_state)
             item.progress_state = Some(Box<Progress>::make());
         auto &progress = **item.progress_state;
+        const auto progress_number = [](ref<str> text, Scalar fallback) {
+            const auto number = parse_control_number(text, false);
+            return number && *number > 0 ? *number : fallback;
+        };
         if (names_equal(id, name, "max"_str))
             progress.maximum = progress_number(unqualified_attribute(id, "max"_str).unwrap_or(""_str), 1);
         else if (const auto value = unqualified_attribute(id, "value"_str))
@@ -237,6 +303,21 @@ void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
     }
     if (item.role != ContentRole::TextInput)
         return;
+    const auto &previous = input_type(id);
+    if (names_equal(name, "type"_str)) {
+        name = "type"_str;
+        const auto raw = unqualified_attribute(id, name).unwrap_or(""_str);
+        const InputType *next = &input_types[0];
+        for (const auto &type : input_types) {
+            if (ascii::equal(raw, type.name)) {
+                next = &type;
+                break;
+            }
+        }
+        if (next == &previous)
+            return;
+        edit_control(id).input = next;
+    }
 #if LITO_FEAT_INTERACTIVE_CONTROLS
     update_control_input(id, name, previous);
 #endif
@@ -257,10 +338,41 @@ void Document::attribute_changed(NodeId id, ref<str> name, ref<str> previous) {
 void Document::reconcile_radio(NodeId id) {
     if (control_kind(id) != ControlKind::Radio || !control_checked(id))
         return;
+    if (unqualified_attribute(id, "form"_str)) {
+        associated_radios_.retain([&](const RadioOwner &entry) {
+            return entry.radio.id != id;
+        });
+        associated_radios_.push({ handle(id), handle(form_owner(id)) });
+    }
+    uncheck_radio_peers(id);
+}
+
+void Document::uncheck_radio_peers(NodeId id) {
     ++radio_revision_;
     for (auto peer : radio_group(id))
         if (peer != id && control_checked(peer))
             edit_control(peer).checked = Some(false);
+}
+
+void Document::refresh_radio_owners(NodeId changed) {
+    if (changed != no_node && node(changed).children.is_empty() && !unqualified_attribute(changed, "id"_str) &&
+        control_kind(changed) != ControlKind::Radio)
+        return;
+    associated_radios_.retain([&](const RadioOwner &entry) {
+        const auto id = entry.radio.id;
+        return handle(id) == entry.radio && control_kind(id) == ControlKind::Radio && control_checked(id) &&
+               unqualified_attribute(id, "form"_str).is_some();
+    });
+    // The first matching ID can change outside the radio's own subtree.
+    for (auto &entry : associated_radios_) {
+        const auto id = entry.radio.id;
+        const auto owner = handle(form_owner(id));
+        if (owner != entry.owner) {
+            entry.owner = owner;
+            if (control_checked(id))
+                uncheck_radio_peers(id);
+        }
+    }
 }
 
 void Document::options_removed(NodeId parent, NodeId child) {
@@ -290,7 +402,8 @@ void Document::reconcile_inserted(NodeId id) {
         return;
     auto cursor = subtree(id);
     while (auto item = cursor.next()) {
-        if (radio_revision_)
+        if (radio_revision_ && control_kind(*item) == ControlKind::Radio &&
+            (node(tree_root(*item, true)).kind == NodeKind::Document || form_owner(*item) != no_node))
             reconcile_radio(*item);
         if (!selection_changed_ || !is_option(node(*item)))
             continue;
@@ -486,6 +599,8 @@ auto Document::control_value(NodeId id) const -> ref<str> {
 #endif
     if (target.role == ContentRole::TextArea)
         return target.text.as_str();
+    if (target.role == ContentRole::TextInput && input_type(id).mode == InputValueMode::Filename)
+        return ""_str;
     if (auto value = unqualified_attribute(id, "value"_str)) {
         if (target.role == ContentRole::TextInput && names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "url"_str))
             return value->trim_ascii();

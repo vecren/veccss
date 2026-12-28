@@ -28,6 +28,23 @@ auto Document::interaction_parent(NodeId id) const -> NodeId {
     return node(id).top_layer == TopLayerKind::None ? layout_parent(id) : no_node;
 }
 
+auto Document::target_element() const -> NodeId {
+    if (target_.id == no_node || target_ != handle(target_.id) || node(target_.id).document != root())
+        return no_node;
+    return target_.id;
+}
+
+auto Document::set_target_element(NodeId id) -> bool {
+    if (id != no_node && (!contains(id) || node(id).kind != NodeKind::Element || tree_root(id) != root()))
+        return false;
+    // A target can be temporarily detached and inserted into this document again.
+    auto next = handle(id);
+    if (target_ == next)
+        return false;
+    target_ = next;
+    return true;
+}
+
 auto Document::set_hovered_element(NodeId id) -> bool {
     if (hovered_ == id || (id != no_node && (!contains(id) || node(id).kind != NodeKind::Element ||
                                              tree_root(id, true) != root())))

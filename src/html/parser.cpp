@@ -289,7 +289,7 @@ auto special(ref<str> tag) -> bool {
 struct ParserEvents {
     constexpr ParserEvents(HtmlDocument &, Option<Error> &, bool) {}
     constexpr auto recording() const -> bool { return false; }
-    constexpr auto pausing() const -> bool { return false; }
+    constexpr auto incremental() const -> bool { return false; }
     constexpr auto paused() const -> bool { return false; }
     constexpr void pause(NodeId) {}
     constexpr auto take_script() -> NodeId { return no_node; }
@@ -318,6 +318,7 @@ class TreeBuilder {
     };
 
     HtmlDocument &result_;
+    NodeId root_ { result_.tree.root() };
     const HtmlDocument &registry_;
     Option<Error> failure_;
     [[no_unique_address]] ParserEvents events_;
@@ -347,7 +348,7 @@ class TreeBuilder {
     auto parent() const -> NodeId {
         if (!stack_.is_empty())
             return stack_[stack_.len() - usize(1)];
-        return fragment_ ? result_.tree.root() : html_;
+        return fragment_ ? root_ : html_;
     }
     auto current_name() const -> ref<str> {
         return stack_.is_empty() ? (foreign_context() ? ""_str : context_.as_str()) : name(parent());
@@ -448,8 +449,8 @@ class TreeBuilder {
             return;
         auto &tree = result_.tree;
         if (initial_)
-            tree.set_compatibility_mode(tree.root(), CompatibilityMode::Quirks);
-        html_ = append_element(tree.root(), "html"_str);
+            tree.set_compatibility_mode(root_, CompatibilityMode::Quirks);
+        html_ = append_element(root_, "html"_str);
         head_ = append_element(html_, "head"_str);
     }
 
@@ -504,7 +505,7 @@ class TreeBuilder {
 
     void selected_option_changed(NodeId option) {
         auto &tree = result_.tree;
-        if (!events_.pausing() || !tree.has_selected_content() || in_inert_template())
+        if (!events_.incremental() || !tree.has_selected_content() || in_inert_template())
             return;
         const auto owner = tree.option_select(option);
         if (owner != no_node && !tree.attribute(owner, "multiple"_str) && tree.selected_option(owner) == option)
@@ -593,10 +594,10 @@ class TreeBuilder {
                     const auto owner = result_.tree.node(id).parent;
                     if (owner == no_node)
                         return { i > usize() ? stack_[i - usize(1)] : html_ };
-                    return { owner, id, !fragment_ && owner == result_.tree.root() };
+                    return { owner, id, !fragment_ && owner == root_ };
                 }
             }
-            return { result_.tree.root() };
+            return { root_ };
         }
         return { target };
     }
@@ -746,7 +747,7 @@ class TreeBuilder {
                 formatting_.remove(entry);
                 return;
             }
-            const auto common = start == usize() ? result_.tree.root() : stack_[start - usize(1)];
+            const auto common = start == usize() ? root_ : stack_[start - usize(1)];
             const auto block_id = stack_[furthest];
             auto last = block_id;
             auto bookmark = entry;
@@ -830,7 +831,7 @@ class TreeBuilder {
             text_element_ = None();
             if (collect_styles_ && !in_template() && (name(id) == "title"_str || name(id) == "style"_str))
                 metadata_nodes_.insert(usize(id));
-            if (closed && events_.pausing() && !in_inert_template() && name(id) == "script"_str)
+            if (closed && options_.scripting && events_.incremental() && !in_inert_template() && name(id) == "script"_str)
                 events_.pause(id);
         }
     }
@@ -969,7 +970,7 @@ class TreeBuilder {
                             Scope::ListStart));
         if (block(tag) || heading(tag) ||
             among(tag, { "p"_str, "hr"_str, "li"_str, "dd"_str, "dt"_str, "table"_str, "form"_str, "xmp"_str, "plaintext"_str })) {
-            if (tag != "table"_str || result_.tree.compatibility_mode(result_.tree.root()) != CompatibilityMode::Quirks)
+            if (tag != "table"_str || result_.tree.compatibility_mode(root_) != CompatibilityMode::Quirks)
                 close_open("p"_str, Scope::Button);
             if (tag == "hr"_str && is_open("select"_str))
                 implied_end_tags();
@@ -1073,18 +1074,21 @@ class TreeBuilder {
   public:
     TreeBuilder(TreeBuilder &&) = delete;
 #if LITO_FEAT_HTML5
-    explicit TreeBuilder(HtmlDocument &output)
-        : result_(output), registry_(output), events_(output, failure_, true), collect_styles_(true),
-          declarative_shadow_roots_(false), options_ { .scripting = true, .skip_bom = false }, fragment_(false) {
-        result_.title.clear();
-        result_.refresh_style_sheets();
-        result_.tree.set_compatibility_mode(result_.tree.root(), CompatibilityMode::NoQuirks);
+    TreeBuilder(HtmlDocument &output, NodeId inert)
+        : result_(output), root_(inert == no_node ? output.tree.root() : inert), registry_(output),
+          events_(output, failure_, true), collect_styles_(inert == no_node),
+          declarative_shadow_roots_(false), options_ { .scripting = inert == no_node, .skip_bom = false }, fragment_(false) {
+        if (inert == no_node) {
+            result_.title.clear();
+            result_.refresh_style_sheets();
+        }
+        result_.tree.set_compatibility_mode(root_, CompatibilityMode::NoQuirks);
     }
 #endif
 
     TreeBuilder(HtmlDocument &output, Option<ref<str>> context, ParseOptions options, ref<str> encoding,
-                bool collect_styles, bool pause_scripts, const HtmlDocument *registry = nullptr)
-        : result_(output), registry_(registry ? *registry : output), events_(output, failure_, pause_scripts), collect_styles_(collect_styles),
+                bool collect_styles, bool incremental, const HtmlDocument *registry = nullptr)
+        : result_(output), registry_(registry ? *registry : output), events_(output, failure_, incremental), collect_styles_(collect_styles),
           declarative_shadow_roots_(options.declarative_shadow_roots.unwrap_or(!context)), options_(options),
           fragment_(context && (options.context_namespace != Namespace::Html || !ascii::equal(*context, "html"_str))),
           context_(options.context_namespace == Namespace::Html ? ascii::lowercase(context.unwrap_or(""_str)) : String::make(context.unwrap_or(""_str))),
@@ -1097,11 +1101,11 @@ class TreeBuilder {
             else
                 result_.sheets.push(rstd::move(defaults).unwrap());
         }
-        result_.tree.set_compatibility_mode(result_.tree.root(), context ? options.context_mode : CompatibilityMode::Quirks);
+        result_.tree.set_compatibility_mode(root_, context ? options.context_mode : CompatibilityMode::Quirks);
         if (context)
             boundary_ = Boundary::Inside;
         if (!fragment_) {
-            html_ = context ? result_.tree.root() : result_.tree.append_element(result_.tree.root(), "html"_str);
+            html_ = context ? root_ : result_.tree.append_element(root_, "html"_str);
             head_ = result_.tree.append_element(html_, "head"_str);
         }
         if (!foreign_context() && context_.as_str() == "template"_str)
@@ -1131,7 +1135,7 @@ class TreeBuilder {
                             : tree.create_processing_instruction(token.target.as_str(), token.value.as_str());
         switch (boundary_) {
         case Boundary::BeforeHtml:
-            return place(id, { tree.root(), html_ });
+            return place(id, { root_, html_ });
         case Boundary::BeforeHead:
             return place(id, { html_, head_ });
         case Boundary::Inside:
@@ -1139,7 +1143,7 @@ class TreeBuilder {
         case Boundary::AfterBody:
             return place(id, { html_ });
         case Boundary::AfterHtml:
-            return place(id, { tree.root() });
+            return place(id, { root_ });
         }
     }
 
@@ -1149,9 +1153,9 @@ class TreeBuilder {
             return;
         initial_ = false;
         auto &tree = result_.tree;
-        tree.set_compatibility_mode(tree.root(), doctype_mode(token));
-        auto node = tree.create_document_type(tree.root(), token.value.as_str(), token.public_id.as_str(), token.system_id.as_str());
-        place(node, { tree.root(), html_ });
+        tree.set_compatibility_mode(root_, doctype_mode(token));
+        auto node = tree.create_document_type(root_, token.value.as_str(), token.public_id.as_str(), token.system_id.as_str());
+        place(node, { root_, html_ });
     }
 
     auto open(const Token &tag) -> TextMode {
@@ -1219,7 +1223,7 @@ class TreeBuilder {
         update_element(result_.tree, id);
         if (tag_name == "option"_str)
             selected_option_changed(id);
-        else if (events_.pausing() && tag_name == "selectedcontent"_str && !in_inert_template()) {
+        else if (events_.incremental() && tag_name == "selectedcontent"_str && !in_inert_template()) {
             const auto owner = result_.tree.selected_content_select(id);
             if (owner != no_node && !result_.tree.attribute(owner, "multiple"_str))
                 refresh_selection(owner, SelectionUpdate::Force);
@@ -1435,13 +1439,13 @@ class TreeBuilder {
                     if (tree.option_select(open) != no_node)
                         pending = open;
             }
-            refresh_selection(tree.root(), SelectionUpdate::Changed, pending);
+            refresh_selection(root_, SelectionUpdate::Changed, pending);
             if (failure_)
                 return Err(failure());
         }
         // Foster parenting may have changed the relative order of these sheets.
         if (!metadata_nodes_.is_empty()) {
-            auto walk = tree.subtree(tree.root());
+            auto walk = tree.subtree(root_);
             while (auto id = walk.next()) {
                 if (!metadata_nodes_.contains(usize(*id)))
                     continue;
@@ -1513,6 +1517,90 @@ auto parse_html(ref<str> input, Option<ref<str>> context, ParseOptions options, 
 namespace veccss::html {
 using namespace detail;
 
+static auto meta_charset(ref<str> content) -> Option<ref<str>> {
+    auto remaining = content;
+    while (auto fields = remaining->split_once("charset"_str)) {
+        remaining = fields->get<1>().trim_ascii();
+        if (!remaining->starts_with("="_str))
+            continue;
+        auto value = cut(remaining, usize(1), size(remaining)).trim_ascii();
+        const auto quote = byte(value, {});
+        if (quote == '"' || quote == 39) {
+            for (usize i(1); i < size(value); ++i)
+                if (byte(value, i) == quote)
+                    return Some(cut(value, usize(1), i));
+            return None();
+        }
+        usize end {};
+        while (end != size(value) && !ascii::space(byte(value, end)) && byte(value, end) != ';')
+            ++end;
+        return Some(cut(value, usize(), end));
+    }
+    return None();
+}
+
+static auto declared_encoding(const Token &token, ref<EncodingDeclaration> accept) -> bool {
+    bool pragma = false;
+    Option<ref<str>> label, content;
+    for (const auto &attr : token.attributes) {
+        const auto name = attr.name.as_str(), value = attr.value.as_str();
+        if (name == "charset"_str)
+            label = Some(attr.value.as_str());
+        else if (name == "content"_str)
+            content = Some(attr.value.as_str());
+        else if (name == "http-equiv"_str)
+            pragma = ascii::equal(value, "content-type"_str);
+    }
+    if (label) {
+        return (*accept)(*label);
+    } else if (pragma && content) {
+        auto lower = ascii::lowercase(*content);
+        if (auto name = meta_charset(lower.as_str()); name && (*accept)(*name))
+            return true;
+    }
+    return false;
+}
+
+void prescan_encoding(slice<u8> bytes, ref<EncodingDeclaration> accept) {
+    constexpr usize minimum { 1024 };
+    Tokenizer::Context context;
+    usize offset {}, window = minimum;
+    bool head = true;
+    while (offset < bytes.len() && (head || offset < minimum)) {
+        const auto count = rstd::cmp::min(window, bytes.len() - offset);
+        auto input = String::with_capacity(count);
+        // Keep byte offsets exact while tokenizing the ASCII-compatible markup.
+        for (auto c : bytes[Range<usize> { offset, offset + count }])
+            input.push(char32_t(c < u8(128) ? c.to_primitive() : 0x7f));
+        Tokenizer tokenizer(input.as_str(), rstd::move(context), offset + count == bytes.len());
+        while (head || offset + tokenizer.position() < minimum) {
+            auto token = tokenizer.next(ForeignMode::Html);
+            if (!token || token->kind == TokenKind::Eof)
+                return;
+            if (token->kind == TokenKind::Boundary)
+                break;
+            const bool start = token->kind == TokenKind::StartTag;
+            if (!start && token->kind != TokenKind::EndTag)
+                continue;
+            const auto tag = token->value.as_str();
+            if (start) {
+                if (tag == "meta"_str && declared_encoding(*token, accept))
+                    return;
+                if (auto mode = text_mode(tag, true); mode != TextMode::Data)
+                    tokenizer.enter_text(mode, tag);
+            }
+            if (tag != "script"_str && tag != "noscript"_str && tag != "style"_str &&
+                tag != "link"_str && tag != "meta"_str && tag != "object"_str &&
+                tag != "title"_str && tag != "base"_str &&
+                (!start || (tag != "html"_str && tag != "head"_str)))
+                head = false;
+        }
+        offset += tokenizer.position();
+        window = rstd::cmp::max(minimum, (count - tokenizer.position()) * usize(2));
+        context = tokenizer.release();
+    }
+}
+
 struct DocumentParser::State {
     TreeBuilder builder;
     String input, pending;
@@ -1520,19 +1608,46 @@ struct DocumentParser::State {
     usize offset, total, consumed {}, copied {}, scripts {};
     NodeId blocked { no_node };
     bool paused {}, done {}, stream_open {};
+    ScriptPosition cursor, opening;
+    NodeId last_script { no_node };
+    bool carriage_return {};
 
-    explicit State(HtmlDocument &document)
-        : builder(document), offset {}, total {}, paused(true), stream_open(true) {}
+    State(HtmlDocument &document, NodeId inert)
+        : builder(document, inert), offset {}, total {}, paused(true), stream_open(true) {}
 
     State(HtmlDocument &document, String source, ParseOptions options)
-        : builder(document, None(), options, ""_str, true, options.scripting), input(rstd::move(source)),
+        : builder(document, None(), options, ""_str, true, true), input(rstd::move(source)),
           offset(Tokenizer(input.as_str(), options.skip_bom).position()), total(input.len()) {}
+
+    void advance_position(ref<str> text) {
+        for (auto ch : text.chars()) {
+            const auto cp = ch.to_primitive();
+            if (cp == '\r' || cp == '\n') {
+                if (cp != '\n' || !carriage_return)
+                    ++cursor.line;
+                cursor.column = 1;
+            } else {
+                cursor.column += cp > 0xffff ? 2 : 1;
+            }
+            carriage_return = cp == '\r';
+        }
+    }
 
     auto next(ref<str> source, bool final) -> Result<NodeId, Error> {
         Tokenizer tokenizer(source, rstd::move(context), final);
         auto result = pump(builder, tokenizer);
         context = tokenizer.release();
         consumed = tokenizer.position();
+        if (result) {
+            usize start {};
+            if (auto position = tokenizer.script_start()) {
+                advance_position(cut(source, {}, *position));
+                opening = cursor;
+                start = *position;
+            }
+            advance_position(cut(source, start, consumed));
+            last_script = *result;
+        }
         if (result && *result != no_node && ++scripts > usize(1024))
             return Err(Error::Limit);
         return result;
@@ -1561,7 +1676,9 @@ struct DocumentParser::State {
 DocumentParser::DocumentParser(HtmlDocument &document, String input, ParseOptions options)
     : state_(Box<State>::make(document, rstd::move(input), options)) {}
 DocumentParser::DocumentParser(HtmlDocument &document)
-    : state_(Box<State>::make(document)) {}
+    : state_(Box<State>::make(document, no_node)) {}
+DocumentParser::DocumentParser(HtmlDocument &document, InertDocument target)
+    : state_(Box<State>::make(document, target.root)) {}
 DocumentParser::~DocumentParser() = default;
 
 auto DocumentParser::stream_open() const -> bool { return state_->stream_open; }
@@ -1575,6 +1692,12 @@ auto DocumentParser::take_changes() -> Vec<ParserChange> { return state_->builde
 auto DocumentParser::take_mutations() -> Vec<ParserMutation> { return state_->builder.events().take_mutations(); }
 auto DocumentParser::take_merged_attributes() -> Vec<MergedAttributes> {
     return state_->builder.events().take_merged_attributes();
+}
+
+auto DocumentParser::script_position(NodeId script) const -> Option<ScriptPosition> {
+    if (script == no_node || script != state_->last_script)
+        return None();
+    return Some(ScriptPosition(state_->opening));
 }
 
 auto DocumentParser::advance() -> Result<NodeId, Error> {

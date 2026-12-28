@@ -237,6 +237,10 @@ Tokenizer::Tokenizer(ref<str> input, Context state, bool final)
 #endif
 
 void Tokenizer::enter_text(TextMode mode, ref<str> end_tag) {
+#if LITO_FEAT_HTML5
+    if (end_tag == "script"_str)
+        script_start_ = Some(cursor_.position());
+#endif
     mode_ = mode;
     end_tag_ = mode == TextMode::PlainText ? String {} : String::make(end_tag);
 }

@@ -38,6 +38,7 @@ class Tokenizer {
     String end_tag_;
 #if LITO_FEAT_HTML5
     bool final_ { true };
+    Option<usize> script_start_;
 #else
     static constexpr bool final_ = true;
 #endif
@@ -63,6 +64,7 @@ class Tokenizer {
     Tokenizer(ref<str> input, Context state, bool final);
     auto release() -> Context { return { mode_, rstd::move(end_tag_) }; }
     auto position() const -> usize { return cursor_.position(); }
+    auto script_start() const -> Option<usize> { return script_start_; }
 #endif
     void enter_text(TextMode mode, ref<str> end_tag = ""_str);
     auto next(ForeignMode mode) -> Result<Token, Error>;

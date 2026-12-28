@@ -13,6 +13,8 @@ export namespace veccss::html {
 #if LITO_FEAT_HTML5
 using ImageTypeSupport = bool (*)(ref<str>);
 auto is_custom_element_name(ref<str> name) -> bool;
+using EncodingDeclaration = dyn<rstd::Fn<bool(ref<str>)>>;
+void prescan_encoding(slice<u8> bytes, ref<EncodingDeclaration> accept);
 
 struct ViewportStyle {
     NodeId background { no_node };
@@ -151,6 +153,9 @@ struct MergedAttributes {
     NodeHandle target;
     usize first;
 };
+struct ScriptPosition {
+    unsigned line { 1 }, column { 1 };
+};
 
 // The document must outlive the parser. A pause exposes a closed script.
 // An inserted script may write again. Returning false queues it for the next advance.
@@ -162,11 +167,16 @@ class DocumentParser {
     DocumentParser(HtmlDocument &document, String input, ParseOptions options = {});
     // A script-created stream starts writable on a document whose children have been removed.
     explicit DocumentParser(HtmlDocument &document);
+    struct InertDocument {
+        NodeId root;
+    };
+    DocumentParser(HtmlDocument &document, InertDocument target);
     ~DocumentParser();
     auto stream_open() const -> bool;
     void close_stream();
     auto blocked() const -> bool;
     auto advance() -> Result<NodeId, Error>;
+    auto script_position(NodeId script) const -> Option<ScriptPosition>;
     void observe(NodeId target, ParserObservation direct, ParserObservation subtree);
     auto take_mutations() -> Vec<ParserMutation>;
     // Tree changes since the previous publication, independent of MutationObserver registrations.

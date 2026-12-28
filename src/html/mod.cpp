@@ -150,7 +150,9 @@ auto copy_subtree(Document &target, const Document &source, NodeId root, bool de
             target.set_attribute_ns(result, attr.namespace_uri(), attr.name.as_str(), attr.value.as_str());
         if (source.node(id).pending_script)
             target.set_pending_script(result, true);
-        target.copy_control_state(result, source, id);
+        // Radio checkedness in a temporary parse tree belongs to that tree's form owners.
+        if (kind != CopyKind::Parsed)
+            target.copy_control_state(result, source, id);
         update_element(target, result);
         return result;
     };

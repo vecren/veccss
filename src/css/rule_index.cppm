@@ -24,6 +24,14 @@ class RuleIndex {
     using IndexMap = rstd::collections::HashMap<String, Bucket>;
     IndexMap tags, classes, ids;
     Bucket universal;
+#if LITO_FEAT_INCREMENTAL_STYLE
+    struct Keyframes {
+        const rstd::sync::Arc<AnimationRule> *rule;
+        NodeHandle scope;
+        unsigned origin;
+    };
+    rstd::collections::HashMap<String, Vec<Keyframes>> keyframes;
+#endif
 
     static auto token_bits(const IndexMap &map, ref<str> token) -> rstd::uint64_t;
     void index(Candidate candidate);
@@ -31,6 +39,9 @@ class RuleIndex {
   public:
     using Observe = dyn<rstd::Fn<void(const Selector &)>>;
     void rebuild(slice<StyleSheet> sheets, Option<Scalar> width, Option<ref<Observe>> observe);
+#if LITO_FEAT_INCREMENTAL_STYLE
+    auto animation_rule(const Document &document, NodeId shadow, const String &name) const -> const rstd::sync::Arc<AnimationRule> *;
+#endif
     void match(const Document &document, NodeId id, NodeId shadow, rstd::uint64_t &ancestry,
                Cascade &cascade, RelativeMatches &relative) const;
 };

@@ -64,13 +64,38 @@ void RuleIndex::rebuild(slice<StyleSheet> sheets, Option<Scalar> width, Option<r
     classes.clear();
     ids.clear();
     universal.clear();
+#if LITO_FEAT_INCREMENTAL_STYLE
+    keyframes.clear();
+#endif
     usize order {};
     for (const auto &sheet : sheets) {
         if (!sheet.applies())
             continue;
         const auto origin = sheet.state_->contents->origin == StyleOrigin::Author ? 2u : 0u;
         sheet.state_->for_each_rule([&](const Rule &rule, const SelectorList &prelude) {
-            if (!rule.query.matches(width) || rule.declarations.is_empty())
+            if (!rule.query.matches(width))
+                return;
+#if LITO_FEAT_INCREMENTAL_STYLE
+            if (rule.keyframes) {
+                const auto &key = (**rule.keyframes).name;
+                Keyframes entry { &*rule.keyframes, sheet.scope(), origin };
+                if (auto bucket = keyframes.get_mut(key)) {
+                    for (auto &old : **bucket)
+                        if (old.scope == entry.scope) {
+                            if (old.origin <= origin)
+                                old = entry;
+                            return;
+                        }
+                    (*bucket)->push(rstd::move(entry));
+                } else {
+                    Vec<Keyframes> entries;
+                    entries.push(rstd::move(entry));
+                    keyframes.insert(key.clone(), rstd::move(entries));
+                }
+                return;
+            }
+#endif
+            if (rule.declarations.is_empty())
                 return;
             for (const auto &selector : prelude.selectors) {
                 if (observe)
@@ -81,6 +106,16 @@ void RuleIndex::rebuild(slice<StyleSheet> sheets, Option<Scalar> width, Option<r
         });
     }
 }
+
+#if LITO_FEAT_INCREMENTAL_STYLE
+auto RuleIndex::animation_rule(const Document &document, NodeId shadow, const String &name) const -> const rstd::sync::Arc<AnimationRule> * {
+    if (auto bucket = keyframes.get(name))
+        for (const auto &entry : **bucket)
+            if (entry.scope.id == shadow && (shadow == no_node || document.handle(shadow) == entry.scope))
+                return entry.rule;
+    return nullptr;
+}
+#endif
 
 void RuleIndex::match(const Document &document, NodeId id, NodeId shadow, rstd::uint64_t &ancestry,
                       Cascade &cascade, RelativeMatches &relative) const {

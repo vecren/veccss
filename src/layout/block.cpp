@@ -102,7 +102,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const auto horizontal = border.horizontal() + padding.horizontal();
     const auto vertical = border.vertical() + padding.vertical();
     const bool force_width = placement.outer_width.is_some();
-    const auto available = max(0.0, placement.outer_width.unwrap_or(width) - margin.horizontal() - horizontal);
+    const auto space_for_content = placement.outer_width.unwrap_or(width) - margin.horizontal() - horizontal;
+    const auto available = max(0.0, space_for_content);
     auto content_width = force_width ? available : content_size(format.width, width, format.font_size, horizontal, format.border_box, available);
     const bool image = node.has_image();
     const bool frame = node.role == ContentRole::Frame;
@@ -156,10 +157,10 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     content_width = horizontal_limits.clamp(content_width);
     if (format.is_table())
         content_width = table_data.assign_columns(max(content_width, table_data.minimum(horizontal)));
-    const bool isolated = result_.is_scroll_container(id, format) ||
+    const bool isolated = result_.is_scroll_container(id, format) || format.layout_containment() ||
                           format.display == Display::TableCell || format.atomic_inline() || node.parent == document_.root();
     const bool avoid_floats = isolated || format.is_flex() || format.is_grid() || format.is_table() || node.is_replaced();
-    Scalar alignment_width = available;
+    Scalar alignment_width = space_for_content;
     const auto border_y = origin.y + margin.top;
     auto block_y = border_y;
     while (placement.floats && avoid_floats) {
@@ -190,15 +191,20 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         return Err(Error::Limit);
     const bool auto_left = format.margin.left.unit == LengthUnit::Auto;
     const bool auto_right = format.margin.right.unit == LengthUnit::Auto;
-    if (auto_left && !placement.external_margins)
-        margin.left += max(0.0, alignment_width - content_width) / (auto_right ? 2 : 1);
+    if (!placement.external_margins) {
+        const auto free = alignment_width - content_width;
+        if (placement.reverse_x && (!auto_right || free < 0))
+            margin.left += free;
+        else if (auto_left)
+            margin.left += max(0.0, free) / (auto_right ? 2 : 1);
+    }
     const auto box_width = content_width + horizontal;
     const auto relative = relative_offset(format, width, placement.containing_height);
     origin.x += relative.x;
     origin.y += relative.y + clearance;
     const auto x = origin.x + margin.left;
     auto y = origin.y + margin.top;
-    const Point content { x + border.left + padding.left, y + border.top + padding.top };
+    Point content { x + border.left + padding.left, y + border.top + padding.top };
     const auto start = mark();
     const auto box = result_.boxes_.len();
     result_.boxes_.push({ id, {}, { border.left, border.top }, { border.right, border.bottom } });
@@ -236,8 +242,15 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
                 last_baseline = Some(*definite_height + padding.bottom + border.bottom);
             return control(id, content, content_width, *definite_height, control_size);
         }
-        if (format.is_table())
+        if (format.is_table()) {
+            if (!table_data.captions.is_empty()) {
+                auto captions = table_captions(table_data, { x, y }, box_width, link, depth);
+                if (!captions)
+                    return Err(captions.unwrap_err());
+                content.y += table_data.caption_top;
+            }
             return table(id, content, content_width, definite_height, link, depth, table_data);
+        }
         if (format.is_flex())
             return flex(id, content, content_width, definite_height, vertical_limits, link, depth);
         if (format.is_grid())
@@ -271,7 +284,8 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         (ratio_height && format.min_height.unit == LengthUnit::Auto && !scrollable(format.overflow_y)))
         content_height = max(content_height, natural_height);
     const bool center_button = button && !format.is_flex() && !format.is_grid() && !format.is_table();
-    const BlockFlow flow { contents, mark(), natural_height, center_button };
+    const auto grid_begin = table_data.captions.is_empty() ? contents : table_data.grid_begin;
+    const BlockFlow flow { grid_begin, mark(), natural_height, center_button };
     if ((image || frame) && !definite_height)
         content_height = image_size.automatic_height(content_width, content_height);
     content_height = vertical_limits.clamp(content_height);
@@ -279,7 +293,10 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         content_height = max(content_height, natural_height);
     if (!valid_extent(content_height))
         return Err(Error::Limit);
-    const auto height = content_height + padding.vertical() + border.vertical() + table_data.caption_height;
+    const auto grid_height = content_height + padding.vertical() + border.vertical();
+    if (!table_data.captions.is_empty())
+        translate(table_data.bottom_begin, grid_begin, { 0, grid_height });
+    const auto height = grid_height + table_data.caption_top + table_data.caption_bottom;
     auto &outer = result_.boxes_[box];
     if (first_baseline)
         outer.first_baseline = Some(border.top + padding.top + *first_baseline);
@@ -293,11 +310,11 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (format.is_table()) {
         // DOM geometry describes the borderless wrapper, including the caption.
         outer.border = outer.trailing = {};
-        outer.content_offset = { padding.left + border.left, padding.top + border.top + table_data.caption_height };
+        outer.content_offset = { padding.left + border.left, padding.top + border.top + table_data.caption_top };
     }
     if (image) {
         const Rect bounds { content.x, content.y, content_width, content_height };
-        draw_image(id, format, bounds, image_size.natural, inner_radius(outer.bounds, bounds, corner_radius(outer.bounds, format)));
+        draw_image(outer, bounds, image_size.natural);
         if (link.id != no_node && !place_link(link_index(link.id), link.target, bounds))
             return Err(Error::Limit);
     }
@@ -306,14 +323,13 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         const Rect bounds { content.x, content.y, content_width, content_height };
         draw_frame(id, format, bounds, inner_radius(outer.bounds, bounds, corner_radius(outer.bounds, format)));
     }
-    auto decorated = outer.bounds;
-    decorated.y += table_data.caption_height;
-    decorated.height -= table_data.caption_height;
+    const Rect decorated { x, y + table_data.caption_top, box_width, grid_height };
     if (canvas_background_ && node.parent == document_.root())
         canvas_origin_ = Some(BackgroundBoxes { decorated, border, padding });
     update_decoration(first_draw, decorated, border, padding, format, outer.shared_borders);
-    const bool contains_fixed = format.has_transform() || (format.backdrop_blur && node.parent != document_.root());
-    if ((format.position != BoxPosition::Static || contains_fixed) && positioned_.len() > first_absolute) {
+    const bool root = node.parent == document_.root();
+    const bool contains_fixed = format.establishes_containing_block(BoxPosition::Fixed, root);
+    if (positioned_.len() > first_absolute && format.establishes_containing_block(BoxPosition::Absolute, root)) {
         auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), contains_fixed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
         if (!placed)
             return Err(placed.unwrap_err());
@@ -598,12 +614,7 @@ auto DocumentLayout::place_positioned(usize first, Rect bounds, ContainingBlock 
             if (!valid_extent(extent.width) || !valid_extent(extent.height))
                 return Err(Error::Limit);
             const auto box = inset({ 0, 0, extent.width, extent.height }, margin);
-            paint_generated(format, box, containing.width);
-            foreground(start);
-            auto &group = contexts_[*child.paint_group];
-            contexts_[current_context_].children.push(usize(*child.paint_group));
-            group.begin = start;
-            group.contents = group.end = mark();
+            paint_generated(format, box, containing.width, child.paint_group);
         } else {
             auto placed = block(child.id, {}, containing.width, child.link, child.depth, 1, placement);
             if (!placed)

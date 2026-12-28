@@ -14,6 +14,7 @@ enum class Property {
     Clear,
     BoxSizing,
     BorderCollapse,
+    CaptionSide,
     TableLayout,
     BorderSpacing,
     Position,
@@ -30,6 +31,7 @@ enum class Property {
     ZIndex,
     OverflowX,
     OverflowY,
+    OverflowClipMargin,
     TextOverflow,
     LineClamp,
     WebkitLineClamp,
@@ -43,8 +45,20 @@ enum class Property {
     TransitionProperty,
     TransitionDuration,
     TransitionDelay,
+    TransitionBehavior,
     TransitionTimingFunction,
+    AnimationName,
+    AnimationDuration,
+    AnimationDelay,
+    AnimationIterationCount,
+    AnimationDirection,
+    AnimationFillMode,
+    AnimationPlayState,
+    AnimationTimeline,
+    AnimationRangeStart,
+    AnimationRangeEnd,
     AnimationTimingFunction,
+    AnimationComposition,
     FlexDirection,
     FlexWrap,
     FlexGrow,
@@ -83,6 +97,7 @@ enum class Property {
     BoxShadow,
     TextShadow,
     BackdropFilter,
+    Filter,
     Width,
     Height,
     MaxWidth,
@@ -92,6 +107,7 @@ enum class Property {
     ObjectPosition,
     ImageRendering,
     Contain,
+    WillChange,
     OutlineStyle,
     BackgroundOrigin,
     BackgroundClip,
@@ -153,6 +169,8 @@ enum class Property {
     MinBlockSize,
     MaxInlineSize,
     MaxBlockSize,
+    OverflowInline,
+    OverflowBlock,
     MarginInlineStart,
     MarginInlineEnd,
     MarginBlockStart,
@@ -181,6 +199,8 @@ constexpr unsigned property_count = static_cast<unsigned>(P::Count);
 
 auto physical_property(Property property, WritingMode mode, Direction direction) -> Property;
 auto property_name(Property property) -> ref<str>;
+auto clip_margin_text(BackgroundOrigin box, ref<str> offset) -> String;
+auto containment_text(Containment value, bool compress) -> String;
 auto inherited(Property property) -> bool;
 
 enum class Wrap { None,
@@ -203,6 +223,7 @@ auto lookup(ref<str> text, slice<Keyword<T>> table) -> Option<T> {
 extern const slice<Keyword<Property>> properties;
 extern const slice<Keyword<Display>> displays;
 extern const slice<Keyword<bool>> border_collapse;
+extern const slice<Keyword<bool>> caption_side;
 extern const slice<Keyword<bool>> table_layout;
 extern const slice<Keyword<bool>> box_sizing;
 extern const slice<Keyword<BoxPosition>> positions;
@@ -238,6 +259,14 @@ extern const slice<Keyword<Scalar>> physical_units;
 auto grid_edge_text(int number, Index span, const GridLineName &name) -> String;
 auto grid_placement(ref<str> name) -> bool;
 void serialize_quoted(String &result, ref<str> value);
+auto animation_member(Property property) -> AnimationList AnimationStyle::*;
+auto animation_value(Property property, const AnimationList &list, bool specified = false, bool preserve_auto = false) -> String;
+auto animation_range(const AnimationList &start, const AnimationList &end) -> String;
+auto attachment_value(Property property, const AnimationSettings &) -> String;
+auto animation_shorthand(const AnimationStyle &style, const EasingList &curves, bool specified) -> String;
+auto transition_member(Property property) -> TransitionList TransitionLists::*;
+auto transition_value(Property property, const TransitionList &list, bool specified = false) -> String;
+auto transition_shorthand(const Transition &value, const TransitionLists &lists, bool specified) -> String;
 void serialize_features(String &result, slice<FontFeature> features);
 void serialize_variations(String &result, slice<FontVariation> variations);
 

@@ -10,7 +10,7 @@ using namespace rstd::prelude;
 
 namespace veccss::html::detail {
 void ParserEvents::changed(NodeId target, bool children) {
-    if (!pause_scripts_)
+    if (!incremental_)
         return;
     if (!changes_.is_empty()) {
         const auto &previous = changes_[changes_.len() - usize(1)];
@@ -93,7 +93,7 @@ void ParserEvents::remove_children(NodeId target, bool inert) {
 }
 
 void ParserEvents::merge(NodeId id, usize first) {
-    if (!pause_scripts_ || result_.tree.node(id).attributes.len() <= first)
+    if (!incremental_ || result_.tree.node(id).attributes.len() <= first)
         return;
     const auto target = result_.tree.handle(id);
     for (const auto &change : merged_attributes_)
@@ -105,7 +105,7 @@ void ParserEvents::merge(NodeId id, usize first) {
 
 // Reconstruction and the three-identical-elements rule use the token before script mutations.
 void ParserEvents::remember_format(NodeId id, const Node &node) {
-    if (!pause_scripts_)
+    if (!incremental_)
         return;
     Node token;
     token.name = node.name.clone();

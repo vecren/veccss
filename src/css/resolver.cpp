@@ -13,6 +13,9 @@ import :css.property;
 import :css.values;
 import :css.declaration;
 import :css.cascade;
+#if LITO_FEAT_INCREMENTAL_STYLE
+import :css.effects;
+#endif
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -71,7 +74,7 @@ auto StyleResolver::variable(NodeId id, ref<str> name) const -> Option<ref<str>>
 struct StyleResolver::Substitution {
     const StyleResolver &styles;
     NodeId parent;
-    const Winners &cascade;
+    slice<Winner> variables;
     Vec<Variable> &locals;
     Vec<usize> active;
 
@@ -88,7 +91,7 @@ struct StyleResolver::Substitution {
         if (entry.state == Variable::Cyclic)
             return None();
         if (entry.state == Variable::Pending) {
-            const auto &declaration = *cascade.variables[index].declaration;
+            const auto &declaration = *variables[index].declaration;
             entry.state = Variable::Visiting;
             active.push(usize(index));
             if (declaration.resolved == Resolution::Specified)
@@ -151,14 +154,29 @@ struct StyleResolver::Substitution {
         result.push_str(cursor.view(start, cursor.position()));
         return Some(rstd::move(result));
     }
+
+    auto declarations(const Declaration &source) -> Vec<Declaration> {
+        Vec<Declaration> parsed;
+        if (auto value = expand(source.value.as_str()))
+            assign_fixed(parsed, source.name.as_str(), trim(value->as_str()), source.important);
+        return parsed;
+    }
 };
+
+#if LITO_FEAT_INCREMENTAL_STYLE
+auto StyleResolver::substitute(NodeId id, const Declaration &source) const -> Vec<Declaration> {
+    Vec<Variable> locals;
+    Substitution substitution { *this, id, {}, locals };
+    return substitution.declarations(source);
+}
+#endif
 
 auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &metadata,
                             const ComputedStyle &parent, const LineHeight &parent_flags, NodeId variable_parent,
                             Vec<Variable> &variables, const Computation &context, bool root) -> Option<String> {
     const LineHeight default_flags;
     variables.clear();
-    Substitution substitution { *this, variable_parent, cascade, variables };
+    Substitution substitution { *this, variable_parent, cascade.variables.as_slice(), variables };
     for (const auto &winner : cascade.variables)
         variables.push({ winner.declaration->name.clone() });
     for (usize i {}; i < variables.len(); ++i)
@@ -174,10 +192,7 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
         }
         if (source->name.is_empty())
             continue;
-        auto value = substitution.expand(source->value.as_str());
-        Vec<Declaration> parsed;
-        if (value)
-            assign_fixed(parsed, source->name.as_str(), trim(value->as_str()), source->important);
+        auto parsed = substitution.declarations(*source);
         // Resolve a shorthand once, leaving independently overridden longhands untouched.
         for (auto &entry : parsed) {
             auto &slot = cascade.element[unsigned(entry.property)];
@@ -236,12 +251,15 @@ auto StyleResolver::compute(Winners &cascade, ComputedStyle &style, LineHeight &
             apply(property);
     }
     if (scrollable(style.overflow_x) || scrollable(style.overflow_y)) {
-        const auto compute = [](Overflow value) {
-            return value == Overflow::Visible ? Overflow::Auto : value == Overflow::Clip ? Overflow::Hidden
-                                                                                         : value;
-        };
-        style.overflow_x = compute(style.overflow_x);
-        style.overflow_y = compute(style.overflow_y);
+        if (style.is_table()) {
+            if (style.overflow_x != Overflow::Hidden || style.overflow_y != Overflow::Hidden)
+                style.overflow_x = style.overflow_y = Overflow::Visible;
+        } else {
+            if (style.overflow_x == Overflow::Visible)
+                style.overflow_x = Overflow::Auto;
+            if (style.overflow_y == Overflow::Visible)
+                style.overflow_y = Overflow::Auto;
+        }
     }
     style.border_color = style.color;
     const auto first_color = style.border_color_at(0);
@@ -368,6 +386,15 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
     }
 
     auto &style = styles[usize(id)];
+#if LITO_FEAT_INCREMENTAL_STYLE
+    if (pass.track_transitions && (style.transition.enabled() ||
+                                   cascade.element[unsigned(P::TransitionDuration)].declaration || cascade.element[unsigned(P::TransitionDelay)].declaration))
+        pass.previous = Some(rstd::move(style));
+    else
+        pass.previous = None();
+    if (pass.effects && node.kind == NodeKind::Element)
+        pass.effects->apply_variables(id, cascade);
+#endif
     info.variable_parent = parent_id != no_node && metadata_[usize(parent_id)].variables.is_empty()
                                ? metadata_[usize(parent_id)].variable_parent
                                : parent_id;
@@ -376,6 +403,15 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
     const bool root = !has_root && node.kind == NodeKind::Element && node.parent == document.root();
     Computation context { viewport, parent_id == no_node ? viewport : metadata_[usize(parent_id)].container, &document, id };
     compute(cascade, style, info.line, parent, parent_flags, info.variable_parent, info.variables, context, root);
+    Resolved resolved { style.display != Display::None, cascade.element[unsigned(P::Opacity)].rank < 4 };
+#if LITO_FEAT_INCREMENTAL_STYLE
+    if (pass.effects && node.kind == NodeKind::Element) {
+        const auto important = important_properties(cascade);
+        resolved.accepts_display = !(important & (1u << unsigned(TransitionProperty::Display)));
+        resolved.exiting = pass.effects->resolve(*this, document, id, pass.previous ? &*pass.previous : nullptr, style, pass.parent_rendered, important, root_em, context);
+    }
+    style.display_inert = parent.display_inert || (!resolved.displayed && style.display != Display::None);
+#endif
     if (style.display == Display::Contents && node.kind == NodeKind::Element) {
         const auto tag = node.name.as_str();
         if (node.parent == document.root())
@@ -386,7 +422,6 @@ auto StyleResolver::resolve(const Document &document, NodeId id, StylePass &pass
                                      tag == "embed"_str || tag == "input"_str)))
             style.display = Display::None;
     }
-    const Resolved resolved { parent_id, style.display != Display::None, cascade.element[unsigned(P::Opacity)].rank < 4 };
     if (node.role != ContentRole::Normal && node.role != ContentRole::LineBreak) {
         if (style.display == Display::Table)
             style.display = Display::Block;

@@ -83,15 +83,14 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
     -> Result<Scalar, Error> {
     const auto &container = style(id);
     const auto &flex = container.flex;
-    const bool row = flex.row();
-    const bool rtl = container.direction == Direction::Rtl;
-    const bool reverse_main = flex.reversed() != (row && rtl);
-    const bool reverse_cross = flex.wrap_reverse != (!row && rtl);
+    const bool row = flex.row() != container.writing_direction().vertical();
+    const bool reverse_main = container.overflow_reversed(row);
+    const bool reverse_cross = container.overflow_reversed(!row);
     auto main = row ? width : height.unwrap_or(limits.clamp(max_extent));
     const auto row_gap = max(0., flex.row_gap.used(height.unwrap_or(0.), container.font_size));
     const auto column_gap = max(0., flex.column_gap.used(width, container.font_size));
-    const auto main_gap = row ? column_gap : row_gap;
-    const auto cross_gap = row ? row_gap : column_gap;
+    const auto main_gap = flex.row() ? column_gap : row_gap;
+    const auto cross_gap = flex.row() ? row_gap : column_gap;
     // Stretch can change a nested container's alignment and the basis of percentage descendants.
     // Keep speculative fragments out of the paint and hit-test lists.
     Option<Box<DocumentLayout>> probe;

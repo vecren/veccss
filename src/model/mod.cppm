@@ -16,6 +16,11 @@ struct NodeHandle {
     auto operator==(const NodeHandle &) const -> bool = default;
 };
 
+struct ConnectedIframe {
+    NodeHandle element;
+    rstd::uint64_t source_revision {};
+};
+
 class AttributeTokens {
     ref<str> input_;
     usize position_ {};
@@ -75,6 +80,8 @@ struct TextControlSelection {
 };
 enum class ControlValueSource { Script,
                                 User };
+enum class ControlConversion { Number,
+                               Date };
 #endif
 
 enum class NodeKind { Document,
@@ -113,6 +120,25 @@ enum class ControlKind { None,
                          Select,
                          Button,
                          Hidden };
+enum class InputValueMode { Value,
+                            Default,
+                            DefaultOn,
+                            Filename };
+enum class InputNumber { Other,
+                         Number,
+                         Range,
+                         Date,
+                         Month,
+                         Week,
+                         Time,
+                         Local };
+struct InputType {
+    ref<str> name;
+    ControlKind control { ControlKind::Text };
+    InputValueMode mode { InputValueMode::Value };
+    InputNumber numeric { InputNumber::Other };
+    bool selectable {};
+};
 enum class CompatibilityMode { NoQuirks,
                                LimitedQuirks,
                                Quirks };
@@ -194,11 +220,19 @@ struct Node {
     bool image_broken {};
     bool pending_script {};
     bool force_async {};
+    // Includes this node and shadow descendants, excluding inert template contents.
+    Index subtree_iframes {};
     rstd::uint64_t generation {};
+#if LITO_FEAT_INCREMENTAL_STYLE
+    rstd::uint64_t removed_at {};
+#endif
 
     auto is_html() const -> bool { return kind == NodeKind::Element && ns == Namespace::Html; }
+    auto is_iframe() const -> bool { return is_html() && name.as_str() == "iframe"_str; }
     auto is_details() const -> bool { return is_html() && name.as_str() == "details"_str; }
     auto is_svg_viewport() const -> bool { return ns == Namespace::Svg && name.as_str() == "svg"_str; }
+    auto is_svg_image() const -> bool { return ns == Namespace::Svg && name.as_str() == "image"_str; }
+    auto is_image_element() const -> bool { return (is_html() && name.as_str() == "img"_str) || is_svg_image(); }
     auto is_text() const -> bool { return kind == NodeKind::Text || kind == NodeKind::CDataSection; }
     auto is_slottable() const -> bool { return kind == NodeKind::Element || is_text(); }
     auto is_character_data() const -> bool {
@@ -270,8 +304,9 @@ class Document {
     mutable Vec<NodeId> signaled_slots_;
     mutable bool slots_dirty_ {};
     mutable rstd::collections::HashMap<NodeId, Vec<NodeId>> disclosure_order_;
-    void invalidate_children(NodeId parent);
+    void invalidate_children(NodeId parent, NodeId changed = no_node);
     void update_slots() const;
+    NodeHandle target_ {};
     NodeId focused_ { no_node };
     NodeId hovered_ { no_node };
     mutable Vec<NodeId> hover_path_;
@@ -279,8 +314,18 @@ class Document {
     void interaction_path(NodeId target, Vec<NodeId> &path) const;
     bool focus_visible_ {};
     void clear_interaction_state(NodeId subtree);
+    void disconnect(NodeId parent, NodeId child);
+#if LITO_FEAT_INCREMENTAL_STYLE
+    rstd::uint64_t removal_revision_ {};
+#endif
     NameCase names_;
     rstd::uint64_t radio_revision_ {};
+    struct RadioOwner {
+        NodeHandle radio, owner;
+    };
+    Vec<RadioOwner> associated_radios_;
+    rstd::uint64_t iframe_revision_ {};
+    Vec<ConnectedIframe> connected_iframes_;
     bool has_selected_content_ {};
     bool has_iframes_ {};
     usize pending_scripts_ {};
@@ -288,13 +333,17 @@ class Document {
     usize prune_iterators_ { 32 };
     void before_removal(NodeId parent, NodeId child = no_node);
     struct ControlState {
+        const InputType *input {};
         Option<NodeId> selected;
         Option<bool> detached_selected;
         Option<bool> checked;
 #if LITO_FEAT_INTERACTIVE_CONTROLS
         bool dirty_checked {};
+        bool indeterminate {};
         bool form_associated {};
+        bool dirty_value {};
         Option<String> value;
+        Option<double> number;
         TextControlSelection text_selection;
         String custom_validity;
 #endif
@@ -304,21 +353,29 @@ class Document {
     auto control_state(NodeId id) const [[clang::lifetimebound]] -> const ControlState &;
     auto edit_control(NodeId id) [[clang::lifetimebound]] -> ControlState &;
     static auto normalized_lines(ref<str> value, bool multiline) -> String;
+    static auto parse_control_number(ref<str> value, bool strict) -> Option<double>;
     mutable rstd::collections::HashMap<NodeId, Box<String>> option_texts_;
     void update_text_controls(NodeId id);
     bool selection_changed_ {};
     static auto is_option(const Node &node) -> bool;
     void options_removed(NodeId parent, NodeId child);
-    void attribute_changed(NodeId id, ref<str> name, ref<str> previous = ""_str);
+    void attribute_changed(NodeId id, ref<str> name);
     auto in_datalist(NodeId id) const -> bool;
     auto image_button(NodeId id) const -> bool;
 #if LITO_FEAT_INTERACTIVE_CONTROLS
-    auto supports_selection_type(ref<str> type) const -> bool;
-    void update_control_input(NodeId id, ref<str> name, ref<str> previous);
+    void update_control_input(NodeId id, ref<str> name, const InputType &previous);
+    auto set_input_value(NodeId id, ref<str> value, bool dirty, ControlValueSource source) -> bool;
+    struct NumericInput;
+    auto set_numeric_value(NodeId id, ref<str> value, bool dirty) -> Option<bool>;
+    auto store_control_value(NodeId id, String value, Option<double> number, bool dirty) -> bool;
 #endif
     void erase_attribute(NodeId id, usize index);
     void reconcile_radio(NodeId id);
+    auto radio_peers(NodeId id) const -> Vec<NodeId>;
+    void uncheck_radio_peers(NodeId id);
+    void refresh_radio_owners(NodeId changed);
     void reconcile_inserted(NodeId id);
+    void set_parent(NodeId child, NodeId parent, bool moving = false);
     auto append(NodeId parent, Node value) -> NodeId;
     auto ensure_template_document(NodeId document) -> NodeId;
     void adopt(NodeId id, NodeId document);
@@ -373,6 +430,8 @@ class Document {
     auto set_pressed_element(NodeId id) -> bool;
     auto pressed_elements() const [[clang::lifetimebound]] -> slice<NodeId> { return pressed_path_.as_slice(); }
     auto focused_element() const -> NodeId { return focused_; }
+    auto target_element() const -> NodeId;
+    auto set_target_element(NodeId id) -> bool;
     auto focus_visible() const -> bool { return focus_visible_; }
     void set_focused_element(NodeId id, bool visible);
     auto top_layer() const [[clang::lifetimebound]] -> slice<NodeId> { return top_layer_.as_slice(); }
@@ -425,19 +484,30 @@ class Document {
     void set_attribute_ns(NodeId id, ref<str> uri, ref<str> name, ref<str> value);
     auto remove_attribute_ns(NodeId id, ref<str> uri, ref<str> local_name) -> bool;
     auto control_kind(NodeId id) const -> ControlKind;
+    auto input_type(NodeId id) const -> const InputType &;
     auto is_password(NodeId id) const -> bool;
     auto label_control(NodeId id) const -> NodeId;
+    auto labelable(NodeId id) const -> bool;
+    auto control_labels(NodeId id) const -> Vec<NodeId>;
     auto form_owner(NodeId id) const -> NodeId;
     auto form_controls(NodeId form) const -> Vec<NodeId>;
     auto form_elements(NodeId container) const -> Vec<NodeId>;
     auto submit_button(NodeId id) const -> bool;
     auto will_validate(NodeId id) const -> bool;
     auto value_missing(NodeId id) const -> bool;
+    auto type_mismatch(NodeId id) const -> bool;
     auto validity(NodeId id) const -> Option<bool>;
     auto control_disabled(NodeId id) const -> bool;
     auto control_checked(NodeId id) const -> bool;
+    auto control_indeterminate(NodeId id) const -> bool;
+    auto matches_indeterminate(NodeId id) const -> bool;
     auto radio_group(NodeId id) const -> Vec<NodeId>;
+    auto checked_radio(NodeId id) const -> NodeId;
     auto radio_revision() const -> rstd::uint64_t { return radio_revision_; }
+#if LITO_FEAT_INCREMENTAL_STYLE
+    auto removal_revision() const -> rstd::uint64_t { return removal_revision_; }
+    auto removed_since(NodeId id, rstd::uint64_t revision) const -> bool;
+#endif
     auto option_select(NodeId option) const -> NodeId;
     auto containing_select(NodeId id) const -> NodeId;
     auto selected_content_select(NodeId id) const -> NodeId;
@@ -446,6 +516,8 @@ class Document {
     auto has_pending_scripts() const -> bool { return pending_scripts_ != usize(); }
     auto has_selected_content() const -> bool { return has_selected_content_; }
     auto has_iframes() const -> bool { return has_iframes_; }
+    auto iframe_revision() const -> rstd::uint64_t { return iframe_revision_; }
+    auto connected_iframes() const [[clang::lifetimebound]] -> slice<ConnectedIframe> { return connected_iframes_.as_slice(); }
     auto select_options(NodeId id) const -> Vec<NodeId>;
     auto select_size(NodeId id) const -> unsigned;
     auto text_columns(NodeId id) const -> unsigned;
@@ -463,17 +535,23 @@ class Document {
     auto text_selection(NodeId id) const -> TextControlSelection;
     void set_form_associated(NodeId id, bool associated);
     void set_control_checked(NodeId id, bool checked, bool dirty = true);
+    void set_control_indeterminate(NodeId id, bool indeterminate);
+    void cancel_radio_activation(NodeId id, NodeId previous);
+    auto interactive_content(NodeId id) const -> bool;
     auto set_selected_option(NodeId id, NodeId option) -> bool;
     auto set_option_selected(NodeId option, bool selected) -> bool;
     void set_custom_validity(NodeId id, ref<str> message);
     struct FormEntry {
         String name, value;
-        bool empty_file {};
+        NodeId file_input { no_node };
     };
     auto form_entries(NodeId form, NodeId submitter = no_node) const -> Result<Vec<FormEntry>, Error>;
     void reset_control(NodeId id);
     auto normalize_control_input(NodeId id, ref<str> value) const -> String;
     auto set_control_value(NodeId id, ref<str> value, ControlValueSource source = ControlValueSource::Script) -> bool;
+    auto control_number(NodeId id, ControlConversion mode) const -> Option<double>;
+    auto set_control_number(NodeId id, double value, ControlConversion mode) -> bool;
+    auto step_control(NodeId id, double count) -> bool;
     auto supports_text_selection(NodeId id) const -> bool;
     auto set_text_selection(NodeId id, TextRange range, bool backward = false) -> bool;
 #endif

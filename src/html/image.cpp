@@ -216,6 +216,16 @@ auto HtmlDocument::select_image_source(NodeId id, Size viewport, Scalar pixel_ra
     if (!tree.contains(id))
         return false;
     const auto &node = tree.node(id);
+    if (node.is_svg_image()) {
+        auto href = tree.unqualified_attribute(id, "href"_str);
+        if (!href)
+            href = tree.attribute_ns(id, namespace_uri(Namespace::XLink), "href"_str);
+        auto selected = href.unwrap_or(""_str).trim_ascii();
+        if (node.resource.as_str() == selected)
+            return false;
+        tree.set_resource(id, selected);
+        return true;
+    }
     if (!node.is_html() || node.name.as_str() != "img"_str)
         return false;
     const auto selected = select(tree, id, viewport, pixel_ratio > 0 ? pixel_ratio : 1, supports);

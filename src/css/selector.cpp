@@ -254,6 +254,8 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     compound.conditions.push({ Match::Valid });
                 else if (same_keyword(word, "invalid"_str))
                     compound.conditions.push({ Match::Invalid });
+                else if (same_keyword(word, "target"_str))
+                    compound.conditions.push({ Match::Target });
                 else if (same_keyword(word, "focus"_str))
                     compound.conditions.push({ Match::Focus });
                 else if (same_keyword(word, "focus-visible"_str))
@@ -266,6 +268,8 @@ auto parse_selector(Tokenizer &cursor, unsigned depth = 0, bool inside_has = fal
                     compound.conditions.push({ Match::Active });
                 else if (same_keyword(word, "checked"_str))
                     compound.conditions.push({ Match::Checked });
+                else if (same_keyword(word, "indeterminate"_str))
+                    compound.conditions.push({ Match::Indeterminate });
                 else if (same_keyword(word, "disabled"_str))
                     compound.conditions.push({ Match::Disabled });
                 else if (same_keyword(word, "enabled"_str))
@@ -430,6 +434,8 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
             if (item == id)
                 return true;
         return false;
+    case Match::Target:
+        return id == doc.target_element();
     case Match::FocusVisible:
         if (!doc.focus_visible())
             return false;
@@ -444,6 +450,8 @@ auto accept(const Condition &condition, const Document &doc, NodeId id, NodeId s
                 return true;
         return false;
     }
+    case Match::Indeterminate:
+        return doc.matches_indeterminate(id);
     case Match::Checked:
         if (auto kind = doc.control_kind(id); kind == ControlKind::Checkbox || kind == ControlKind::Radio)
             return doc.control_checked(id);

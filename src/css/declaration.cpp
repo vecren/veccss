@@ -172,6 +172,121 @@ auto parse_font_settings(Declaration &result, ref<str> value) -> bool {
     return cursor.end();
 }
 
+auto parse_shadow(ref<str> input, bool box, SpecifiedShadow &shadow, String &text) -> bool {
+    Tokenizer cursor { input };
+    Option<ref<str>> color;
+    String lengths;
+    unsigned count {};
+    bool complete {};
+    while (cursor.skip_space(), !cursor.end()) {
+        const auto token = cursor.read_components(""_str, true);
+        auto term = length(token);
+        const bool expression = !term && token->contains("("_str);
+        if (expression)
+            term = calculated_length(token);
+        if (term) {
+            if (complete || count == (box ? 4u : 3u) || term->has_percentage() || (count == 2 && !expression && term->value < 0))
+                return false;
+            if (count)
+                lengths.push_ascii(' ');
+            if (!expression && term->unit == LengthUnit::Px)
+                lengths.push_str(term->computed_value().as_str());
+            else
+                lengths.push_str(token);
+            shadow.lengths[count++] = term.unwrap();
+            continue;
+        }
+        complete = count != 0;
+        if (box && !shadow.inset && same_keyword(token, "inset"_str))
+            shadow.inset = true;
+        else if (!color) {
+            if (!same_keyword(token, "currentcolor"_str)) {
+                shadow.color = parse_color(token);
+                if (!shadow.color)
+                    return false;
+            }
+            color = Some(ref<str>(token));
+        } else
+            return false;
+    }
+    if (count < 2)
+        return false;
+    if (color) {
+        text.push_str(*color);
+        text.push_ascii(' ');
+    }
+    text.push_str(lengths.as_str());
+    if (shadow.inset)
+        text.push_str(" inset"_str);
+    return true;
+}
+
+auto parse_filters(Declaration &result, ref<str> value) -> bool {
+    if (same_keyword(value, "none"_str)) {
+        result.value = String::make("none"_str);
+        return true;
+    }
+    const bool backdrop = result.property == P::BackdropFilter;
+    Tokenizer cursor { value };
+    Vec<SpecifiedFilter> operations;
+    while (cursor.skip_space(), !cursor.end()) {
+        auto function = cursor.identifier();
+        if (!function || !cursor.take('('))
+            return false;
+        const auto arg = trim(cursor.read_components(")"_str));
+        if (!cursor.take(')'))
+            return false;
+        if (!operations.is_empty()) {
+            if (backdrop)
+                return false;
+            result.value.push_ascii(' ');
+        }
+        if (same_keyword(function->as_str(), "blur"_str)) {
+            auto sigma = arg->is_empty() ? Some(Length {}) : nonnegative_length(arg, false);
+            if (!sigma || sigma->has_percentage())
+                return false;
+            result.value.push_str("blur("_str);
+            if (!arg->is_empty()) {
+                if (sigma->is_simple() && sigma->unit == LengthUnit::Px)
+                    result.value.push_str(sigma->computed_value().as_str());
+                else
+                    result.value.push_str(arg);
+            }
+            operations.push({ FilterOperation::Kind::Blur, sigma.unwrap() });
+        } else if (!backdrop && same_keyword(function->as_str(), "brightness"_str)) {
+            auto amount = arg->is_empty() ? Some(1.) : number_or_percent(arg);
+            if (!amount) {
+                auto formula = calculation(arg, CalculationUnit::Percent);
+                if (!formula || !formula->is_number() || !formula->expression.is_empty() ||
+                    (formula->exponent != 0 && formula->exponent != 1))
+                    return false;
+                amount = Some(rstd::cmp::max(0., formula->number / (formula->exponent ? 100. : 1.)));
+            }
+            if (*amount < 0.)
+                return false;
+            result.value.push_str("brightness("_str);
+            result.value.push_str(arg);
+            operations.push({ .kind = FilterOperation::Kind::Brightness, .amount = *amount });
+        } else if (!backdrop && same_keyword(function->as_str(), "drop-shadow"_str)) {
+            result.value.push_str("drop-shadow("_str);
+            SpecifiedShadow shadow;
+            if (!parse_shadow(arg, false, shadow, result.value))
+                return false;
+            const auto &v = shadow.lengths;
+            operations.push({ FilterOperation::Kind::DropShadow, v[2], v[0], v[1], shadow.color });
+        } else
+            return false;
+        result.value.push_ascii(')');
+    }
+    if (operations.is_empty())
+        return false;
+    if (backdrop)
+        result.terms.push(operations[usize()].sigma.clone());
+    else
+        result.filters = Some(Box<Vec<SpecifiedFilter>>::make(rstd::move(operations)));
+    return true;
+}
+
 auto parse_shadows(Declaration &result, ref<str> value) -> bool {
     const bool box = result.property == P::BoxShadow;
     if (same_keyword(value, "none"_str)) {
@@ -180,57 +295,42 @@ auto parse_shadows(Declaration &result, ref<str> value) -> bool {
     }
     Tokenizer list { value };
     do {
-        Tokenizer cursor { trim(list.read_components(","_str)) };
         SpecifiedShadow shadow;
-        Option<ref<str>> color;
-        String lengths;
-        unsigned count {};
-        bool complete {};
-        while (cursor.skip_space(), !cursor.end()) {
-            const auto token = cursor.read_components(""_str, true);
-            auto term = length(token);
-            const bool expression = !term && token->contains("("_str);
-            if (expression)
-                term = calculated_length(token);
-            if (term) {
-                if (complete || count == (box ? 4u : 3u) || term->has_percentage() || (count == 2 && !expression && term->value < 0))
-                    return false;
-                if (count)
-                    lengths.push_ascii(' ');
-                if (!expression && term->unit == LengthUnit::Px)
-                    lengths.push_str(term->computed_value().as_str());
-                else
-                    lengths.push_str(token);
-                shadow.lengths[count++] = term.unwrap();
-                continue;
-            }
-            complete = count != 0;
-            if (box && !shadow.inset && same_keyword(token, "inset"_str))
-                shadow.inset = true;
-            else if (!color) {
-                if (!same_keyword(token, "currentcolor"_str)) {
-                    shadow.color = parse_color(token);
-                    if (!shadow.color)
-                        return false;
-                }
-                color = Some(ref<str>(token));
-            } else
-                return false;
-        }
-        if (count < 2)
-            return false;
         if (!result.shadows.is_empty())
             result.value.push_str(", "_str);
-        if (color) {
-            result.value.push_str(*color);
-            result.value.push_ascii(' ');
-        }
-        result.value.push_str(lengths.as_str());
-        if (shadow.inset)
-            result.value.push_str(" inset"_str);
+        if (!parse_shadow(trim(list.read_components(","_str)), box, shadow, result.value))
+            return false;
         result.shadows.push(rstd::move(shadow));
     } while (list.take(','));
     return list.end();
+}
+
+auto TimingNumbers::read(Option<Box<TimingText>> &text, Property property, usize index, ref<str> input,
+                         Option<Calculation> &formula) -> Option<Scalar> {
+    const bool count = property == P::AnimationIterationCount;
+    if (!formula || !formula->is_number() || formula->exponent != int(!count))
+        return None();
+    const bool delay = property == P::TransitionDelay || property == P::AnimationDelay;
+    if (!text)
+        text = Some(Box<TimingText>::make());
+    auto &raw = **text;
+    (count ? raw.iterations : delay ? raw.delay
+                                    : raw.duration) = String::make(input);
+    if (!formula->expression.is_empty())
+        (count ? counts : delay ? delays
+                                : durations)
+            .push({ index, rstd::move(formula->expression) });
+    return Some(delay ? Scalar(formula->number) : rstd::cmp::max(0., formula->number));
+}
+
+auto TimingNumbers::take(Property property) -> Vec<DeferredNumber> {
+    if (property == P::AnimationIterationCount)
+        return rstd::move(counts);
+    if (property == P::TransitionDelay || property == P::AnimationDelay)
+        return rstd::move(delays);
+    if (property == P::TransitionDuration || property == P::AnimationDuration)
+        return rstd::move(durations);
+    return {};
 }
 
 void declare_timing(Vec<Declaration> &output, Property property, Vec<Easing> values, bool important, Vec<DeferredNumber> numbers, ref<str> specified) {
@@ -239,7 +339,7 @@ void declare_timing(Vec<Declaration> &output, Property property, Vec<Easing> val
         for (auto &easing : values) {
             if (!text.is_empty())
                 text.push_str(", "_str);
-            text.push_str(easing.serialize().as_str());
+            text.push_str(easing.serialize(true).as_str());
             easing = easing.computed();
         }
     } else
@@ -263,6 +363,114 @@ void declare_radius(Vec<Declaration> &output, Property property, ref<str> x, ref
         result.terms.push(rstd::move(vertical).unwrap());
     }
     output.push(rstd::move(result));
+}
+
+auto parse_will_change(ref<str> value) -> Option<WillChange> {
+    Tokenizer cursor { value };
+    WillChange result;
+    do {
+        cursor.skip_space();
+        auto ident = cursor.identifier();
+        if (!ident)
+            return None();
+        const auto name = ident->as_str();
+        const auto is = [&](ref<str> key) {
+            return same_keyword(name, key);
+        };
+        if (resolution(name) != Resolution::Specified || is("revert-layer"_str) || is("revert-rule"_str) ||
+            is("default"_str) || is("will-change"_str) || is("none"_str) || is("all"_str) || is("auto"_str))
+            return None();
+        if (!result.names.is_empty())
+            result.names.push_str(", "_str);
+        result.names.push_str(serialize_identifier(name).as_str());
+        if (is("position"_str))
+            result.position = true;
+        else if (is("transform"_str) || is("-webkit-transform"_str) || is("transform-style"_str) ||
+                 is("perspective"_str) || is("-webkit-perspective"_str) || is("translate"_str) ||
+                 is("rotate"_str) || is("scale"_str) || is("offset-path"_str) || is("contain"_str))
+            result.transform = true;
+        else if (is("filter"_str) || is("backdrop-filter"_str))
+            result.filter = true;
+        else if (is("z-index"_str))
+            result.z_index = true;
+        else if (is("opacity"_str) || is("mix-blend-mode"_str) || is("isolation"_str) ||
+                 is("clip-path"_str) || is("mask"_str) || is("mask-image"_str) || is("view-transition-name"_str))
+            result.stacking = true;
+        cursor.skip_space();
+    } while (cursor.take(','));
+    return cursor.end() ? Some(rstd::move(result)) : None<WillChange>();
+}
+
+auto parse_containment(ref<str> value) -> Option<Containment> {
+    if (same_keyword(value, "none"_str))
+        return Some(Containment {});
+    if (same_keyword(value, "strict"_str) || same_keyword(value, "content"_str))
+        return Some(Containment { .size = same_keyword(value, "strict"_str), .layout = true, .style = true, .paint = true });
+    Containment result;
+    Tokenizer cursor { value };
+    while (cursor.skip_space(), !cursor.end()) {
+        auto word = cursor.read_components(""_str, true);
+        if (same_keyword(word, "size"_str) && !result.size && !result.inline_size)
+            result.size = true;
+        else if (same_keyword(word, "inline-size"_str) && !result.size && !result.inline_size)
+            result.inline_size = true;
+        else if (same_keyword(word, "layout"_str) && !result.layout)
+            result.layout = true;
+        else if (same_keyword(word, "style"_str) && !result.style)
+            result.style = true;
+        else if (same_keyword(word, "paint"_str) && !result.paint)
+            result.paint = true;
+        else
+            return None();
+    }
+    return result ? Some(Containment(result)) : None<Containment>();
+}
+
+auto parse_clip_margin(Declaration &result, ref<str> value) -> bool {
+    Tokenizer cursor { value };
+    Option<BackgroundOrigin> box;
+    String offset;
+    while (cursor.skip_space(), !cursor.end()) {
+        const auto word = cursor.read_components(""_str, true);
+        if (auto origin = lookup(word, background_boxes)) {
+            if (box || *origin == BackgroundOrigin::Text)
+                return false;
+            box = origin;
+            continue;
+        }
+        if (!result.terms.is_empty())
+            return false;
+        if (auto parsed = length(word)) {
+            if (parsed->has_percentage())
+                return false;
+            offset = parsed->unit == LengthUnit::Px ? parsed->computed_value() : String::make(word);
+            result.terms.push(rstd::move(parsed).unwrap());
+            continue;
+        }
+        auto expression = calculation(word);
+        if (!expression || expression->is_number())
+            return false;
+        bool pixels = true;
+        for (const auto &term : expression->terms) {
+            if (term.has_percentage())
+                return false;
+            pixels &= term.is_simple() && term.unit == LengthUnit::Px;
+        }
+        result.terms = rstd::move(expression->terms);
+        if (pixels)
+            offset = rstd::format("calc({})", computed_sum(result.terms.as_slice(), 0, 0, {}).computed_value());
+        else
+            offset = String::make(word);
+    }
+    if (result.terms.is_empty()) {
+        if (!box)
+            return false;
+        result.terms.push(Length {});
+        offset = String::make("0px"_str);
+    }
+    result.clip_box = box.unwrap_or(BackgroundOrigin::PaddingBox);
+    result.value = clip_margin_text(result.clip_box, offset.as_str());
+    return true;
 }
 
 void declare(Vec<Declaration> &output, Property property, ref<str> value, bool important) {
@@ -297,33 +505,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
         if (parse_font_settings(result, value))
             output.push(rstd::move(result));
-    } else if (property == P::BackdropFilter) {
-        Declaration result { property, String::make(value), important };
-        if (!same_keyword(value, "none"_str)) {
-            Tokenizer cursor { value };
-            auto function = cursor.identifier();
-            if (!function || !same_keyword(function->as_str(), "blur"_str) || !cursor.take('('))
-                return;
-            const auto arg = trim(cursor.read_components(")"_str));
-            if (!cursor.take(')') || !cursor.end())
-                return;
-            if (arg->is_empty()) {
-                result.terms.push(Length {});
-            } else if (auto term = length(arg)) {
-                if (term->unit == LengthUnit::Percent || term->value < 0)
-                    return;
-                result.terms.push(Length(*term));
-            } else {
-                auto calc = calculation(arg);
-                if (!calc || calc->is_number())
-                    return;
-                for (const auto &term : calc->terms)
-                    if (term.unit == LengthUnit::Percent)
-                        return;
-                result.terms = rstd::move(calc->terms);
-            }
-        }
-        output.push(rstd::move(result));
+    } else if (property == P::BackdropFilter || property == P::Filter) {
+        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+        if (parse_filters(result, value))
+            output.push(rstd::move(result));
     } else if (property == P::BoxShadow || property == P::TextShadow) {
         Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
         if (parse_shadows(result, value))
@@ -331,6 +516,20 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
     } else if (property == P::AspectRatio) {
         if (auto ratio = aspect_ratio(value))
             output.push({ .property = property, .value = String::make(value), .important = important, .ratio = *ratio });
+    } else if (property == P::WillChange) {
+        if (same_keyword(value, "auto"_str))
+            output.push({ property, String::make("auto"_str), important });
+        else if (auto parsed = parse_will_change(value))
+            output.push({ .property = property, .important = important, .resolved = Resolution::Specified, .will_change = Some(rstd::sync::Arc<WillChange>::make(rstd::move(parsed).unwrap())) });
+    } else if (property == P::Contain) {
+        if (auto parsed = parse_containment(value)) {
+            const bool shorthand = same_keyword(value, "strict"_str) || same_keyword(value, "content"_str);
+            output.push({ .property = property, .value = containment_text(*parsed, shorthand), .important = important, .containment = *parsed });
+        }
+    } else if (property == P::OverflowClipMargin) {
+        Declaration result { .property = property, .important = important, .resolved = Resolution::Specified };
+        if (parse_clip_margin(result, value))
+            output.push(rstd::move(result));
     } else if (property == P::BorderSpacing) {
         Declaration result { property, String::make(value), important };
         Tokenizer cursor { value };
@@ -359,6 +558,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         for (const auto &axis : { origin->x, origin->y })
             result.terms.push(axis.from_end ? Length { 100, LengthUnit::Percent } : Length(axis.offset));
         output.push(rstd::move(result));
+    } else if (property >= P::AnimationTimeline && property <= P::AnimationRangeEnd) {
+        attachment_declarations(output, Some(property), value, important);
+    } else if ((property >= P::AnimationName && property <= P::AnimationPlayState) || property == P::AnimationComposition) {
+        animation_declarations(output, Some(property), value, important);
     } else if (property == P::TransitionTimingFunction || property == P::AnimationTimingFunction) {
         Tokenizer list(value);
         Vec<Easing> values;
@@ -369,12 +572,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
                 return;
             values.push(easing.unwrap());
         } while (list.take(','));
-        if (list.end() && (property == P::AnimationTimingFunction || values.len() == usize(1)))
+        if (list.end())
             declare_timing(output, property, rstd::move(values), important, rstd::move(numbers), value);
-    } else if (property == P::TransitionDuration || property == P::TransitionDelay) {
-        auto time = milliseconds(value);
-        if (time && (property == P::TransitionDelay || *time >= 0))
-            output.push({ .property = property, .value = String::make(value), .important = important, .number = time });
+    } else if (property >= P::TransitionProperty && property <= P::TransitionBehavior) {
+        transition_declarations(output, Some(property), value, important);
     } else if (property == P::Opacity) {
         const auto opacity = parse_opacity(value);
         if (!opacity)
@@ -881,40 +1082,27 @@ void grid_shorthand(Vec<Declaration> &output, ref<str> name, ref<str> value, boo
 
 void transition_shorthand(Vec<Declaration> &output, ref<str> value, bool important) {
     if (resolution(value) != Resolution::Specified) {
-        for (auto key : { P::TransitionProperty, P::TransitionDuration, P::TransitionDelay, P::TransitionTimingFunction })
+        for (auto key : { P::TransitionProperty, P::TransitionDuration, P::TransitionDelay, P::TransitionTimingFunction, P::TransitionBehavior })
             declare(output, key, value, important);
-        return;
-    }
-    Option<ref<str>> property, duration, delay;
-    Option<Easing> timing;
-    Vec<DeferredNumber> numbers;
-    auto timing_value = ""_str;
-    for (auto item : words(value)) {
-        if (!property && lookup(item, transition_properties))
-            property = Some(item);
-        else if (!timing && (timing = parse_easing(item, &numbers, {})))
-            timing_value = item;
-        else if (auto ms = milliseconds(item); ms && !delay) {
-            if (duration)
-                delay = Some(item);
-            else if (*ms >= 0)
-                duration = Some(item);
-            else
-                return;
-        } else
-            return;
-    }
-    declare(output, P::TransitionProperty, property.unwrap_or("all"_str), important);
-    declare(output, P::TransitionDuration, duration.unwrap_or("0s"_str), important);
-    declare(output, P::TransitionDelay, delay.unwrap_or("0s"_str), important);
-    Vec<Easing> values;
-    values.push(timing.unwrap_or(Easing {}));
-    declare_timing(output, P::TransitionTimingFunction, rstd::move(values), important, rstd::move(numbers), timing_value);
+    } else
+        transition_declarations(output, None(), value, important);
 }
 
 void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool important) {
     if (auto property = lookup(name, properties)) {
         declare(output, *property, value, important);
+    } else if (same_keyword(name, "animation"_str)) {
+        if (resolution(value) == Resolution::Specified)
+            animation_declarations(output, None(), value, important);
+        else
+            for (auto i = unsigned(P::AnimationName); i <= unsigned(P::AnimationTimingFunction); ++i)
+                declare(output, P(i), value, important);
+    } else if (same_keyword(name, "animation-range"_str)) {
+        if (resolution(value) == Resolution::Specified)
+            attachment_declarations(output, None(), value, important);
+        else
+            for (auto property : { P::AnimationRangeStart, P::AnimationRangeEnd })
+                declare(output, property, value, important);
     } else if (same_keyword(name, "transition"_str)) {
         transition_shorthand(output, value, important);
     } else if (grid_placement(name)) {

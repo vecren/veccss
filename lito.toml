@@ -24,7 +24,7 @@ sources = [
 ]
 
 [source-groups.css]
-sources = ["src/css/easing.cpp"]
+sources = ["src/css/animation.cpp", "src/css/animation_range.cpp", "src/css/easing.cpp", "src/css/keyframes.cpp", "src/css/transition.cpp"]
 
 [source-groups.layout]
 sources = [
@@ -40,13 +40,13 @@ sources = [
 ]
 
 [source-groups.cssom]
-sources = ["src/css/cssom/declaration.cpp", "src/css/cssom/stylesheet.cpp"]
+sources = ["src/css/cssom/declaration.cpp", "src/css/cssom/keyframe.cpp", "src/css/cssom/stylesheet.cpp"]
 
 [source-groups.incremental-style]
 sources = ["src/css/incremental.cpp", "src/layout/table_cache.cpp"]
 
 [source-groups.interactive-controls]
-sources = ["src/model/editing.cpp", "src/layout/editing.cpp"]
+sources = ["src/model/editing.cpp", "src/model/input.cpp", "src/layout/editing.cpp"]
 
 [source-groups.html5]
 sources = ["src/html/dom.cpp", "src/html/image.cpp", "src/html/serialize.cpp"]

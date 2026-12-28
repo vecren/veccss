@@ -83,13 +83,53 @@ void Document::set_pending_script(NodeId script, bool pending) {
         --pending_scripts_;
 }
 
+void Document::set_parent(NodeId child, NodeId parent, bool moving) {
+    auto &item = nodes_[usize(child)];
+    const auto previous = rstd::exchange(item.parent, parent);
+    if (!item.subtree_iframes || previous == parent)
+        return;
+    bool removed {}, inserted {};
+    for (auto id = previous; id != no_node; id = node(id).parent_or_host()) {
+        nodes_[usize(id)].subtree_iframes -= item.subtree_iframes;
+        if (id == root())
+            removed = true;
+    }
+    for (auto id = parent; id != no_node; id = node(id).parent_or_host()) {
+        nodes_[usize(id)].subtree_iframes += item.subtree_iframes;
+        if (id == root())
+            inserted = true;
+    }
+    if (!removed && !inserted)
+        return;
+    ++iframe_revision_;
+    // A state-preserving move changes the tree but keeps the original connection.
+    if (moving)
+        return;
+    const bool single = item.is_iframe() && item.subtree_iframes == 1;
+    if (removed)
+        connected_iframes_.retain([&](const ConnectedIframe &frame) {
+            return single ? frame.element.id != child : !host_including_contains(child, frame.element.id);
+        });
+    if (!inserted)
+        return;
+    if (single) {
+        connected_iframes_.push({ handle(child), iframe_revision_ });
+        return;
+    }
+    auto cursor = shadow_including_subtree(child);
+    while (auto id = cursor.next())
+        if (node(*id).is_iframe())
+            connected_iframes_.push({ handle(*id), iframe_revision_ });
+}
+
 auto Document::append(NodeId parent, Node value) -> NodeId {
     auto id = static_cast<NodeId>(nodes_.len().to_primitive());
-    value.parent = parent;
     if (value.is_html() && value.name.as_str() == "selectedcontent"_str)
         has_selected_content_ = true;
-    if (value.is_html() && value.name.as_str() == "iframe"_str)
+    if (value.is_iframe()) {
+        value.subtree_iframes = 1;
         has_iframes_ = true;
+    }
     if (parent != no_node)
         value.document = node(parent).document;
     if (auto slot = free_.pop()) {
@@ -102,8 +142,9 @@ auto Document::append(NodeId parent, Node value) -> NodeId {
     if (node(id).is_html() && node(id).name.as_str() == "slot"_str)
         slots_.insert(NodeId(id), Slot {});
     if (parent != no_node) {
+        set_parent(id, parent);
         nodes_[usize(parent)].children.push(NodeId(id));
-        invalidate_children(parent);
+        invalidate_children(parent, id);
     }
     return id;
 }
@@ -238,8 +279,8 @@ void Document::reparent(NodeId parent, NodeId child, NodeId reference, bool movi
             --i;
         children.insert(i, NodeId(child));
     }
-    nodes_[usize(child)].parent = parent;
-    invalidate_children(parent);
+    set_parent(child, parent, moving);
+    invalidate_children(parent, child);
     update_text_controls(parent);
     reconcile_inserted(child);
 }
@@ -323,7 +364,7 @@ auto Document::insert_nodes(NodeId parent, NodeId child, NodeId reference, Inser
         before_removal(child);
         const auto moved = rstd::move(nodes_[usize(child)].children);
         for (auto item : moved) {
-            nodes_[usize(item)].parent = no_node;
+            set_parent(item, no_node);
             reparent(parent, item, reference);
         }
     } else {
@@ -356,6 +397,25 @@ auto Document::remove_child(NodeId parent, NodeId child) -> bool {
     return detach_child(parent, child, false);
 }
 
+void Document::disconnect(NodeId parent, NodeId child) {
+    options_removed(parent, child);
+    clear_interaction_state(child);
+#if LITO_FEAT_INCREMENTAL_STYLE
+    nodes_[usize(child)].removed_at = ++removal_revision_;
+#endif
+}
+
+#if LITO_FEAT_INCREMENTAL_STYLE
+auto Document::removed_since(NodeId id, rstd::uint64_t revision) const -> bool {
+    if (revision == removal_revision_)
+        return false;
+    for (; id != no_node; id = node(id).parent_or_host())
+        if (node(id).removed_at > revision)
+            return true;
+    return false;
+}
+#endif
+
 auto Document::detach_child(NodeId parent, NodeId child, bool moving) -> bool {
     if (usize(parent) >= nodes_.len() || usize(child) >= nodes_.len() || node(child).parent != parent)
         return false;
@@ -364,13 +424,11 @@ auto Document::detach_child(NodeId parent, NodeId child, bool moving) -> bool {
         if (children[i] != child)
             continue;
         before_removal(parent, child);
-        if (!moving) {
-            options_removed(parent, child);
-            clear_interaction_state(child);
-        }
+        if (!moving)
+            disconnect(parent, child);
         children.remove(i);
-        nodes_[usize(child)].parent = no_node;
-        invalidate_children(parent);
+        set_parent(child, no_node, moving);
+        invalidate_children(parent, child);
         update_text_controls(parent);
         return true;
     }
@@ -393,10 +451,9 @@ auto Document::move_children(NodeId from, NodeId to) -> bool {
     before_removal(from);
     for (usize i {}; i < count; ++i) {
         const auto child = node(from).children[i];
-        options_removed(from, child);
-        clear_interaction_state(child);
+        disconnect(from, child);
         adopt(child, node(to).document);
-        nodes_[usize(child)].parent = to;
+        set_parent(child, to);
         nodes_[usize(to)].children.push(NodeId(child));
     }
     nodes_[usize(from)].children.clear();
@@ -430,13 +487,13 @@ void Document::detach_children(NodeId parent) {
     auto &children = nodes_[usize(parent)].children;
     before_removal(parent);
     for (auto child : children) {
-        options_removed(parent, child);
-        clear_interaction_state(child);
-        nodes_[usize(child)].parent = no_node;
+        disconnect(parent, child);
+        set_parent(child, no_node);
     }
-    if (!children.is_empty())
+    if (!children.is_empty()) {
+        children.clear();
         invalidate_children(parent);
-    children.clear();
+    }
     update_text_controls(parent);
 }
 

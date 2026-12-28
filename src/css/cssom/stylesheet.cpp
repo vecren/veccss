@@ -33,7 +33,7 @@ auto StyleSheet::State::collect_insertions(const State &before, Vec<const Select
                 continue;
             }
         }
-        if (!entry.inserted)
+        if (!entry.inserted || entry.type == RuleType::Keyframes)
             return false;
         for (const auto &selector : entry.prelude(**entry.inserted).selectors)
             added.push(&selector);
@@ -72,26 +72,36 @@ auto StyleSheet::insert_rule(usize index, ref<str> text) -> Result<empty, RuleEr
     const auto normalized = css::without_comments(text);
     Tokenizer cursor { normalized ? normalized->as_str() : text };
     cursor.skip_space();
-    if (cursor.peek() == '@')
-        return Err(RuleError::Unsupported);
+    RuleType type = RuleType::Style;
+    if (cursor.take('@')) {
+        auto name = cursor.identifier();
+        if (!name || !(same_keyword(name->as_str(), "keyframes"_str) || same_keyword(name->as_str(), "-webkit-keyframes"_str)))
+            return Err(RuleError::Unsupported);
+        type = RuleType::Keyframes;
+    }
     const auto prelude = cursor.read_components("{;}"_str);
     if (!cursor.take('{'))
         return Err(RuleError::Syntax);
-    auto rule = read_style_rule(cursor, prelude, {});
+    Option<Rule> rule;
+    if (type == RuleType::Keyframes) {
+        rule = read_keyframes(prelude, cursor.read_components("}"_str), {});
+        cursor.take('}');
+    } else
+        rule = read_style_rule(cursor, prelude, {});
     cursor.skip_space();
     if (!rule || !cursor.end())
         return Err(RuleError::Syntax);
     if (index < rule_count() && state_->order[index].type == RuleType::Import)
         return Err(RuleError::Hierarchy);
     detach_rules();
-    state_.get_mut().unwrap()->order.insert(index, { RuleType::Style, {}, usize(1), Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
+    state_.get_mut().unwrap()->order.insert(index, { type, {}, usize(1), Some(rstd::sync::Arc<Rule>::make(rstd::move(rule).unwrap())) });
     return Ok(empty {});
 }
 
 auto StyleSheet::delete_rule(usize index) -> Result<empty, RuleError> {
     if (index >= rule_count())
         return Err(RuleError::Index);
-    if (state_->order[index].type != RuleType::Style)
+    if (state_->order[index].type != RuleType::Style && state_->order[index].type != RuleType::Keyframes)
         return Err(RuleError::Unsupported);
     detach_rules();
     (void)state_.get_mut().unwrap()->order.remove(index);
@@ -116,6 +126,8 @@ auto StyleSheet::set_selector_text(usize index, ref<str> selector) -> bool {
 }
 
 auto StyleSheet::style_rule_text(usize index) const -> String {
+    if (const auto *rule = keyframes(index))
+        return rule->css_text();
     auto selector = selector_text(index);
     if (!selector)
         return {};

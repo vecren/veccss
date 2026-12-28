@@ -107,6 +107,7 @@ struct Placement {
     bool table_cell {};
     Option<usize> paint_group;
     bool fit_width {};
+    bool reverse_x {};
 };
 
 auto text_style(const ComputedStyle &style) -> TextStyle;
@@ -140,6 +141,13 @@ struct LinkLabel {
     void append(ref<str> input);
 };
 
+struct InlineContainers {
+    Option<usize> positioned, fixed, paint_parent;
+    auto for_child(BoxPosition position) const -> Option<usize> {
+        return position == BoxPosition::Fixed ? fixed : positioned;
+    }
+};
+
 struct Paragraph {
     struct AtomicBox {
         FragmentMark begin, end;
@@ -154,7 +162,7 @@ struct Paragraph {
     struct PositionedInline {
         PositionedChild child;
         usize marker;
-        Option<usize> container;
+        Option<usize> container, paint_parent;
     };
     Vec<PositionedInline> positioned;
     String text;
@@ -171,10 +179,10 @@ struct Paragraph {
     void space(bool atomic = false);
     void append(ref<str> source, const ComputedStyle &style, Link link);
     void generated(const Option<Box<GeneratedText>> &content, Link link,
-                   Scalar width, Option<Scalar> height, Option<usize> container = {});
+                   Scalar width, Option<Scalar> height, InlineContainers containers = {});
     void append(ref<str> source, TextStyle format, WhiteSpace spaces, Link link);
     void line_break(const ComputedStyle &style, Link link);
-    void position(PositionedChild child, Option<usize> container = {});
+    void position(PositionedChild child, Option<usize> container = {}, Option<usize> paint_parent = {});
     void spacing(Scalar advance, const ComputedStyle &style, Link link, InlineEdge edge);
     void object(NodeId id, const Node &node, const ComputedStyle &style, Size size, Link link,
                 ObjectPlacement placement, Option<Scalar> baseline = {});
@@ -206,6 +214,11 @@ class DocumentLayout {
     Option<BackgroundBoxes> canvas_origin_;
     Layout result_;
     Vec<PositionedChild> positioned_;
+    struct OverflowFragment {
+        Rect local;
+        usize boxes_end, draws_begin, draws_end;
+    };
+    Vec<OverflowFragment> overflow_;
 
     struct PaintGroup {
         FragmentMark begin, contents, end;
@@ -215,7 +228,7 @@ class DocumentLayout {
         Vec<usize> layers;
         bool viewport_fixed {};
         Index sticky { no_node };
-        bool masked {};
+        unsigned effects {};
         Scalar opacity { 1 };
     };
 
@@ -240,7 +253,9 @@ class DocumentLayout {
     auto mark() const -> FragmentMark;
     void foreground(FragmentMark first);
     void order_foreground(usize first, usize first_context);
-    auto paint_group(NodeId id, const ComputedStyle *generated = nullptr) -> Option<usize>;
+    auto paint_group(NodeId id, const ComputedStyle *generated = nullptr, Option<usize> parent_group = {}) -> Option<usize>;
+    static auto effect_count(const ComputedStyle &) -> unsigned;
+    static void group_effects(Vec<Layout::Draw> &, usize first, usize end, unsigned count);
     void defer_positioned(PositionedChild child);
     auto sticky_limits(const StickyBox &item, Rect port, Option<usize> scroller) const -> Layout::StickyPosition;
     void stack(Scalar width, Scalar height);
@@ -253,9 +268,10 @@ class DocumentLayout {
     void apply_transform(FragmentMark start, FragmentMark end, const ComputedStyle &format, Rect box);
     void apply_object_effects(FragmentMark start, FragmentMark end, const ComputedStyle &format, Rect box);
     auto scroll_extent(FragmentMark first, FragmentMark end, Point edge) const -> Point;
+    auto overflow_bounds(FragmentMark first, FragmentMark end, Rect port, BoxEdges padding = {}, Rect *measured = nullptr, bool item_margins = false) const -> Rect;
     auto scroll_offset(NodeId id) const -> Point;
-    void apply_overflow(NodeId id, Rect port, FragmentMark contents, FragmentMark end, Scalar extent);
-    void clip_overflow(Layout::Box &owner, FragmentMark contents, FragmentMark end, Rect port);
+    void apply_overflow(Layout::Box &owner, Rect port, FragmentMark contents, FragmentMark end);
+    void clip_overflow(Layout::Box &owner, FragmentMark contents, FragmentMark end, Rect border_box, Rect base, Rect port);
     void clip_fragments(FragmentMark contents, FragmentMark end, Rect port, Index rounded = no_node);
     void finish_block(FragmentMark start, FragmentMark end, const BlockFlow &flow, BoxEdges border, BoxEdges padding);
 
@@ -266,7 +282,8 @@ class DocumentLayout {
     auto image_tile(Rect box, Option<Size> natural, ObjectFit fit, ObjectPosition position, Scalar font,
                     BackgroundSize size = {}) const -> Rect;
     void draw_frame(NodeId id, const ComputedStyle &format, Rect box, CornerRadii radius);
-    void draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, CornerRadii radius);
+    static auto overflow_clip_edge(const ComputedStyle &format, Rect border, Rect port, Rect content, bool scroller) -> Rect;
+    void draw_image(const Layout::Box &owner, Rect content, Option<Size> natural);
 
     template <class F>
     void background_images(const ComputedStyle &style, F visit) const;
@@ -287,7 +304,7 @@ class DocumentLayout {
     auto measure_paragraph(const Paragraph &source, const ComputedStyle &style, Scalar width,
                            Option<IntrinsicWidth> intrinsic = {}, NodeId owner = no_node, slice<TextLineBand> line_bands = {})
         -> Result<rstd::sync::Arc<ParagraphLayout>, Error>;
-    void paint_generated(const ComputedStyle &format, Rect bounds, Scalar width);
+    void paint_generated(const ComputedStyle &format, Rect bounds, Scalar width, Option<usize> group = {});
     auto place_object(const Paragraph &source, usize index, Rect bounds, Scalar width) -> Result<empty, Error>;
 
     struct AtomicMetrics {
@@ -302,7 +319,7 @@ class DocumentLayout {
     struct InlineGeometry;
     auto position_inlines(const Paragraph &source, slice<InlineGeometry> geometry, Point origin, Scalar height) -> Result<empty, Error>;
     auto inline_content(Paragraph &paragraph, NodeId id, Scalar width, Link inherited_link, Index depth,
-                        Option<Scalar> height, Option<IntrinsicWidth> intrinsic = {}, Option<usize> container = {})
+                        Option<Scalar> height, Option<IntrinsicWidth> intrinsic = {}, InlineContainers containers = {})
         -> Result<empty, Error>;
     auto paragraph(Paragraph &source, const ComputedStyle &style, Point origin, Scalar width, NodeId owner = no_node,
                    Option<Scalar> *last_baseline = nullptr, slice<TextLineBand> line_bands = {})
@@ -385,7 +402,8 @@ class DocumentLayout {
         Vec<Row> rows;
         Vec<NodeId> captions;
         Vec<Range> groups, column_boxes;
-        Scalar caption_height {};
+        Scalar caption_top {}, caption_bottom {};
+        FragmentMark bottom_begin {}, grid_begin {};
         Size spacing {};
         Vec<Cell> cells;
         table::Columns columns;
@@ -410,6 +428,7 @@ class DocumentLayout {
                      rstd::uint64_t revision) -> Result<Scalar, Error>;
 #endif
     auto table_grid(NodeId id, Index depth) -> Result<TableGrid, Error>;
+    auto table_captions(TableGrid &grid, Point origin, Scalar width, Link link, Index depth) -> Result<empty, Error>;
     auto measure_columns(TableGrid &grid, Index depth) -> Result<empty, Error>;
     void collapse_borders(NodeId id, TableGrid &grid);
     void table_rules(const TableGrid &grid, Point origin, Scalar width, slice<Scalar> edges, slice<Scalar> tops, bool rtl);

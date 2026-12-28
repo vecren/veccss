@@ -107,12 +107,24 @@ void DocumentLayout::draw_frame(NodeId id, const ComputedStyle &format, Rect box
         result_.draws_.push({ .kind = Layout::Kind::Frame, .bounds = box, .radius = radius, .local = Some(document_.handle(id)), .foreground = true });
 }
 
-void DocumentLayout::draw_image(NodeId id, const ComputedStyle &format, Rect box, Option<Size> natural, CornerRadii radius) {
+void DocumentLayout::draw_image(const Layout::Box &owner, Rect box, Option<Size> natural) {
+    const auto id = owner.id;
+    const auto &format = style(id);
     if (format.visibility != Visibility::Visible || (natural && (!natural->width || !natural->height)))
         return;
     const auto &node = document_.node(id);
-    const auto tile = image_tile(box, natural, format.object_fit, format.object_position, format.font_size);
-    result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = box, .source = node.resource.clone(), .tile = tile, .rendering = format.image_rendering, .radius = radius, .local = (node.local_image || node.is_svg_viewport()) ? Some(document_.handle(id)) : None<NodeHandle>() });
+    auto tile = image_tile(box, natural, format.object_fit, format.object_position, format.font_size);
+    auto radius = inner_radius(owner.bounds, box, corner_radius(owner.bounds, format));
+    if (node.is_svg_viewport()) {
+        const auto port = inset(owner.bounds, { owner.border.y, owner.trailing.x, owner.trailing.y, owner.border.x });
+        const auto edge = overflow_clip_edge(format, owner.bounds, port, box, false);
+        tile.x += box.x - edge.x;
+        tile.y += box.y - edge.y;
+        radius = inner_radius(port, edge, inner_radius(owner.bounds, port, corner_radius(owner.bounds, format)));
+        result_.draws_.push({ .kind = Layout::Kind::InlineSvg, .bounds = edge, .tile = tile, .radius = radius, .local = Some(document_.handle(id)) });
+        return;
+    }
+    result_.draws_.push({ .kind = Layout::Kind::Image, .bounds = box, .source = node.resource.clone(), .tile = tile, .rendering = format.image_rendering, .radius = radius, .local = node.local_image ? Some(document_.handle(id)) : None<NodeHandle>() });
 }
 
 template <class F>
@@ -225,12 +237,14 @@ void DocumentLayout::reserve_shadows(const ComputedStyle &style, bool inner) {
 
 auto DocumentLayout::reserve_decoration(BoxEdges border, const ComputedStyle &style, bool shared) -> usize {
     const auto first = result_.draws_.len();
-    if (style.visibility != Visibility::Visible)
-        return first;
-    if (style.has_mask()) {
+    if (style.visibility == Visibility::Visible && style.has_mask()) {
         const auto &mask = **style.mask;
         result_.draws_.push({ .kind = Layout::Kind::Mask, .color = style.color, .source = mask.image.source.clone(), .repeat = mask.geometry.repeat, .rendering = style.image_rendering, .gradient = mask.image.gradient.clone() });
     }
+    if (!style.filters.is_empty())
+        result_.draws_.push({ .kind = Layout::Kind::Filter, .color = style.color, .filters = style.filters.clone() });
+    if (style.visibility != Visibility::Visible)
+        return first;
     if (style.backdrop_blur && *style.backdrop_blur > 0)
         result_.draws_.push({ .kind = Layout::Kind::Backdrop, .backdrop_sigma = *style.backdrop_blur });
     if (!shared)
@@ -261,25 +275,26 @@ auto DocumentLayout::reserve_decoration(BoxEdges border, const ComputedStyle &st
                                                                          : Layout::Kind::Fill;
         result_.draws_.push({ kind, {}, color });
     }
-    if (style.has_mask())
-        result_.draws_[first].masked_draws = result_.draws_.len() - first - usize(1);
+    group_effects(result_.draws_, first, result_.draws_.len(), effect_count(style));
     return first;
 }
 
 void DocumentLayout::update_decoration(usize first_draw, Rect bounds, BoxEdges border, BoxEdges padding, const ComputedStyle &style,
                                        bool shared, const Layout::GlyphRun *inline_run) {
-    if (style.visibility != Visibility::Visible)
-        return;
     auto index = first_draw;
     const bool rounded = !shared && rounded_border(border, style);
     const auto radius = corner_radius(bounds, style);
-    if (style.has_mask()) {
+    if (style.visibility == Visibility::Visible && style.has_mask()) {
         auto &mask = result_.draws_[index++];
         const auto &layer = (*style.mask)->geometry;
         const BackgroundBoxes boxes { bounds, border, padding };
         mask.bounds = boxes.area(layer.clip);
         position_layer(mask, layer, (*style.mask)->image.source.as_str(), boxes.area(layer.origin), style.font_size);
     }
+    if (!style.filters.is_empty())
+        result_.draws_[index++].bounds = bounds;
+    if (style.visibility != Visibility::Visible)
+        return;
     if (style.backdrop_blur && *style.backdrop_blur > 0) {
         auto &draw = result_.draws_[index++];
         draw.bounds = bounds;

@@ -1,21 +1,15 @@
 module veccss;
 import rstd;
 import :model;
+import :css;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
 
 namespace veccss {
-auto Document::supports_selection_type(ref<str> type) const -> bool {
-    for (auto excluded : { "hidden"_str, "email"_str, "date"_str, "month"_str, "week"_str, "time"_str, "datetime-local"_str, "number"_str, "range"_str, "color"_str, "checkbox"_str, "radio"_str, "file"_str, "submit"_str, "image"_str, "reset"_str, "button"_str })
-        if (names_equal(type, excluded))
-            return false;
-    return true;
-}
-
 auto Document::supports_text_selection(NodeId id) const -> bool {
     return node(id).role == ContentRole::TextArea ||
-           (node(id).role == ContentRole::TextInput && supports_selection_type(unqualified_attribute(id, "type"_str).unwrap_or(""_str)));
+           (node(id).role == ContentRole::TextInput && input_type(id).selectable);
 }
 
 auto Document::form_associated(NodeId id) const -> bool {
@@ -42,28 +36,48 @@ auto Document::text_selection(NodeId id) const -> TextControlSelection {
     return control_state(id).text_selection;
 }
 
-void Document::update_control_input(NodeId id, ref<str> name, ref<str> previous) {
-    auto state = controls_.get_mut(id);
-    if (!state)
+void Document::update_control_input(NodeId id, ref<str> name, const InputType &previous) {
+    using Mode = InputValueMode;
+    const auto &type = input_type(id);
+    const bool changed_type = &previous != &type;
+    if (type.mode != Mode::Value) {
+        if (!changed_type)
+            return;
+        auto &state = edit_control(id);
+        auto old = rstd::exchange(state.value, None<String>());
+        const bool reflect = previous.mode == Mode::Value && type.mode != Mode::Filename && state.dirty_value;
+        state.dirty_value = false;
+        state.number = None();
+        state.text_selection = {};
+        if (reflect && old && !old->as_str()->is_empty())
+            set_attribute(id, "value"_str, old->as_str());
         return;
-    auto &item = ***state;
-    if (names_equal(name, "type"_str)) {
-        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
-        if (names_equal(type, "url"_str) && !names_equal(previous, type) && item.value)
-            item.value = Some(String::make(item.value->as_str().trim_ascii()));
-        if (!supports_selection_type(previous) && supports_selection_type(type))
-            item.text_selection = {};
-        else
-            set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
-    } else if (names_equal(name, "value"_str) && !item.value) {
-        set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
     }
+    const auto &state = control_state(id);
+    const bool value = names_equal(name, "value"_str);
+    const bool limit = type.numeric == InputNumber::Range &&
+                       (names_equal(name, "min"_str) || names_equal(name, "max"_str) || names_equal(name, "step"_str));
+    const bool multiple = type.name == "email"_str && names_equal(name, "multiple"_str);
+    if (!changed_type && !limit && !multiple && !(value && (!state.dirty_value || type.numeric == InputNumber::Range)))
+        return;
+    const bool dirty = previous.mode == Mode::Value && state.dirty_value;
+    const auto selection = state.text_selection;
+    const auto raw = dirty && state.value ? state.value->as_str() : unqualified_attribute(id, "value"_str).unwrap_or(""_str);
+    set_input_value(id, raw, dirty, ControlValueSource::Script);
+    if (changed_type && !previous.selectable && type.selectable)
+        edit_control(id).text_selection = {};
+    else if (type.selectable)
+        set_text_selection(id, selection.directed(), selection.backward);
 }
 
 void Document::reset_control(NodeId id) {
     if (auto state = controls_.get_mut(id)) {
         auto &item = ***state;
         item.value = None();
+        item.number = None();
+        item.dirty_value = false;
+        if (node(id).role == ContentRole::TextInput)
+            update_control_input(id, "value"_str, input_type(id));
         if (control_kind(id) == ControlKind::Text)
             set_text_selection(id, item.text_selection.directed(), item.text_selection.backward);
         item.checked = None();
@@ -81,6 +95,43 @@ void Document::set_control_checked(NodeId id, bool checked, bool dirty) {
     item.dirty_checked = dirty;
     if (checked)
         reconcile_radio(id);
+}
+
+void Document::cancel_radio_activation(NodeId id, NodeId previous) {
+    if (!contains(id))
+        return;
+    set_control_checked(id, false);
+    if (previous == no_node || control_kind(previous) != ControlKind::Radio)
+        return;
+    // A click listener may have changed type or moved a radio to another group.
+    for (auto peer : radio_peers(id)) {
+        if (peer != previous)
+            continue;
+        if (control_kind(id) == ControlKind::Radio || checked_radio(previous) == no_node)
+            set_control_checked(previous, true);
+        return;
+    }
+}
+
+void Document::set_control_indeterminate(NodeId id, bool indeterminate) {
+    if (contains(id) && node(id).role == ContentRole::TextInput)
+        edit_control(id).indeterminate = indeterminate;
+}
+
+auto Document::interactive_content(NodeId id) const -> bool {
+    if (!contains(id) || !node(id).is_html())
+        return false;
+    const auto kind = control_kind(id);
+    if (kind != ControlKind::None)
+        return kind != ControlKind::Hidden;
+    const auto name = node(id).name.as_str();
+    if (name == "a"_str)
+        return unqualified_attribute(id, "href"_str).is_some();
+    if (name == "img"_str && unqualified_attribute(id, "usemap"_str))
+        return true;
+    if (name == "audio"_str || name == "video"_str || name == "img"_str)
+        return unqualified_attribute(id, "controls"_str).is_some();
+    return name == "details"_str || name == "embed"_str || name == "iframe"_str || name == "label"_str;
 }
 
 auto Document::set_selected_option(NodeId id, NodeId option) -> bool {
@@ -131,10 +182,57 @@ auto Document::set_control_value(NodeId id, ref<str> value, ControlValueSource s
         set_selected_option(id, no_node);
         return previous != no_node;
     }
-    if (source == ControlValueSource::Script && node(id).role == ContentRole::TextInput &&
-        names_equal(unqualified_attribute(id, "type"_str).unwrap_or(""_str), "url"_str))
-        value = value.trim_ascii();
-    auto next = normalize_control_input(id, value);
+    if (node(id).role == ContentRole::TextInput) {
+        const auto mode = input_type(id).mode;
+        if (mode == InputValueMode::Filename)
+            return false;
+        if (mode != InputValueMode::Value) {
+            const bool changed = control_value(id) != value;
+            set_attribute(id, "value"_str, value);
+            return changed;
+        }
+        return set_input_value(id, value, true, source);
+    }
+    return store_control_value(id, normalize_control_input(id, value), None(), true);
+}
+
+auto Document::set_input_value(NodeId id, ref<str> value, bool dirty, ControlValueSource source) -> bool {
+    if (auto changed = set_numeric_value(id, value, dirty))
+        return *changed;
+    const auto type = input_type(id).name;
+    if (type == "color"_str) {
+        const auto color = parse_color(value).unwrap_or(Color { 0, 0, 0, 255 });
+        auto hex = String::make("#"_str);
+        constexpr char digits[] = "0123456789abcdef";
+        for (const unsigned component : { color.red, color.green, color.blue }) {
+            hex.push_ascii(digits[component >> 4]);
+            hex.push_ascii(digits[component & 15]);
+        }
+        return store_control_value(id, rstd::move(hex), None(), dirty);
+    }
+    auto text = normalized_lines(value, false);
+    if (source == ControlValueSource::Script && (type == "url"_str || type == "email"_str)) {
+        if (type == "email"_str && unqualified_attribute(id, "multiple"_str)) {
+            String list;
+            const auto bytes = text.as_str()->as_bytes();
+            usize start {};
+            for (usize i {}; i <= bytes.len(); ++i) {
+                if (i < bytes.len() && bytes[i] != u8(','))
+                    continue;
+                if (start != usize())
+                    list.push_ascii(',');
+                list.push_str(text.as_str()[Range<usize> { start, i }].trim_ascii());
+                start = i + usize(1);
+            }
+            text = rstd::move(list);
+        } else {
+            text = String::make(text.as_str().trim_ascii());
+        }
+    }
+    return store_control_value(id, rstd::move(text), None(), dirty);
+}
+
+auto Document::store_control_value(NodeId id, String next, Option<double> number, bool dirty) -> bool {
     const bool changed = next.as_str() != control_value(id);
     auto &field = edit_control(id);
     if (changed && control_kind(id) == ControlKind::Text) {
@@ -142,6 +240,8 @@ auto Document::set_control_value(NodeId id, ref<str> value, ControlValueSource s
         field.text_selection = { end, end };
     }
     field.value = Some(rstd::move(next));
+    field.number = number;
+    field.dirty_value = dirty;
     return changed;
 }
 
@@ -169,7 +269,7 @@ auto Document::form_entries(NodeId form, NodeId submitter) const -> Result<Vec<F
         return Err(Error::InvalidInput);
     Vec<FormEntry> entries;
     usize bytes {};
-    auto append = [&](ref<str> key, ref<str> value, bool file = false) {
+    auto append = [&](ref<str> key, ref<str> value, NodeId file = no_node) {
         bytes += key->len() + value->len();
         if (bytes > usize(16 * 1024 * 1024))
             return false;
@@ -208,10 +308,9 @@ auto Document::form_entries(NodeId form, NodeId submitter) const -> Result<Vec<F
             }
             continue;
         }
-        const auto type = unqualified_attribute(id, "type"_str).unwrap_or(""_str);
-        const bool file = node(id).role == ContentRole::TextInput && names_equal(type, "file"_str);
+        const bool file = node(id).role == ContentRole::TextInput && input_type(id).mode == InputValueMode::Filename;
         const bool charset = kind == ControlKind::Hidden && names_equal(name, "_charset_"_str);
-        if (!append(name, charset ? "UTF-8"_str : control_value(id), file))
+        if (!append(name, charset ? "UTF-8"_str : control_value(id), file ? id : no_node))
             return Err(Error::Limit);
         if (kind == ControlKind::Text) {
             auto dir = unqualified_attribute(id, "dirname"_str);

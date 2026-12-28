@@ -12,6 +12,8 @@ using namespace rstd::literals;
 
 namespace veccss::css {
 void serialize_value(String &result, const Declaration &declaration) {
+    if (declaration.will_change)
+        return result.push_str((*declaration.will_change)->names.as_str());
     if (!declaration.numbers.is_empty())
         return result.push_str(declaration.value.as_str());
     if (declaration.property == P::FeatureSettings && declaration.resolved == Resolution::Specified)
@@ -50,11 +52,16 @@ void serialize_value(String &result, const Declaration &declaration) {
     }
 }
 
-auto serialize_declarations(slice<Declaration> entries) -> String {
+namespace {
+auto declaration_ref(const Declaration &entry) -> const Declaration & { return entry; }
+auto declaration_ref(const rstd::sync::Arc<Declaration> &entry) -> const Declaration & { return *entry; }
+
+auto serialize_list(const auto &entries) -> String {
     String result;
     auto previous = ""_str;
     const Declaration *x {}, *y {};
-    for (const auto &entry : entries) {
+    for (const auto &item : entries) {
+        const auto &entry = declaration_ref(item);
         if (entry.property == P::OverflowX)
             x = &entry;
         if (entry.property == P::OverflowY)
@@ -62,7 +69,8 @@ auto serialize_declarations(slice<Declaration> entries) -> String {
     }
     const bool combine = x && y && x->important == y->important && x->resolved == y->resolved &&
                          x->name.is_empty() && y->name.is_empty();
-    for (const auto &entry : entries) {
+    for (const auto &item : entries) {
+        const auto &entry = declaration_ref(item);
         if (combine && &entry == y)
             continue;
         if (!entry.name.is_empty() && previous == entry.name.as_str())
@@ -85,19 +93,16 @@ auto serialize_declarations(slice<Declaration> entries) -> String {
     return result;
 }
 
+}
+
+auto serialize_declarations(slice<Declaration> entries) -> String { return serialize_list(entries); }
+auto serialize_declarations(slice<rstd::sync::Arc<Declaration>> entries) -> String { return serialize_list(entries); }
 } // namespace veccss::css
 
 namespace veccss {
 using namespace css;
 
 StyleDeclaration::State::State(ref<str> text) : source(String::make(text)), entries(inline_properties(text)) {}
-
-auto StyleDeclaration::State::get(Property property) const -> const Declaration * {
-    for (const auto &entry : entries)
-        if (entry.property == property)
-            return &entry;
-    return nullptr;
-}
 
 auto StyleDeclaration::State::edit(ref<str> name, ref<str> value, bool important) -> bool {
     Vec<Declaration> changes;
@@ -119,9 +124,19 @@ auto StyleDeclaration::State::edit(ref<str> name, ref<str> value, bool important
     return changed;
 }
 
-auto StyleDeclaration::State::read(ref<str> name, String *value) const -> bool {
+namespace {
+auto read_property(const auto &entries, ref<str> name, String *value) -> bool {
+    auto get = [&](Property property) -> const Declaration * {
+        for (const auto &item : entries) {
+            const auto &entry = declaration_ref(item);
+            if (entry.property == property)
+                return &entry;
+        }
+        return nullptr;
+    };
     if (custom_name(name)) {
-        for (const auto &entry : entries) {
+        for (const auto &item : entries) {
+            const auto &entry = declaration_ref(item);
             if (entry.property != P::Custom || entry.name.as_str() != name)
                 continue;
             if (value)
@@ -150,6 +165,43 @@ auto StyleDeclaration::State::read(ref<str> name, String *value) const -> bool {
     const auto important = members[usize()]->important;
     if (!value)
         return important;
+    if (same_keyword(name, "transition"_str)) {
+        TransitionLists lists;
+        const auto &first = *members[usize()];
+        for (const auto *part : members) {
+            if (part->resolved != first.resolved || part->name != first.name)
+                return important;
+            if (part->property == P::TransitionTimingFunction)
+                lists.curves = part->easing.clone();
+            else
+                lists.*transition_member(part->property) = part->transitions.clone();
+        }
+        *value = first.resolved != Resolution::Specified || !first.name.is_empty() ? first.value.clone() : transition_shorthand({}, lists, true);
+        return important;
+    }
+    if (same_keyword(name, "animation"_str)) {
+        AnimationStyle style;
+        EasingList curves;
+        const auto &first = *members[usize()];
+        for (const auto *part : members) {
+            if (part->resolved != first.resolved || part->name != first.name)
+                return important;
+            if (part->property == P::AnimationTimingFunction)
+                curves = part->easing.clone();
+            else
+                style.*animation_member(part->property) = part->animation.clone();
+        }
+        *value = first.resolved != Resolution::Specified || !first.name.is_empty() ? first.value.clone() : animation_shorthand(style, curves, true);
+        return important;
+    }
+    if (same_keyword(name, "animation-range"_str)) {
+        const auto &start = *members[usize()], &end = *members[usize(1)];
+        if (start.resolved == Resolution::Specified && end.resolved == Resolution::Specified && start.name.is_empty() && end.name.is_empty())
+            *value = animation_range(start.animation, end.animation);
+        else if (start.value == end.value)
+            *value = start.value.clone();
+        return important;
+    }
     if (same_keyword(name, "border-radius"_str)) {
         const auto resolved = members[usize()]->resolved;
         for (const auto *part : members)
@@ -180,6 +232,18 @@ auto StyleDeclaration::State::read(ref<str> name, String *value) const -> bool {
         serialize_value(*value, *members[i]);
     }
     return important;
+}
+
+}
+
+auto css::property_value(slice<rstd::sync::Arc<Declaration>> entries, ref<str> name) -> String {
+    String value;
+    read_property(entries, name, &value);
+    return value;
+}
+
+auto StyleDeclaration::State::read(ref<str> name, String *value) const -> bool {
+    return read_property(entries, name, value);
 }
 
 StyleDeclaration::StyleDeclaration(ref<str> text) : state_(Box<State>::make(text)) {}

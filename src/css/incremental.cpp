@@ -7,6 +7,7 @@ import :css.rule_index;
 import :css.selector;
 import :css.inline_cache;
 import :css.stylesheet;
+import :css.effects;
 
 using namespace rstd::prelude;
 using namespace rstd::literals;
@@ -30,26 +31,30 @@ struct StyleCache::State {
         }
     };
     struct Flags {
-        rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {};
+        rstd::uint64_t generation {}, parent_version {}, children_version {}, subtree_revision {}, removal_revision {};
         NodeId parent { no_node }, previous { no_node };
-        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, checked_radio {};
+        bool last {}, dirty {}, siblings {}, children_changed {}, new_text {}, checked_radio {}, indeterminate {};
         Option<bool> validity;
         Scalar base_opacity { 1 };
         bool rendered {};
     };
     const Document *owner {};
-    rstd::uint64_t radio_revision {};
+    rstd::uint64_t radio_revision {}, removal_revision {};
     rstd::uint64_t revision {};
     Option<Scalar> width, height;
     Vec<Source> sources;
     unsigned adjacent {};
     bool first_child {}, last_child {}, empty_selector {};
-    bool validity_selector {};
-    bool focus_selector {}, within_selector {}, hover_selector {}, active_selector {}, focus_visible {};
+    bool validity_selector {}, indeterminate_selector {};
+    bool target_selector {}, focus_selector {}, within_selector {}, hover_selector {}, active_selector {}, focus_visible {};
+    NodeHandle previous_target {};
     Vec<NodeHandle> focus_chain, within_chain, hover_chain, active_chain;
     Vec<const Compound *> forward_siblings, reverse_siblings, filtered_siblings;
     RelativeAnchors anchors;
     Vec<OpacityChange> opacity_changes;
+    StyleEffects effects;
+    Vec<AnimationChange> animation_changes;
+    rstd::collections::HashMap<NodeId, AnimationChange> active_animations;
     struct OpacityEffect {
         const Document *owner;
         NodeHandle target;
@@ -80,11 +85,13 @@ struct StyleCache::State {
                 first_child |= condition.match == Match::FirstChild;
                 last_child |= condition.match == Match::LastChild;
                 empty_selector |= condition.match == Match::Empty;
+                target_selector |= condition.match == Match::Target;
                 focus_selector |= condition.match == Match::Focus || condition.match == Match::FocusVisible;
                 within_selector |= condition.match == Match::FocusWithin;
                 hover_selector |= condition.match == Match::Hover;
                 active_selector |= condition.match == Match::Active;
                 validity_selector |= condition.match == Match::Valid || condition.match == Match::Invalid;
+                indeterminate_selector |= condition.match == Match::Indeterminate;
             }
             for (const auto &predicate : part.predicates) {
                 if (predicate.kind == Function::Nth) {
@@ -146,7 +153,8 @@ struct StyleCache::State {
         sources.clear();
         adjacent = 0;
         first_child = last_child = empty_selector = false;
-        validity_selector = focus_selector = within_selector = hover_selector = active_selector = false;
+        indeterminate_selector = false;
+        validity_selector = target_selector = focus_selector = within_selector = hover_selector = active_selector = false;
         forward_siblings.clear();
         reverse_siblings.clear();
         filtered_siblings.clear();
@@ -162,6 +170,7 @@ struct StyleCache::State {
             return;
         }
 #endif
+        previous_target = {};
         focus_chain.clear();
         within_chain.clear();
         hover_chain.clear();
@@ -169,31 +178,106 @@ struct StyleCache::State {
         invalidate(document.root());
     }
 
+    static auto animation_timing(const AnimationStyle &style, const EasingList &curves, usize index) -> AnimationTiming {
+        AnimationTiming timing;
+        const auto copy = [&](const AnimationList &values, auto member) {
+            if (values)
+                timing.*member = (**values)[index % (**values).len()].timing.*member;
+        };
+        copy(style.durations, &AnimationTiming::duration_ms);
+        copy(style.delays, &AnimationTiming::delay_ms);
+        copy(style.iterations, &AnimationTiming::iterations);
+        copy(style.directions, &AnimationTiming::direction);
+        copy(style.fills, &AnimationTiming::fill);
+        copy(style.states, &AnimationTiming::paused);
+        copy(style.compositions, &AnimationTiming::composite);
+        copy(style.timelines, &AnimationTiming::timeline);
+        if (curves)
+            timing.easing = (**curves)[index % (**curves).len()];
+        return timing;
+    }
+
+    void update_animations(const Document &document, NodeId id, const ComputedStyle &style,
+                           bool parent_rendered, const StyleResolver::Resolved &result) {
+        const auto target = document.handle(id);
+        const auto old = active_animations.get(id);
+        const auto previous = old && (*old)->target == target ? (**(*old)->animations).as_slice() : slice<StyleAnimation> {};
+        Vec<StyleAnimation> next;
+        usize count {};
+        const auto copy_previous = [&] {
+            while (next.len() < count) {
+                const auto &item = previous[next.len()];
+                next.push({ item.rule.clone(), item.timing, item.index });
+            }
+        };
+        if (parent_rendered && style.animation && (**style.animation).names) {
+            const auto &lists = **style.animation;
+            const auto &names = **lists.names;
+            for (usize i {}; i < names.len(); ++i) {
+                if (!names[i].name)
+                    continue;
+                const auto *rule = resolver.animation_rule(document, id, *names[i].name);
+                if (!rule)
+                    continue;
+                if (!result.displayed && !result.exiting && !(result.accepts_display && (**rule).animates_display) &&
+                    !((**rule).animates_variables && !previous.is_empty()))
+                    continue;
+                const auto timing = animation_timing(lists, style.animation_timing, i);
+                // Opacity sampling itself invalidates style. Share the old list until the first actual change.
+                if (!next.is_empty() || count >= previous.len() || previous[count].index != i ||
+                    &*previous[count].rule != &**rule || previous[count].timing != timing) {
+                    copy_previous();
+                    next.push({ rule->clone(), timing, i });
+                }
+                ++count;
+            }
+        }
+        if (next.is_empty() && previous.len() == count)
+            return;
+        if (count == usize()) {
+            active_animations.remove(id);
+            animation_changes.push({ target, {} });
+            return;
+        }
+        copy_previous();
+        auto animations = Some(rstd::sync::Arc<Vec<StyleAnimation>>::make(rstd::move(next)));
+        animation_changes.push({ target, animations.clone() });
+        active_animations.insert(NodeId(id), { target, rstd::move(animations) });
+    }
+
     void resolve(const Document &document, NodeId id, StylePass &pass) {
         auto &style = resolver.styles[usize(id)];
         auto &info = flags[usize(id)];
         const auto &node = document.node(id);
         const auto before = style.opacity;
-        const bool had_transition = style.transition.includes_opacity() && style.transition.duration_ms + style.transition.delay_ms > 0;
+        const auto parent = document.layout_parent(id);
+        pass.parent_rendered = parent != no_node && flags[usize(parent)].rendered;
+        pass.track_transitions = node.kind == NodeKind::Element && info.rendered && info.generation == node.generation &&
+                                 !document.removed_since(id, info.removal_revision);
         const auto result = resolver.resolve(document, id, pass);
+        info.removal_revision = document.removal_revision();
         const bool rendered = node.kind == NodeKind::Document ||
-                              (result.displayed && result.parent != no_node && flags[usize(result.parent)].rendered);
-        if (node.kind == NodeKind::Element && info.rendered && info.generation == node.generation) {
-            const auto &transition = style.transition;
-            const bool allowed = rendered && transition.includes_opacity();
+                              (pass.parent_rendered && (style.display != Display::None || result.exiting));
+        if (pass.previous) {
+            const auto old = pass.previous->transition.matching(TransitionProperty::Opacity);
+            const bool had_transition = old && old->duration_ms + old->delay_ms > 0;
+            const auto transition = style.transition.matching(TransitionProperty::Opacity);
+            const bool allowed = rendered && transition && transition->duration_ms + transition->delay_ms > 0;
             if (info.base_opacity != style.opacity || (had_transition && !allowed)) {
-                const bool start = allowed && transition.duration_ms + transition.delay_ms > 0 && before != style.opacity;
+                const bool start = allowed && before != style.opacity;
                 if (start || had_transition)
-                    opacity_changes.push({ document.handle(id), before, style.opacity, transition, !start });
+                    opacity_changes.push({ document.handle(id), before, style.opacity, start ? *transition : *old, !start });
             }
         }
+        if (node.kind == NodeKind::Element && (style.animation || !active_animations.is_empty()))
+            update_animations(document, id, style, pass.parent_rendered, result);
         info.base_opacity = style.opacity;
         info.rendered = rendered;
         if (!opacity_effects.is_empty()) {
             auto effect = opacity_effects.get_mut(id);
             if (effect && (*effect)->owner == &document && (*effect)->target == document.handle(id)) {
                 (*effect)->base = style.opacity;
-                if (result.accepts_opacity) {
+                if (result.accepts_opacity || (*effect)->sample.transition) {
                     const auto sample = (*effect)->sample;
                     const auto value = sample.underlying * style.opacity + sample.value;
                     style.opacity = rstd::cmp::min(1., rstd::cmp::max(0., value));
@@ -440,6 +524,29 @@ struct StyleCache::State {
     auto update(const Document &document, slice<StyleSheet> sheets, Option<Scalar> viewport_width,
                 Option<Scalar> viewport_height) -> usize {
         opacity_changes.clear();
+        effects.begin(document, removal_revision);
+        if (!opacity_effects.is_empty())
+            opacity_effects.retain([&](NodeId id, const OpacityEffect &entry) {
+                if (entry.owner != &document || document.handle(id) != entry.target)
+                    return false;
+                if (entry.sample.transition && document.removed_since(id, removal_revision))
+                    opacity_changes.push({ entry.target, 0, 0, { TransitionProperty::Opacity }, true });
+                return true;
+            });
+        animation_changes.clear();
+        if (owner != &document)
+            active_animations.clear();
+        else if (!active_animations.is_empty())
+            active_animations.retain([&](NodeId id, const AnimationChange &change) {
+                if (!document.contains(id) || document.handle(id) != change.target)
+                    return false;
+                if (!document.removed_since(id, removal_revision))
+                    return true;
+                animation_changes.push({ change.target, {} });
+                invalidate(id);
+                return false;
+            });
+        removal_revision = document.removal_revision();
         // A retained layout can outlive the StyleCache that produced it.
         static rstd::sync::atomic::Atomic<u64> next { u64(1) };
         revision = next.fetch_add(u64(1), rstd::sync::atomic::Ordering::Relaxed).to_primitive();
@@ -450,11 +557,23 @@ struct StyleCache::State {
         });
         update_rules(document, sheets, viewport_width, viewport_height);
         // A form and its radio groups can span otherwise unrelated branches.
-        if (validity_selector && !flags[usize(document.root())].dirty && (!pending.is_empty() || !groups_changed.is_empty())) {
+        if ((validity_selector || indeterminate_selector) && !flags[usize(document.root())].dirty &&
+            (!pending.is_empty() || !groups_changed.is_empty())) {
             for (usize i {}; i < nodes.len(); ++i) {
                 const auto id = NodeId(i.to_primitive());
-                if (nodes[i].is_html() && flags[i].validity != document.validity(id))
+                if (nodes[i].is_html() && ((validity_selector && flags[i].validity != document.validity(id)) ||
+                                           (indeterminate_selector && flags[i].indeterminate != document.matches_indeterminate(id))))
                     invalidate(id);
+            }
+        }
+        if (target_selector) {
+            const auto current = document.handle(document.target_element());
+            if (previous_target != current) {
+                if (previous_target.id != no_node && previous_target == document.handle(previous_target.id))
+                    invalidate(previous_target.id);
+                if (current.id != no_node)
+                    invalidate(current.id);
+                previous_target = current;
             }
         }
         if (focus_selector)
@@ -486,13 +605,15 @@ struct StyleCache::State {
         usize computed {};
         if (flags[usize(document.root())].dirty)
             anchors = {};
-        StylePass pass { .relative = { &anchors }, .inline_cache = &inline_styles };
+        StylePass pass { .relative = { &anchors }, .inline_cache = &inline_styles, .effects = &effects };
         auto resolve_subtree = [&](NodeId start) {
             auto cursor = document.shadow_including_subtree(start);
             while (auto id = cursor.next()) {
                 resolve(document, *id, pass);
                 if (validity_selector)
                     flags[usize(*id)].validity = document.validity(*id);
+                if (indeterminate_selector)
+                    flags[usize(*id)].indeterminate = document.matches_indeterminate(*id);
                 flags[usize(*id)].checked_radio = document.control_kind(*id) == ControlKind::Radio && document.control_checked(*id);
                 flags[usize(*id)].subtree_revision = revision;
                 track_children(document, *id, false);
@@ -564,6 +685,19 @@ auto StyleCache::set_animated_opacity(const Document &document, NodeId id, Optio
     return true;
 }
 auto StyleCache::opacity_changes() const -> slice<OpacityChange> { return state_->opacity_changes.as_slice(); }
+auto StyleCache::transition_changes() const -> slice<TransitionChange> { return state_->effects.changes.as_slice(); }
+auto StyleCache::set_animation_sample(const Document &document, NodeId id, StyleSample sample) -> bool {
+    if (!state_->effects.set(document, id, rstd::move(sample)))
+        return false;
+    invalidate(id);
+    return true;
+}
+auto StyleCache::underlying_value(NodeId id, TransitionProperty property) const -> String {
+    if (const auto *base = state_->effects.underlying(id, property))
+        return base->text(property);
+    return StyleEndpoint::read(state_->resolver.styles[usize(id)], property).text(property);
+}
+auto StyleCache::animation_changes() const -> slice<AnimationChange> { return state_->animation_changes.as_slice(); }
 
 auto StyleCache::underlying_opacity(NodeId id) const -> Scalar {
     if (auto effect = state_->opacity_effects.get(id);

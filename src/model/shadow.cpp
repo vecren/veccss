@@ -16,7 +16,9 @@ auto Document::retarget(NodeId target, NodeId against) const -> NodeId {
     return no_node;
 }
 
-void Document::invalidate_children(NodeId parent) {
+void Document::invalidate_children(NodeId parent, NodeId changed) {
+    if (!associated_radios_.is_empty())
+        refresh_radio_owners(changed);
     hover_path_.clear();
     if (!disclosure_order_.is_empty())
         disclosure_order_.remove(parent);
