@@ -179,11 +179,11 @@ auto DocumentLayout::flex(NodeId id, Point origin, Scalar width, Option<Scalar> 
             item.basis = content_size(basis, main, format.font_size, row ? horizontal : vertical, format.border_box);
         item.limits = row ? width_limits(format, width, horizontal) : height_limits(format, height, vertical);
         const bool fit_cross = !row && format.width.unit == LengthUnit::Auto && (item.align != FlexAlign::Stretch || flex.wrap);
-        const ImageSize image { row && node.has_image() ? measurement.intrinsic_size(child) : None<Size>(), format };
+        const ImageSize image { row && node.has_image() ? measurement.intrinsic_size(child) : ImageDimensions {}, format };
         if (row && node.has_image() && image.ratio > 0) {
             const auto cross = content_height_basis(format, height, vertical, margin.vertical(), !flex.wrap && item.align == FlexAlign::Stretch);
             const auto vertical_limits = height_limits(format, height, vertical);
-            const auto automatic = image.automatic_width(cross, vertical_limits, format.font_size);
+            const auto automatic = image.automatic_width(cross, vertical_limits, format.font_size, width - item.extras);
             if (!definite)
                 item.basis = automatic;
             if (format.min_width.unit == LengthUnit::Auto && !scrollable(format.overflow_x) && image.natural) {

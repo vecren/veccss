@@ -35,8 +35,10 @@ struct Decorations {
 };
 
 struct Transform {
-    Scalar scale { 1 };
-    Vec<Length> x, y;
+    LinearTransform linear;
+    Scalar degrees {}, scale_z { 1 };
+    Option<Scalar> rotation;
+    Vec<Length> x, y, x_from_y, y_from_x;
 };
 
 struct Computation {
@@ -113,6 +115,7 @@ auto valid(Property property, ref<str> value) -> bool;
 auto calculation(ref<str> value) -> Option<Calculation>;
 auto calculated_length(ref<str> value) -> Option<Length>;
 auto nonnegative_length(ref<str> value, bool allow_auto = false) -> Option<Length>;
-auto transform_list(ref<str> value) -> Option<Transform>;
+auto transform_list(Property property, ref<str> value) -> Option<Transform>;
+auto rotation(Scalar degrees) -> LinearTransform;
 
 } // namespace veccss::css

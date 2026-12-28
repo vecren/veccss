@@ -24,6 +24,7 @@ struct Declaration {
     Resolution resolved { resolution(value.as_str()) };
     int grid_line {};
     Index grid_span {};
+    GridAutoFlow grid_flow;
     GridLineName grid_name;
     GridRepeat grid_repeat;
     GridLineList grid_lines;

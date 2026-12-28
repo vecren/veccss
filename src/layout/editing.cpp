@@ -158,7 +158,7 @@ auto Layout::text_range(NodeId id, Point point, bool word) const -> Option<TextR
     if (id == no_node)
         return None();
     for (const auto &draw : draws_) {
-        if (draw.editor != id || !draw.paragraph || draw.scale == 0)
+        if (draw.editor != id || !draw.paragraph || !draw.transform().invertible())
             continue;
         const auto &line = **draw.paragraph;
         if (!line.hit)

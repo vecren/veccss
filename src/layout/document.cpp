@@ -202,13 +202,14 @@ auto DocumentLayout::layout_document(Scalar width) -> Result<Layout, Error> {
     for (auto &box : result_.boxes_) {
         const auto &format = style(box.id);
         box.pointer_events = format.pointer_events && format.visibility == Visibility::Visible;
-        box.radius = corner_radius(box.bounds, format).scaled(box.transform.scale);
+        box.radius = corner_radius(box.bounds, format);
         if (box.overflow_clip != no_node) {
             // Resolve once after placement, scrolling and all ancestor transforms.
             auto &clip = result_.rounded_clips_[usize(box.overflow_clip)];
             clip.parent = box.rounded_clip;
-            clip.shape.bounds = box.geometry().padding_box;
-            clip.shape.radius = clip.shape.radius.scaled(box.transform.scale);
+            const auto geometry = box.geometry();
+            clip.shape.bounds = { 0, 0, geometry.padding_size.width, geometry.padding_size.height };
+            clip.shape.mapping = geometry.padding_transform();
         }
     }
     result_.size_ = { width, height.unwrap() };

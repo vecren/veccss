@@ -31,7 +31,7 @@ auto DocumentLayout::paint_group(NodeId id, const ComputedStyle *generated) -> O
     const bool indexed = !format.z_auto && (positioned || (parent != no_node &&
                                                            (style(parent).is_flex() || style(parent).is_grid())));
     const bool isolated = root || indexed || format.position == BoxPosition::Fixed || format.position == BoxPosition::Sticky ||
-                          format.transformed || format.backdrop_blur || format.opacity < 1 || format.has_mask();
+                          format.has_transform() || format.backdrop_blur || format.opacity < 1 || format.has_mask();
     if (!isolated && !positioned)
         return None();
     const auto index = contexts_.len();
@@ -194,30 +194,40 @@ void DocumentLayout::map_fragments(FragmentMark first, FragmentMark end, BoxTran
         if (item.clip)
             *item.clip = mapping.map_rect(*item.clip);
     };
+    auto map_bounds = [&](auto &item) {
+        if (item.transformed) {
+            auto &rect = **item.transformed;
+            rect.mapping = mapping.compose(rect.mapping);
+            item.bounds = rect.mapping.map_rect(rect.local);
+        } else {
+            if (!mapping.linear.uniform())
+                item.transformed = Some(Box<TransformedRect>::make(TransformedRect { item.bounds, mapping }));
+            item.bounds = mapping.map_rect(item.bounds);
+        }
+        map_clip(item);
+    };
     for (auto i = first.draws; i < end.draws; ++i) {
         auto &draw = result_.draws_[i];
-        draw.bounds = mapping.map_rect(draw.bounds);
-        draw.scale *= mapping.scale;
+        map_bounds(draw);
+        if (!draw.transformed)
+            draw.scale *= mapping.linear.a;
         if (reason == Mapping::Transform && draw.kind == Layout::Kind::Background)
             draw.kind = Layout::Kind::Fill;
-        map_clip(draw);
     }
     for (auto i = first.boxes; i < end.boxes; ++i) {
         auto &box = result_.boxes_[i];
         if (reason == Mapping::Placement) {
             // Relocating a subtree moves its transform origins by the same amount.
             box.bounds = mapping.map_rect(box.bounds);
-            box.transform.offset.x += (1 - box.transform.scale) * mapping.offset.x;
-            box.transform.offset.y += (1 - box.transform.scale) * mapping.offset.y;
+            const auto delta = box.transform.linear.map(mapping.offset);
+            box.transform.offset.x += mapping.offset.x - delta.x;
+            box.transform.offset.y += mapping.offset.y - delta.y;
         } else
             box.transform = mapping.compose(box.transform);
         map_clip(box);
     }
-    for (auto i = first.links; i < end.links; ++i) {
-        auto &link = result_.links_[i];
-        link.bounds = mapping.map_rect(link.bounds);
-        map_clip(link);
-    }
+    for (auto i = first.links; i < end.links; ++i)
+        map_bounds(result_.links_[i]);
     for (auto i = first.positioned; i < end.positioned; ++i)
         positioned_[i].anchor = mapping.map(positioned_[i].anchor);
 }
@@ -227,13 +237,17 @@ void DocumentLayout::translate(FragmentMark first, FragmentMark end, Point delta
 }
 
 void DocumentLayout::apply_transform(FragmentMark start, FragmentMark end, const ComputedStyle &format, Rect box) {
-    if (format.transformed) {
+    if (format.has_transform()) {
         const Size size { box.width, box.height };
-        const auto origin = format.transform_origin(size);
+        auto origin = format.transform_origin(size);
+        origin.x += box.x;
+        origin.y += box.y;
+        const auto linear = format.transform_linear();
+        const auto mapped = linear.map(origin);
         auto offset = format.translation(size);
-        offset.x += (1 - format.scale) * (box.x + origin.x);
-        offset.y += (1 - format.scale) * (box.y + origin.y);
-        map_fragments(start, end, { offset, format.scale }, Mapping::Transform);
+        offset.x += origin.x - mapped.x;
+        offset.y += origin.y - mapped.y;
+        map_fragments(start, end, { offset, linear }, Mapping::Transform);
     }
 }
 
@@ -256,7 +270,7 @@ auto DocumentLayout::scroll_extent(FragmentMark first, FragmentMark end, Point e
             edge.x = max(edge.x, rect.x + rect.width);
         if (rect.height > 0)
             edge.y = max(edge.y, rect.y + rect.height);
-        if (!box.clip && box.transform.scale != 1) {
+        if (!box.clip && !box.transform.linear.identity()) {
             edge.x = max(edge.x, box.bounds.x + box.bounds.width);
             edge.y = max(edge.y, box.bounds.y + box.bounds.height);
         }
@@ -316,7 +330,17 @@ void DocumentLayout::clip_overflow(Layout::Box &owner, FragmentMark contents, Fr
     const auto radius = format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible
                             ? CornerRadii {}
                             : inner_radius(owner.bounds, port, corner_radius(owner.bounds, format));
-    if (radius) {
+    const auto needs_shape = [&] {
+        if (format.overflow_x == Overflow::Visible || format.overflow_y == Overflow::Visible)
+            return false;
+        for (auto id = owner.id; id != no_node && id != document_.root(); id = document_.layout_parent(id)) {
+            const auto linear = style(id).transform_linear();
+            if (linear.b || linear.c)
+                return true;
+        }
+        return false;
+    };
+    if (radius || needs_shape()) {
         owner.overflow_clip = Index(result_.rounded_clips_.len().to_primitive());
         result_.rounded_clips_.push({ { {}, radius } });
     }

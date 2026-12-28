@@ -10,7 +10,7 @@ namespace veccss {
 using namespace layout_detail;
 
 auto Layout::Draw::clone() const -> Draw {
-    return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma, text_clip.clone() };
+    return { kind, bounds, color, paragraph.clone(), source.clone(), tile, repeat, rendering, radius, editor, clip, opacity, local, gradient.clone(), foreground, border_sides, border_width, join_start, join_end, scale, rounded_clip, masked_draws, shadow.clone(), backdrop_sigma, text_clip.clone(), transformed.clone() };
 }
 
 void ParagraphCache::keep(NodeId owner) {
@@ -70,7 +70,7 @@ auto DocumentLayout::cached_cell(TableGrid::Cell &part, Scalar width, Option<Sca
         const auto &format = style(*child);
         if ((node.role != ContentRole::Normal && node.role != ContentRole::LineBreak) ||
             !node.link.is_empty() || out_of_flow(format.position) || format.position == BoxPosition::Sticky || !format.z_auto ||
-            format.transformed || format.backdrop_blur || format.opacity < 1 ||
+            format.has_transform() || format.backdrop_blur || format.opacity < 1 ||
             format.overflow_y != Overflow::Visible || format.overflow_x != Overflow::Visible ||
             format.has_background_image() || format.has_mask() || (format.before && (*format.before)->is_box()) ||
             (format.after && (*format.after)->is_box()) || format.is_table() || &format == canvas_background_)

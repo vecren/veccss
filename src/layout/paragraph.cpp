@@ -144,7 +144,7 @@ void Paragraph::object(NodeId id, ref<str> source, const ComputedStyle &style, S
     placement.space_before = pending_space && !line_start;
     space(true);
     const auto begin = byte_index(text);
-    if (!placement.box && (placement.relative.x || placement.relative.y || style.transformed)) {
+    if (!placement.box && (placement.relative.x || placement.relative.y || style.has_transform())) {
         // A moved object needs its own hit bounds outside the text run.
         placement.link = link.id;
         link = {};
@@ -282,7 +282,7 @@ auto DocumentLayout::place_object(const Paragraph &source, usize index, Rect bou
     update_decoration(reserve_decoration(border, format), bounds, border, padding, format);
     const auto radius = inner_radius(bounds, content, corner_radius(bounds, format));
     if (node.has_image())
-        draw_image(placed.id, format, content, intrinsic_size(placed.id), radius);
+        draw_image(placed.id, format, content, intrinsic_size(placed.id).size, radius);
     else if (node.role == ContentRole::Frame)
         draw_frame(placed.id, format, content, radius);
     apply_object_effects(start, mark(), format, bounds);

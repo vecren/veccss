@@ -107,7 +107,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     const bool image = node.has_image();
     const bool frame = node.role == ContentRole::Frame;
     const bool embedded = frame || node.is_svg_viewport();
-    const ImageSize image_size { image ? intrinsic_size(id) : None<Size>(), format };
+    const ImageSize image_size { image ? intrinsic_size(id) : ImageDimensions {}, format };
     const auto basis_height = placement.containing_height.unwrap_or(0.);
     Option<Scalar> definite_height;
     if (placement.outer_height)
@@ -135,7 +135,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
         if (!definite_height)
             definite_height = Some(vertical_limits.clamp(control_size.height));
     } else if (!force_width && (image || frame) && (format.width.unit == LengthUnit::Auto || format.width.is_intrinsic()))
-        content_width = image_size.automatic_width(definite_height, vertical_limits, embedded ? 300.0 : format.font_size);
+        content_width = image_size.automatic_width(definite_height, vertical_limits, embedded ? 300.0 : format.font_size, available);
     else if (!force_width && preferred_ratio && format.width.unit == LengthUnit::Auto && definite_height)
         content_width = max(0., (*definite_height + ratio_y) * *format.aspect_ratio - ratio_x);
     else if (format.is_table()) {
@@ -312,7 +312,7 @@ auto DocumentLayout::block(NodeId id, Point origin, Scalar width, Link inherited
     if (canvas_background_ && node.parent == document_.root())
         canvas_origin_ = Some(BackgroundBoxes { decorated, border, padding });
     update_decoration(first_draw, decorated, border, padding, format, outer.shared_borders);
-    const bool contains_fixed = format.transformed || (format.backdrop_blur && node.parent != document_.root());
+    const bool contains_fixed = format.has_transform() || (format.backdrop_blur && node.parent != document_.root());
     if ((format.position != BoxPosition::Static || contains_fixed) && positioned_.len() > first_absolute) {
         auto placed = place_positioned(first_absolute, inset(result_.boxes_[box].bounds, border), contains_fixed ? ContainingBlock::Transformed : ContainingBlock::Positioned);
         if (!placed)

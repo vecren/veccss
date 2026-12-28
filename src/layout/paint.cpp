@@ -31,7 +31,7 @@ auto border_segment(Rect bounds, unsigned side, Scalar start, Scalar end) -> Sol
 }
 } // namespace
 
-void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<FramePaint>> frames,
+void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> view, Option<ref<FramePaint>> frames,
                    Option<ref<BorderPaint>> borders, Option<ClipPaint> clips, Option<ref<MaskPaint>> masks,
                    Option<ref<SnapBackground>> snap_background, Option<ref<ShadowPaint>> shadows,
                    Option<ref<BackdropPaint>> backdrops) const {
@@ -52,7 +52,11 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         }
         while (auto index = pending.pop()) {
             active = *index;
-            (*clips->push)(rounded_clips_[usize(active)].shape);
+            const auto &shape = rounded_clips_[usize(active)].shape;
+            if (shape.mapping.linear.uniform())
+                (*clips->push)({ shape.mapping.map_rect(shape.bounds), shape.radius.scaled(shape.mapping.linear.a) });
+            else
+                (*clips->push)(shape);
         }
     };
     struct MaskGroup {
@@ -65,15 +69,24 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         const auto end = groups.is_empty() ? draws_.len() : groups[groups.len() - usize(1)].end;
         const bool closing = i == end;
         const auto &draw = closing ? *groups.pop().unwrap().image : draws_[i++];
-        const auto visible = [&](Rect area) {
-            return draw.opacity > 0 && (!viewport || intersects(area, *viewport)) && (!draw.clip || intersects(area, *draw.clip));
+        const auto *space = draw.transformed ? &**draw.transformed : nullptr;
+        const bool mapped = space && draw.kind != Kind::Frame && clips && clips->push_transform;
+        const auto area = mapped ? space->local : draw.bounds;
+        const auto clip_rect = mapped ? None<Rect>() : draw.clip;
+        const auto viewport = mapped && view ? Some(space->mapping.unmap_rect(*view)) : view;
+        const auto visible = [&](Rect local) {
+            const auto ink = mapped ? space->mapping.map_rect(local) : local;
+            return draw.opacity > 0 && (!view || intersects(ink, *view)) && (!draw.clip || intersects(ink, *draw.clip));
         };
-        const auto scale = draw.transform().magnitude();
-        if (!scale)
+        const auto scale = draw.local_transform().magnitude();
+        if (!scale || (space && !space->mapping.invertible())) {
+            if (draw.kind == Kind::Mask && !closing)
+                i += min(draw.masked_draws, end - i);
             continue;
+        }
         if (draw.kind == Kind::Mask && !closing) {
             const auto count = min(draw.masked_draws, end - i);
-            if (!masks || !visible(draw.bounds) || draw.tile.width <= 0 || draw.tile.height <= 0 || count == usize()) {
+            if (!masks || !visible(area) || draw.tile.width <= 0 || draw.tile.height <= 0 || count == usize()) {
                 i += count;
                 continue;
             }
@@ -82,7 +95,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             groups.push({ &draw, i + count });
             continue;
         }
-        const auto ink = draw.paragraph && (*draw.paragraph)->ink ? draw.transform().map_rect(*(*draw.paragraph)->ink) : draw.bounds;
+        const auto ink = draw.paragraph && (*draw.paragraph)->ink ? draw.local_transform().map_rect(*(*draw.paragraph)->ink) : area;
         if (draw.kind != Kind::Shadow && !visible(ink))
             continue;
         if (draw.text_clip && (!masks || (*draw.text_clip)->is_empty()))
@@ -92,13 +105,16 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             (**masks)(MaskOp::BeginLayer);
         if (closing)
             (**masks)(MaskOp::BeginMask);
+        if (mapped)
+            (**clips->push_transform)(space->mapping, draw.clip);
         const auto corners = draw.radius.scaled(draw.scale);
-        const bool clip_corners = clips && corners && (draw.kind == Kind::Image || draw.kind == Kind::Frame || ((draw.kind == Kind::Background || draw.kind == Kind::Fill) && (!corners.uniform() || draw.clip)));
+        const bool clip_corners = clips && corners && (draw.kind == Kind::Image || draw.kind == Kind::Frame || ((draw.kind == Kind::Background || draw.kind == Kind::Fill) && (!corners.uniform() || clip_rect)));
         if (clip_corners)
-            (*clips->push)(RoundedClip { draw.bounds, corners });
+            (*clips->push)(space &&draw.kind == Kind::Frame ? RoundedClip { space->local, corners, space->mapping }
+                                                            : RoundedClip { area, corners });
         auto fill = [&](Rect bounds, Scalar radius = 0) {
-            if (draw.clip)
-                bounds = clipped(bounds, *draw.clip);
+            if (clip_rect)
+                bounds = clipped(bounds, *clip_rect);
             auto color = draw.color;
             color.alpha = static_cast<unsigned char>(color.alpha * draw.opacity + 0.5);
             if (bounds.width > 0 && bounds.height > 0)
@@ -107,7 +123,7 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         switch (draw.kind) {
         case Kind::Backdrop:
             if (backdrops)
-                (**backdrops)({ { draw.bounds, corners }, draw.clip, draw.backdrop_sigma * scale, draw.opacity });
+                (**backdrops)({ { area, corners }, clip_rect, draw.backdrop_sigma * scale, draw.opacity });
             break;
         case Kind::Shadow: {
             if (!shadows || !draw.color.alpha)
@@ -115,11 +131,11 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             const auto &shadow = **draw.shadow;
             const auto spread = (shadow.inset ? -shadow.spread : shadow.spread) * scale;
             const auto sigma = shadow.blur * scale / 2;
-            auto box = draw.bounds;
+            auto box = area;
             Rect caster { box.x + shadow.offset.x * draw.scale - spread, box.y + shadow.offset.y * draw.scale - spread, max(0., box.width + spread * 2), max(0., box.height + spread * 2) };
             if (!shadow.inset && (!caster.width || !caster.height))
                 break;
-            if (sigma == 0 && !draw.radius && snap_background && draw.rounded_clip == no_node) {
+            if (sigma == 0 && !draw.radius && !mapped && snap_background && draw.rounded_clip == no_node) {
                 box = (**snap_background)(box);
                 caster = (**snap_background)(caster);
             }
@@ -141,18 +157,18 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             const CornerRadii extended { extend(corners.top_left), extend(corners.top_right), extend(corners.bottom_right), extend(corners.bottom_left) };
             auto color = draw.color;
             color.alpha = static_cast<unsigned char>(color.alpha * draw.opacity + .5);
-            (**shadows)({ { box, corners }, { caster, extended.normalized(caster) }, ink, draw.clip, color, sigma, shadow.inset });
+            (**shadows)({ { box, corners }, { caster, extended.normalized(caster) }, ink, clip_rect, color, sigma, shadow.inset });
             break;
         }
         case Kind::Background:
-            if (snap_background && !draw.radius && draw.rounded_clip == no_node) {
-                fill((**snap_background)(draw.bounds));
+            if (!mapped && snap_background && !draw.radius && draw.rounded_clip == no_node) {
+                fill((**snap_background)(area));
                 break;
             }
             [[fallthrough]];
         case Kind::Fill:
-            if (draw.bounds.width > 0 && draw.bounds.height > 0)
-                fill(draw.bounds, !clip_corners && corners.uniform() ? corners.top_left.x : 0.);
+            if (area.width > 0 && area.height > 0)
+                fill(area, !clip_corners && corners.uniform() ? corners.top_left.x : 0.);
             break;
         case Kind::Segment:
         case Kind::Border: {
@@ -162,23 +178,23 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
             if (borders) {
                 auto color = draw.color;
                 color.alpha = static_cast<unsigned char>(color.alpha * draw.opacity + 0.5);
-                SolidBorder border { draw.bounds, draw.clip, color, w, corners, sides };
+                SolidBorder border { area, clip_rect, color, w, corners, sides };
                 if (draw.kind == Kind::Segment)
-                    border.segment = Some(border_segment(draw.bounds, sides, draw.join_start * scale, draw.join_end * scale));
+                    border.segment = Some(border_segment(area, sides, draw.join_start * scale, draw.join_end * scale));
                 (**borders)(border);
             } else if (draw.kind == Kind::Segment) {
-                fill(draw.bounds);
+                fill(area);
             } else {
                 const BoxEdges edges { w, w, w, w };
                 for (unsigned i {}; i < 4; ++i)
                     if (sides & (1u << i))
-                        fill(edges.edge(draw.bounds, i));
+                        fill(edges.edge(area, i));
             }
             break;
         }
         case Kind::Dotted:
         case Kind::Dashed: {
-            const auto [x, y, width, height] = draw.bounds;
+            const auto [x, y, width, height] = area;
             if (width <= 0 || height <= 0)
                 break;
             const auto extent = max(width, height);
@@ -194,29 +210,29 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         }
         case Kind::Text: {
             const auto &paragraph = **draw.paragraph;
-            if (draw.clip || draw.scale != 1) {
+            if (clip_rect || draw.scale != 1) {
                 auto clip = paragraph.clip;
-                if (draw.clip) {
-                    const auto local = draw.transform().unmap_rect(*draw.clip);
+                if (clip_rect) {
+                    const auto local = draw.local_transform().unmap_rect(*clip_rect);
                     clip = Some(clip ? clipped(*clip, local) : Rect(local));
                 }
                 ParagraphLayout visible { .size = paragraph.size, .data = paragraph.data.clone(), .clip = clip, .paint_scale = draw.scale };
-                sink->text(visible, draw.transform().offset);
+                sink->text(visible, draw.local_transform().offset);
             } else
-                sink->text(paragraph, { draw.bounds.x, draw.bounds.y });
+                sink->text(paragraph, { area.x, area.y });
             break;
         }
         case Kind::Frame: {
-            auto clip = draw.clip ? clipped(draw.bounds, *draw.clip) : draw.bounds;
+            auto clip = clip_rect ? clipped(area, *clip_rect) : area;
             if (viewport)
                 clip = clipped(clip, *viewport);
             if (frames && clip.width > 0 && clip.height > 0)
-                (**frames)(*draw.local, draw.bounds, clip, draw.opacity);
+                (**frames)(*draw.local, area, clip, draw.opacity);
             break;
         }
         case Kind::Mask:
         case Kind::Image: {
-            const auto box = draw.bounds;
+            const auto box = area;
             const auto tile = BoxTransform::from_bounds({ 0, 0, box.width, box.height }, draw.scale).map_rect(draw.tile);
             if (!(tile.width > 0 && tile.height > 0))
                 break;
@@ -243,8 +259,8 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
                         // Keep crop coordinates local. Subtracting a large page offset after
                         // adding a fractional tile offset can produce a negative source origin.
                         Rect visible { x0, y0, x1 - x0, y1 - y0 };
-                        if (draw.clip) {
-                            auto clip = *draw.clip;
+                        if (clip_rect) {
+                            auto clip = *clip_rect;
                             clip.x -= box.x;
                             clip.y -= box.y;
                             visible = clipped(visible, clip);
@@ -294,13 +310,27 @@ void Layout::paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport, Option<ref<F
         }
         if (clip_corners)
             (*clips->pop)();
+        if (mapped)
+            (*clips->pop)();
         if (draw.text_clip) {
             (**masks)(MaskOp::BeginMask);
+            if (mapped)
+                (**clips->push_transform)(space->mapping, draw.clip);
             for (const auto &run : **draw.text_clip) {
                 const auto &paragraph = *run.paragraph;
-                ParagraphLayout mask { .size = paragraph.size, .data = paragraph.data.clone(), .clip = paragraph.clip, .paint_scale = draw.scale * run.transform.scale, .glyph_mask = true };
-                sink->text(mask, draw.transform().map(run.transform.offset));
+                const auto transform = draw.local_transform().compose(run.transform);
+                if (!transform.invertible())
+                    continue;
+                const bool rotated = !transform.linear.uniform() && clips && clips->push_transform;
+                if (rotated)
+                    (**clips->push_transform)(transform, {});
+                ParagraphLayout mask { .size = paragraph.size, .data = paragraph.data.clone(), .clip = paragraph.clip, .paint_scale = rotated ? 1. : transform.linear.a, .glyph_mask = true };
+                sink->text(mask, rotated ? Point {} : transform.offset);
+                if (rotated)
+                    (*clips->pop)();
             }
+            if (mapped)
+                (*clips->pop)();
             (**masks)(MaskOp::EndLayer);
         }
         if (closing)

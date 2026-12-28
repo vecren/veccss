@@ -199,9 +199,46 @@ struct SolidBorder {
     Option<Segment> segment;
 };
 using RoundedBorder = SolidBorder;
+struct BoxTransform {
+    Point offset;
+    LinearTransform linear;
+    static auto from_bounds(Rect bounds, Scalar scale) -> BoxTransform {
+        return { scale < 0 ? Point { bounds.x + bounds.width, bounds.y + bounds.height } : Point { bounds.x, bounds.y },
+                 { scale, 0, 0, scale } };
+    }
+    auto identity() const -> bool { return !offset.x && !offset.y && linear.identity(); }
+    auto invertible() const -> bool { return linear.invertible(); }
+    auto magnitude() const -> Scalar { return f64(linear.determinant()).abs().sqrt().to_primitive(); }
+    auto map(Point p) const -> Point {
+        const auto v = linear.map(p);
+        return { offset.x + v.x, offset.y + v.y };
+    }
+    auto inverse() const -> BoxTransform;
+    auto unmap(Point p) const -> Point {
+        const auto x = p.x - offset.x, y = p.y - offset.y;
+        if (linear.uniform() && linear.a)
+            return { x / linear.a, y / linear.a };
+        const auto det = linear.determinant();
+        if (!linear.invertible())
+            return {};
+        return { (linear.d * x - linear.c * y) / det, (linear.a * y - linear.b * x) / det };
+    }
+    auto map_rect(Rect r) const -> Rect;
+    auto unmap_rect(Rect r) const -> Rect { return inverse().map_rect(r); }
+    auto compose(BoxTransform inner) const -> BoxTransform { return { map(inner.offset), linear.compose(inner.linear) }; }
+};
+struct TransformedRect {
+    Rect local;
+    BoxTransform mapping;
+    void translate(Point delta) {
+        mapping.offset.x += delta.x;
+        mapping.offset.y += delta.y;
+    }
+};
 struct RoundedClip {
     Rect bounds;
     CornerRadii radius;
+    BoxTransform mapping {};
     auto contains(Point point) const -> bool;
 };
 struct PaintedBackdrop {
@@ -237,6 +274,7 @@ struct LinkBox {
     Option<Rect> clip;
     bool pointer_events { true };
     Index rounded_clip { no_node };
+    Option<Box<TransformedRect>> transformed;
 };
 struct ScrollOffset {
     NodeHandle node;
@@ -253,25 +291,6 @@ struct ScrollIntoView {
     bool nearest_container {};
 };
 auto clamp_scroll_offset(Point offset, Size content, Size port) -> Point;
-struct BoxTransform {
-    Point offset;
-    Scalar scale { 1 };
-    static auto from_bounds(Rect bounds, Scalar scale) -> BoxTransform {
-        return { scale < 0 ? Point { bounds.x + bounds.width, bounds.y + bounds.height } : Point { bounds.x, bounds.y }, scale };
-    }
-    auto magnitude() const -> Scalar { return scale < 0 ? -scale : scale; }
-    auto map(Point p) const -> Point { return { offset.x + p.x * scale, offset.y + p.y * scale }; }
-    auto unmap(Point p) const -> Point { return { (p.x - offset.x) / scale, (p.y - offset.y) / scale }; }
-    auto map_rect(Rect r) const -> Rect {
-        const auto p = map(scale < 0 ? Point { r.x + r.width, r.y + r.height } : Point { r.x, r.y });
-        return { p.x, p.y, r.width * magnitude(), r.height * magnitude() };
-    }
-    auto unmap_rect(Rect r) const -> Rect {
-        const auto p = unmap(scale < 0 ? Point { r.x + r.width, r.y + r.height } : Point { r.x, r.y });
-        return { p.x, p.y, r.width / magnitude(), r.height / magnitude() };
-    }
-    auto compose(BoxTransform inner) const -> BoxTransform { return { map(inner.offset), scale * inner.scale }; }
-};
 struct BoxGeometry {
     // The padding box is visual. Layout dimensions and scroll offsets are unscaled.
     Rect padding_box;
@@ -281,10 +300,10 @@ struct BoxGeometry {
     Point content_offset;
     Size border_size, padding_size;
     Point border;
-    Scalar scale { 1 };
+    BoxTransform padding_mapping;
     Scalar scroll_width {}, scroll_left {};
-    auto padding_transform() const -> BoxTransform { return BoxTransform::from_bounds(padding_box, scale); }
-    auto content_transform() const -> BoxTransform { return { padding_transform().map(content_offset), scale }; }
+    auto padding_transform() const -> BoxTransform { return padding_mapping; }
+    auto content_transform() const -> BoxTransform { return padding_mapping.compose({ content_offset }); }
     auto content_box() const -> Rect {
         return content_transform().map_rect({ 0, 0, content_size.width, content_size.height });
     }
@@ -362,7 +381,12 @@ class Layout {
         Option<rstd::sync::Arc<Shadow>> shadow;
         Scalar backdrop_sigma {};
         Option<rstd::sync::Arc<Vec<GlyphRun>>> text_clip;
-        auto transform() const -> BoxTransform { return BoxTransform::from_bounds(bounds, scale); }
+        Option<rstd::prelude::Box<TransformedRect>> transformed;
+        auto local_transform() const -> BoxTransform { return BoxTransform::from_bounds(transformed ? (*transformed)->local : bounds, scale); }
+        auto transform() const -> BoxTransform {
+            const auto local = local_transform();
+            return transformed ? (*transformed)->mapping.compose(local) : local;
+        }
 #if LITO_FEAT_INCREMENTAL_STYLE
         auto clone() const -> Draw;
 #endif
@@ -481,8 +505,10 @@ class Layout {
     struct ClipPaint {
         using Push = dyn<rstd::Fn<void(const RoundedClip &)>>;
         using Pop = dyn<rstd::Fn<void()>>;
+        using PushTransform = dyn<rstd::Fn<void(const BoxTransform &, Option<Rect>)>>;
         ref<Push> push;
         ref<Pop> pop;
+        Option<ref<PushTransform>> push_transform;
     };
     void paint(ref<dyn<PaintSink>> sink, Option<Rect> viewport = {}, Option<ref<FramePaint>> frames = {},
                Option<ref<BorderPaint>> borders = {}, Option<ClipPaint> clips = {}, Option<ref<MaskPaint>> masks = {},
@@ -528,9 +554,14 @@ enum class ImageSizing { Natural,
                          DefaultObject,
                          RatioOnly };
 
+struct ImageDimensions {
+    Option<Size> size;
+    ImageSizing sizing { ImageSizing::Natural };
+};
+
 struct LayoutOptions {
     using ImageSize = dyn<rstd::Fn<Option<Size>(ref<str>)>>;
-    using SvgSize = dyn<rstd::Fn<Option<Size>(NodeId)>>;
+    using SvgSize = dyn<rstd::Fn<ImageDimensions(NodeId)>>;
     using ImageWithoutNaturalSize = dyn<rstd::Fn<bool(ref<str>)>>;
     using ImageSizingQuery = dyn<rstd::Fn<ImageSizing(ref<str>)>>;
     Option<ref<ImageSize>> image_size;

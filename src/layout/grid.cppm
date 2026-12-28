@@ -29,10 +29,10 @@ class Placement {
     Index rows, columns;
 
     Placement(Index row_count, Index column_count) : rows(row_count), columns(column_count) {}
-    void add(NodeId id, const GridStyle &position, const TrackList &row_list, const TrackList &column_list);
+    void add(Cell cell);
 
     // Definite items reserve their full spans before auto-placement.
-    auto resolve() -> bool;
+    auto resolve(bool dense) -> bool;
     void transpose();
 };
 

@@ -206,11 +206,19 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
     case P::TextOverflow:
         style.text_overflow = other.text_overflow;
         break;
-    case P::Transform:
-        style.transformed = other.transformed;
-        style.translate_x = other.translate_x;
-        style.translate_y = other.translate_y;
+    case P::Translate:
+        if (other.translate)
+            style.translate = Some(Box<Translate>::make(**other.translate));
+        break;
+    case P::Rotate:
+        style.rotate = other.rotate;
+        break;
+    case P::Scale:
         style.scale = other.scale;
+        break;
+    case P::Transform:
+        if (other.transform)
+            style.transform = Some(Box<TransformList>::make(**other.transform));
         break;
     case P::TransformOrigin:
         style.transform_origin_x = other.transform_origin_x;
@@ -270,6 +278,9 @@ void copy_property(Property property, ComputedStyle &style, LineHeight &metadata
         style.grid.column_end = other.grid.column_end;
         style.grid.column_end_name = other.grid.column_end_name.clone();
         style.grid.column_end_span = other.grid.column_end_span;
+        break;
+    case P::GridAutoFlow:
+        style.grid.auto_flow = other.grid.auto_flow;
         break;
     case P::GridAutoRows:
         style.grid.auto_rows = other.grid.auto_rows.clone();
@@ -658,13 +669,29 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
     case P::TextOverflow:
         style.text_overflow = lookup(value, text_overflows).unwrap();
         break;
+    case P::Scale:
+        if (declaration.transform) {
+            const auto &matrix = (*declaration.transform)->linear;
+            style.scale = Some(Scale { matrix.a, matrix.d, (*declaration.transform)->scale_z });
+        }
+        break;
+    case P::Rotate:
+        if (declaration.transform) {
+            const auto &rotate = **declaration.transform;
+            style.rotate = Some(Rotation { rotate.degrees, rotate.linear });
+        }
+        break;
+    case P::Translate:
     case P::Transform:
-        style.transformed = declaration.transform.is_some();
         if (declaration.transform) {
             const auto &transform = **declaration.transform;
-            style.scale = transform.scale;
-            style.translate_x = computed_sum(transform.x.as_slice(), em_size, root_em, context);
-            style.translate_y = computed_sum(transform.y.as_slice(), em_size, root_em, context);
+            auto sum = [&](const Vec<Length> &terms) {
+                return computed_sum(terms.as_slice(), em_size, root_em, context);
+            };
+            if (property == P::Translate)
+                style.translate = Some(Box<Translate>::make(Translate { sum(transform.x), sum(transform.y) }));
+            else
+                style.transform = Some(Box<TransformList>::make(TransformList { transform.linear, sum(transform.x), sum(transform.y), sum(transform.x_from_y), sum(transform.y_from_x), transform.scale_z, transform.rotation }));
         }
         break;
     case P::TransformOrigin:
@@ -738,6 +765,9 @@ void set_property(Property property, ComputedStyle &style, LineHeight &metadata,
         style.grid.column_end = declaration.grid_line;
         style.grid.column_end_name = declaration.grid_name.clone();
         style.grid.column_end_span = declaration.grid_span;
+        break;
+    case P::GridAutoFlow:
+        style.grid.auto_flow = declaration.grid_flow;
         break;
     case P::GridAutoRows:
     case P::GridTemplateRows:

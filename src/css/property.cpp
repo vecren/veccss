@@ -36,6 +36,9 @@ constexpr Keyword<Property> properties[] {
     { "line-clamp"_str, P::LineClamp },
     { "-webkit-line-clamp"_str, P::WebkitLineClamp },
     { "-webkit-box-orient"_str, P::WebkitBoxOrient },
+    { "translate"_str, P::Translate },
+    { "rotate"_str, P::Rotate },
+    { "scale"_str, P::Scale },
     { "transform"_str, P::Transform },
     { "transform-origin"_str, P::TransformOrigin },
     { "opacity"_str, P::Opacity },
@@ -53,6 +56,7 @@ constexpr Keyword<Property> properties[] {
     { "grid-row-end"_str, P::GridRowEnd },
     { "grid-column-start"_str, P::GridColumn },
     { "grid-column-end"_str, P::GridColumnEnd },
+    { "grid-auto-flow"_str, P::GridAutoFlow },
     { "grid-auto-rows"_str, P::GridAutoRows },
     { "grid-template-rows"_str, P::GridTemplateRows },
     { "grid-template-columns"_str, P::GridTemplateColumns },
@@ -549,6 +553,12 @@ auto grid_placement(ref<str> name) -> bool {
 namespace veccss {
 using namespace css;
 
+auto GridAutoFlow::serialize() const -> String {
+    if (column)
+        return String::make(dense ? "column dense"_str : "column"_str);
+    return String::make(dense ? "dense"_str : "row"_str);
+}
+
 auto ComputedStyle::background_layer(usize index) const -> BackgroundLayer {
     BackgroundLayer result;
     const auto select = [&](auto &field, const auto &values) {
@@ -634,6 +644,8 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
     if (name == "content"_str)
         return String::make("normal"_str);
     if (name->starts_with("grid-"_str)) {
+        if (name == "grid-auto-flow"_str)
+            return grid.auto_flow.serialize();
         struct Edge {
             int number;
             Index span;
@@ -731,11 +743,31 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
     }
     if (name == "letter-spacing"_str)
         return letter_spacing == Length {} ? String::make("normal"_str) : dimension(letter_spacing);
-    if (name == "transform"_str) {
-        if (!transformed || !reference_box)
+    if (name == "translate"_str) {
+        if (!translate)
             return String::make("none"_str);
-        const auto offset = translation(*reference_box);
-        return rstd::format("matrix({}, 0, 0, {}, {}, {})", scale, scale, offset.x, offset.y);
+        const auto &offset = **translate;
+        if (offset.y == Length {})
+            return dimension(offset.x);
+        return rstd::format("{} {}", dimension(offset.x).as_str(), dimension(offset.y).as_str());
+    }
+    if (name == "rotate"_str)
+        return rotate ? rstd::format("{}deg", rotate->degrees) : String::make("none"_str);
+    if (name == "scale"_str) {
+        if (!scale)
+            return String::make("none"_str);
+        if (scale->z != 1)
+            return rstd::format("{} {} {}", scale->x, scale->y, scale->z);
+        return scale->x == scale->y ? rstd::format("{}", scale->x) : rstd::format("{} {}", scale->x, scale->y);
+    }
+    if (name == "transform"_str) {
+        if (!transform || !reference_box)
+            return String::make("none"_str);
+        const auto &linear = (*transform)->linear;
+        const auto offset = (*transform)->translation(*reference_box, font_size);
+        if ((*transform)->scale_z != 1)
+            return rstd::format("matrix3d({}, {}, 0, 0, {}, {}, 0, 0, 0, 0, {}, 0, {}, {}, 0, 1)", linear.a, linear.b, linear.c, linear.d, (*transform)->scale_z, offset.x, offset.y);
+        return rstd::format("matrix({}, {}, {}, {}, {}, {})", linear.a, linear.b, linear.c, linear.d, offset.x, offset.y);
     }
     if (name == "transform-origin"_str) {
         if (reference_box) {
@@ -778,6 +810,10 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         const Length values[] { edges.top, edges.right, edges.bottom, edges.left };
         return sides(values, dimension);
     }
+    if (name == "inset"_str) {
+        const Length values[] { inset.top, inset.right, inset.bottom, inset.left };
+        return sides(values, dimension);
+    }
     if (name == "padding"_str || name == "border-width"_str || name == "margin"_str) {
         const auto &edges = name == "padding"_str ? padding : name == "margin"_str ? margin
                                                                                    : border_width;
@@ -785,6 +821,10 @@ auto ComputedStyle::property_value(ref<str> name, Option<Size> reference_box) co
         return sides(values, dimension);
     }
     const auto p = lookup(name, properties);
+    if (p && *p >= P::Top && *p <= P::Left) {
+        const Length values[] { inset.top, inset.right, inset.bottom, inset.left };
+        return dimension(values[unsigned(*p) - unsigned(P::Top)]);
+    }
     if (p && *p >= P::BorderTopLeftRadius && *p <= P::BorderBottomLeftRadius) {
         const auto &radius = border_radius[unsigned(*p) - unsigned(P::BorderTopLeftRadius)];
         auto text = dimension(radius.x);

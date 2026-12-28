@@ -32,25 +32,26 @@ auto DocumentLayout::intrinsic_size(ref<str> source) -> Option<Size> {
     return size;
 }
 
-auto DocumentLayout::intrinsic_size(NodeId id) -> Option<Size> {
+auto DocumentLayout::intrinsic_size(NodeId id) -> ImageDimensions {
     const auto &node = document_.node(id);
     if (node.is_svg_viewport()) {
         if (options_.svg_size) {
             auto lookup = *options_.svg_size;
-            auto size = (*lookup)(id);
+            auto dimensions = (*lookup)(id);
+            const auto &size = dimensions.size;
             if (size && valid_extent(size->width) && valid_extent(size->height) && size->width > 0 && size->height > 0)
-                return size;
+                return dimensions;
         }
-        return None();
+        return {};
     }
     if (node.image_broken && node.attribute("alt"_str))
-        return Some(Size {});
+        return { Some(Size {}) };
     if (node.local_image)
-        return node.local_image;
+        return { node.local_image };
     auto size = intrinsic_size(node.resource.as_str());
     if (size)
         *size = node.density_corrected_size(*size);
-    return size;
+    return { size };
 }
 
 auto DocumentLayout::inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis,
@@ -61,14 +62,14 @@ auto DocumentLayout::inline_replaced_size(NodeId id, const ComputedStyle &format
     const auto margin = resolve_edges(format.margin, width, format.font_size);
     const auto horizontal = border.horizontal() + padding.horizontal();
     const auto vertical = border.vertical() + padding.vertical();
-    const ImageSize image { node.has_image() ? intrinsic_size(id) : None<Size>(), format };
+    const ImageSize image { node.has_image() ? intrinsic_size(id) : ImageDimensions {}, format };
     const auto definite = content_height_basis(format, height_basis, vertical, margin.vertical(), stretch);
     const bool embedded = node.role == ContentRole::Frame || node.is_svg_viewport();
     const auto fallback = node.role == ContentRole::Image && !node.has_image() ? 0. : definite ? *definite
                                                                                                : format.font_size;
     const auto vertical_limits = height_limits(format, height_basis, vertical);
     const auto desired = format.width.unit == LengthUnit::Auto || format.width.is_intrinsic()
-                             ? image.automatic_width(definite, vertical_limits, embedded ? 300.0 : fallback)
+                             ? image.automatic_width(definite, vertical_limits, embedded ? 300.0 : fallback, width - horizontal - margin.horizontal())
                              : content_size(format.width, width, format.font_size, horizontal, format.border_box);
     const auto advance = width_limits(format, width, horizontal).clamp(desired);
     const auto height = vertical_limits.clamp(definite ? *definite : image.automatic_height(advance, embedded ? 150.0 : fallback));

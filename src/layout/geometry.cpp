@@ -120,19 +120,21 @@ auto content_height_basis(const ComputedStyle &style, Option<Scalar> height, Sca
     return Some(content_size(style.height, height.unwrap_or(0.), style.font_size, vertical, style.border_box));
 }
 
-ImageSize::ImageSize(Option<Size> intrinsic, const ComputedStyle &style)
-    : natural(intrinsic), ratio(style.aspect_ratio ? *style.aspect_ratio : 0.0) {
+ImageSize::ImageSize(ImageDimensions dimensions, const ComputedStyle &style)
+    : natural(dimensions.size), ratio(style.aspect_ratio ? *style.aspect_ratio : 0.0),
+      ratio_only(dimensions.sizing == ImageSizing::RatioOnly) {
     if ((!style.aspect_ratio || style.aspect_ratio_fallback) &&
-        intrinsic && intrinsic->width > 0 && intrinsic->height > 0)
-        ratio = intrinsic->width / intrinsic->height;
+        natural && natural->width > 0 && natural->height > 0)
+        ratio = natural->width / natural->height;
 }
 
-auto ImageSize::automatic_width(Option<Scalar> height, SizeLimits limits, Scalar fallback) const -> Scalar {
-    const auto width = natural ? natural->width : fallback;
+auto ImageSize::automatic_width(Option<Scalar> height, SizeLimits limits, Scalar fallback, Scalar available) const -> Scalar {
     if (ratio <= 0)
-        return width;
+        return natural ? natural->width : fallback;
     if (height)
         return limits.clamp(*height) * ratio;
+    const auto width = ratio_only ? max(0., available) : natural ? natural->width
+                                                                 : fallback;
     // Transfer the block constraints through the ratio before clamping each axis independently.
     return max(limits.lower * ratio, min(width, limits.upper * ratio));
 }

@@ -23,10 +23,10 @@ class TrackList {
     slice<GridTrack> tracks_;
     GridRepeat repeat_;
     const GridLineList &names_;
-    Index additional_ {};
+    Index additional_ {}, leading_ {};
 
-    auto named_line(ref<str> name, Index ordinal, bool reverse, Index boundary) const -> Index {
-        const auto last = count() + 1;
+    auto named_line(ref<str> name, Index ordinal, bool reverse, int boundary) const -> int {
+        const int last = int(count()) + 1;
         Vec<u8> matches;
         if (names_)
             for (const auto &entry : **names_) {
@@ -47,29 +47,37 @@ class TrackList {
                 }
             }
         if (reverse) {
-            for (Index line = min(boundary, last + 1) - 1; line && !matches.is_empty(); --line)
+            const auto trailing = Index(max(0, boundary - last - 1));
+            if (ordinal <= trailing)
+                return boundary - int(ordinal);
+            ordinal -= trailing;
+            for (int line = min(boundary - 1, last); line > 0 && !matches.is_empty(); --line)
                 if (matches[usize(line)] != u8() && !--ordinal)
                     return line;
-            return 0;
+            return min(1, boundary) - int(ordinal);
         }
-        for (Index line = boundary + 1; line <= last && !matches.is_empty(); ++line)
+        const auto leading = Index(max(0, -boundary));
+        if (ordinal <= leading)
+            return boundary + int(ordinal);
+        ordinal -= leading;
+        for (int line = max(1, boundary + 1); line <= last && !matches.is_empty(); ++line)
             if (matches[usize(line)] != u8() && !--ordinal)
                 return line;
-        return max(last, boundary) + ordinal;
+        return max(last, boundary) + int(ordinal);
     }
 
-    auto line(int n, const GridLineName &name, bool end) const -> Index {
+    auto line(int n, const GridLineName &name, bool end) const -> Option<int> {
         if (!name)
-            return n < 0 ? Index(max(1, int(count()) + 2 + n)) : Index(n);
+            return n ? Some(n < 0 ? int(count()) + 2 + n : n) : None<int>();
         const auto label = (*name)->as_str();
         if (!n) {
             auto edge = String::make(label);
             edge.push_str(end ? "-end"_str : "-start"_str);
             const auto found = named_line(edge.as_str(), 1, false, 0);
-            if (found <= count() + 1)
-                return found;
+            if (found <= int(count()) + 1)
+                return Some(int(found));
         }
-        return max(1u, named_line(label, Index(n < 0 ? -n : max(n, 1)), n < 0, n < 0 ? count() + 2 : 0));
+        return Some(named_line(label, Index(n < 0 ? -n : max(n, 1)), n < 0, n < 0 ? int(count()) + 2 : 0));
     }
 
   public:
@@ -96,31 +104,41 @@ class TrackList {
     }
     auto count() const -> Index { return Index(tracks_.len().to_primitive()) + additional_; }
     struct Range {
-        Index first, span;
+        Option<int> first;
+        Index span;
     };
     auto range(int start, int end, const GridLineName &start_name, const GridLineName &end_name,
-               Index start_span, Index end_span) const -> Range {
-        const auto a = start_span ? 0u : line(start, start_name, false);
-        const auto b = end_span ? 0u : line(end, end_name, true);
+               Index start_span, Index end_span) -> Range {
+        const auto a = start_span ? None<int>() : line(start, start_name, false);
+        const auto b = end_span ? None<int>() : line(end, end_name, true);
+        auto definite = [&](int first, int last) -> Range {
+            leading_ = max(leading_, Index(max(0, 1 - first)));
+            return { Some(first), Index(max(1, last - first)) };
+        };
         if (a && b)
-            return { min(a, b), max(1u, max(a, b) - min(a, b)) };
+            return definite(min(*a, *b), max(*a, *b));
         if (b) {
             const auto span = max(1u, start_span);
-            const auto first = start_span && start_name ? named_line((*start_name)->as_str(), span, true, b)
-                               : b > span               ? b - span
-                                                        : 1u;
-            return { max(1u, first), max(1u, b - first) };
+            const auto first = start_span && start_name ? named_line((*start_name)->as_str(), span, true, *b) : *b - int(span);
+            return definite(first, *b);
         }
-        if (a && end_span && end_name)
-            return { a, named_line((*end_name)->as_str(), end_span, false, a) - a };
-        if (!a && (start_span ? start_name.is_some() : end_name.is_some()))
-            return { 0, 1 };
-        return { a, max(1u, start_span ? start_span : end_span) };
+        if (a) {
+            const auto last = end_span && end_name ? named_line((*end_name)->as_str(), end_span, false, *a) : *a + int(max(1u, end_span));
+            return definite(*a, last);
+        }
+        const bool named_span = start_span ? start_name.is_some() : end_name.is_some();
+        return { None(), named_span ? 1u : max(1u, start_span ? start_span : end_span) };
     }
+    // Translate only after all items have established the implicit tracks before line one.
+    auto translate(const Range &range) const -> Index { return range.first ? Index(*range.first + int(leading_)) : 0; }
+    auto extent() const -> Index { return count() + leading_; }
     auto collapsible(Index i) const -> bool {
-        return repeat_.fit && i >= repeat_.first && i < repeat_.first + repeat_.count + additional_;
+        return repeat_.fit && i >= leading_ + repeat_.first && i < leading_ + repeat_.first + repeat_.count + additional_;
     }
-    auto operator[](Index i) const -> const GridTrack & {
+    auto track(Index i, const GridTrack &implicit) const -> const GridTrack & {
+        if (i < leading_ || i >= extent())
+            return implicit;
+        i -= leading_;
         if (i >= repeat_.first + repeat_.count + additional_)
             i -= additional_;
         else if (i >= repeat_.first)
@@ -171,15 +189,13 @@ void Placement::occupy(const Cell &cell) {
         occupy_row(cell.row + i, cell.column, cell.span);
 }
 
-void Placement::add(NodeId id, const GridStyle &position, const TrackList &row_list, const TrackList &column_list) {
-    const auto row = row_list.range(position.row, position.row_end, position.row_name, position.row_end_name, position.row_start_span, position.row_end_span);
-    const auto column = column_list.range(position.column, position.column_end, position.column_name, position.column_end_name, position.column_start_span, position.column_end_span);
-    cells.push({ id, row.first, column.first, column.span, row.span });
-    rows = max(rows, (row.first ? row.first - 1 : 0) + row.span);
-    columns = max(columns, (column.first ? column.first - 1 : 0) + column.span);
+void Placement::add(Cell cell) {
+    rows = max(rows, (cell.row ? cell.row - 1 : 0) + cell.row_span);
+    columns = max(columns, (cell.column ? cell.column - 1 : 0) + cell.span);
+    cells.push(rstd::move(cell));
 }
 
-auto Placement::resolve() -> bool {
+auto Placement::resolve(bool dense) -> bool {
     if (columns > GridStyle::track_limit || rows > GridStyle::track_limit)
         return false;
     if (cells.is_empty())
@@ -193,7 +209,7 @@ auto Placement::resolve() -> bool {
         if (!cell.row || cell.column)
             continue;
         auto &cursor = cursors[usize(cell.row - 1)];
-        cell.column = next_free(cell.row, cursor, cell);
+        cell.column = next_free(cell.row, dense ? 1 : cursor, cell);
         cursor = cell.column + cell.span;
         if (cursor - 1 > GridStyle::track_limit)
             return false;
@@ -204,6 +220,8 @@ auto Placement::resolve() -> bool {
     for (auto &cell : cells) {
         if (cell.row)
             continue;
+        if (dense)
+            row = column = 1;
         if (cell.column) {
             if (cell.column < column)
                 ++row;
@@ -243,7 +261,7 @@ Axis::Axis(Index count, const TrackList &specified, Scalar gap, Option<Scalar> a
     tracks_.resize(usize(count), Track {});
     for (Index i {}; i < count; ++i) {
         auto &track = tracks_[usize(i)];
-        const auto &rule = i < specified.count() ? specified[i] : implicit;
+        const auto &rule = specified.track(i, implicit);
         track.collapsed = specified.collapsible(i);
         if (!rule.intrinsic && (rule.size.unit == LengthUnit::Auto || (!available && rule.size.unit == LengthUnit::Percent)))
             continue;
@@ -391,22 +409,37 @@ auto DocumentLayout::prepare_grid(NodeId id, Option<Scalar> width, Option<Scalar
     const auto block_size = vertical ? width : height;
     const auto column_gap = resolve(alignment.column_gap, inline_size ? *inline_size : 0.);
     const auto row_gap = resolve(alignment.row_gap, block_size ? *block_size : 0.);
-    const grid::TrackList column_list(container.grid.columns.as_slice(), container.grid.column_repeat, container.grid.column_lines, column_gap, inline_size, resolve, vertical ? 0 : min_width);
-    const grid::TrackList row_list(container.grid.rows.as_slice(), container.grid.row_repeat, container.grid.row_lines, row_gap, block_size, resolve, vertical ? min_width : 0);
-    grid::Placement placement(row_list.count(), column_list.count());
+    grid::TrackList column_list(container.grid.columns.as_slice(), container.grid.column_repeat, container.grid.column_lines, column_gap, inline_size, resolve, vertical ? 0 : min_width);
+    grid::TrackList row_list(container.grid.rows.as_slice(), container.grid.row_repeat, container.grid.row_lines, row_gap, block_size, resolve, vertical ? min_width : 0);
+    struct Item {
+        NodeId id;
+        grid::TrackList::Range row, column;
+    };
+    Vec<Item> items;
     Vec<NodeId> positioned;
     Vec<NodeId> ordered;
     for (auto child : ordered_children(id, ordered)) {
         const auto kind = item_kind(document_.node(child), style(child));
         if (kind == ItemKind::Positioned)
             positioned.push(NodeId(child));
-        else if (kind == ItemKind::Item)
-            placement.add(child, style(child).grid, row_list, column_list);
+        else if (kind == ItemKind::Item) {
+            const auto &position = style(child).grid;
+            items.push({ child,
+                         row_list.range(position.row, position.row_end, position.row_name, position.row_end_name, position.row_start_span, position.row_end_span),
+                         column_list.range(position.column, position.column_end, position.column_name, position.column_end_name, position.column_start_span, position.column_end_span) });
+        }
     }
-    if (!placement.resolve())
+    grid::Placement placement(row_list.extent(), column_list.extent());
+    placement.cells.reserve(items.len());
+    for (const auto &item : items)
+        placement.add({ item.id, row_list.translate(item.row), column_list.translate(item.column), item.column.span, item.row.span });
+    // The placement cursor advances along the minor axis. Track sizing uses physical axes.
+    const auto flow = container.grid.auto_flow;
+    if (flow.column)
+        placement.transpose();
+    if (!placement.resolve(flow.dense))
         return Err(Error::Limit);
-    // Auto-placement follows logical lines. Fragment measurement uses physical width and height.
-    if (vertical)
+    if (flow.column != vertical)
         placement.transpose();
     const auto gap_x = vertical ? row_gap : column_gap, gap_y = vertical ? column_gap : row_gap;
     grid::Axis columns(placement.columns, vertical ? row_list : column_list, gap_x, width, resolve, placement.cells.as_slice(), true, vertical ? container.grid.auto_rows.clone() : GridTrack {});

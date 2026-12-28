@@ -32,6 +32,21 @@ enum class Error { InvalidInput,
 struct Point {
     Scalar x {}, y {};
 };
+struct LinearTransform {
+    Scalar a { 1 }, b {}, c {}, d { 1 };
+    // A zero depth scale makes the full transform singular without changing projected bounds.
+    bool collapsed_depth {};
+    auto operator==(const LinearTransform &) const -> bool = default;
+    auto uniform() const -> bool { return !collapsed_depth && !b && !c && a == d; }
+    auto identity() const -> bool { return uniform() && a == 1; }
+    auto determinant() const -> Scalar { return a * d - b * c; }
+    auto invertible() const -> bool { return !collapsed_depth && determinant() != 0; }
+    auto map(Point p) const -> Point { return { a * p.x + c * p.y, b * p.x + d * p.y }; }
+    auto compose(LinearTransform m) const -> LinearTransform {
+        const auto x = map({ m.a, m.b }), y = map({ m.c, m.d });
+        return { x.x, x.y, y.x, y.y, collapsed_depth || m.collapsed_depth };
+    }
+};
 struct Size {
     Scalar width {}, height {};
     auto operator==(const Size &) const -> bool = default;

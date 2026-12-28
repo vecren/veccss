@@ -425,8 +425,10 @@ auto StyleSheet::shares_contents(const StyleSheet &other) const -> bool {
     return rstd::sync::Arc<State::Contents>::ptr_eq(state_->contents, other.state_->contents);
 }
 
+auto StyleSheet::share_rules() const -> StyleSheet { return StyleSheet(state_.clone()); }
+
 auto StyleSheet::in_shadow(NodeHandle root) const -> StyleSheet {
-    StyleSheet result(state_.clone());
+    auto result = share_rules();
     result.scope_ = root;
     return result;
 }

@@ -284,7 +284,7 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
             return Err(flushed.unwrap_err());
         const auto &box = (*item)->style;
         const auto margin = resolve_edges(box.margin, width, box.font_size);
-        const auto outer = box.width.unit == LengthUnit::Auto ? Some(Scalar(width)) : None<Scalar>();
+        const auto outer = box.width.unit == LengthUnit::Auto && !box.is_table() ? Some(Scalar(width)) : None<Scalar>();
         const auto size = generated_size(box, width, height, outer);
         const auto w = max(0., size.width - margin.horizontal());
         const auto h = max(0., size.height - margin.vertical());
@@ -294,7 +294,7 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
         edges.before.append(margin.top);
         edges.after.append(margin.bottom);
         edges.anchor = inflow.anchor(y, floats.clearance(box.clear, box.direction));
-        edges.through = !h;
+        edges.through = !h && box.display == Display::Block;
         const auto top = inflow.place(y, edges, h);
         const auto shift = relative_offset(box, width, height);
         auto left = origin.x + margin.left + shift.x;
@@ -402,7 +402,7 @@ auto DocumentLayout::flow(NodeId id, Point origin, Scalar width, Link link, Inde
     if (flushed.is_err())
         return Err(flushed.unwrap_err());
     if (overlap) {
-        if (margins && format.position == BoxPosition::Static && !format.transformed && !format.backdrop_blur && format.opacity == 1)
+        if (margins && format.position == BoxPosition::Static && !format.has_transform() && !format.backdrop_blur && format.opacity == 1)
             margins->overlap = true;
         else
             paint_start = Some(FragmentMark(flow_start));

@@ -291,12 +291,12 @@ auto StyleResolver::generated(Option<Box<Winners>> &winners, NodeId host, bool a
     } else if (participates && (box.atomic_inline() || out_of_flow(box.position))) {
         participates = content->is_empty();
     } else if (participates) {
-        if (after && (box.display == Display::Block || box.display == Display::Table) && box.clear == ClearSide::Both) {
+        if (after && !content->is_empty() && GeneratedText::block_level(box.display) && box.clear == ClearSide::Both) {
             const bool collapses = box.white_space == WhiteSpace::Normal || box.white_space == WhiteSpace::NoWrap;
             const bool hidden_zero = box.display == Display::Block && box.visibility == Visibility::Hidden && box.height == Length {};
-            parent.clears_floats_after = hidden_zero || content->is_empty() || (collapses && trim(content->as_str())->is_empty());
+            parent.clears_floats_after = hidden_zero || (collapses && trim(content->as_str())->is_empty());
         }
-        participates = content->is_empty() ? box.display == Display::Block : box.display == Display::Inline;
+        participates = content->is_empty() ? GeneratedText::block_level(box.display) : box.display == Display::Inline;
     }
     const bool specified = content.is_some();
     return Some(Box<GeneratedText>::make(GeneratedText {

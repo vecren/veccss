@@ -325,8 +325,13 @@ struct GridLineNames {
 };
 using GridLineList = Option<rstd::sync::Arc<Vec<GridLineNames>>>;
 using GridLineName = Option<rstd::sync::Arc<String>>;
+struct GridAutoFlow {
+    bool column {}, dense {};
+    auto serialize() const -> String;
+};
 struct GridStyle {
     static constexpr Index track_limit = 16384;
+    GridAutoFlow auto_flow;
     Option<FlexAlign> justify_self, justify_items;
     // Negative lines count from the end of the explicit tracks.
     int row {}, row_end {}, column {}, column_end {};
@@ -421,12 +426,51 @@ struct BorderRadius {
     auto operator==(const BorderRadius &) const -> bool = default;
 };
 
+struct TransformList {
+    LinearTransform linear;
+    Length x, y, x_from_y, y_from_x;
+    Scalar scale_z { 1 };
+    Option<Scalar> rotation;
+    auto operator==(const TransformList &) const -> bool = default;
+    auto translation(Size box, Scalar em) const -> Point {
+        return { x.used(box.width, em) + x_from_y.used(box.height, em),
+                 y.used(box.height, em) + y_from_x.used(box.width, em) };
+    }
+};
+struct Translate {
+    Length x, y;
+};
+struct Rotation {
+    Scalar degrees;
+    LinearTransform linear;
+};
+struct Scale {
+    Scalar x, y, z { 1 };
+};
 struct ComputedStyle {
     auto writing_direction() const -> WritingDirection { return { writing_mode, direction }; }
     auto property_value(ref<str> name, Option<Size> reference_box = {}) const -> String;
     auto pseudo_property_value(GeneratedPseudo side, ref<str> name, Option<Size> containing = {}) const -> String;
+    auto has_transform() const -> bool { return transform || translate || rotate || scale; }
+    auto individual_linear() const -> LinearTransform {
+        auto matrix = rotate ? rotate->linear : LinearTransform {};
+        if (scale)
+            matrix = matrix.compose({ scale->x, 0, 0, scale->y, !scale->z });
+        return matrix;
+    }
+    auto transform_linear() const -> LinearTransform {
+        const auto matrix = individual_linear();
+        return transform ? matrix.compose((*transform)->linear) : matrix;
+    }
     auto translation(Size box) const -> Point {
-        return { translate_x.used(box.width, font_size), translate_y.used(box.height, font_size) };
+        Point offset {};
+        if (transform)
+            offset = individual_linear().map((*transform)->translation(box, font_size));
+        if (translate) {
+            offset.x += (*translate)->x.used(box.width, font_size);
+            offset.y += (*translate)->y.used(box.height, font_size);
+        }
+        return offset;
     }
     auto transform_origin(Size box) const -> Point {
         return { transform_origin_x.used(box.width, font_size), transform_origin_y.used(box.height, font_size) };
@@ -470,9 +514,10 @@ struct ComputedStyle {
     Scalar opacity { 1 };
     Transition transition;
     EasingList animation_timing;
-    bool transformed {};
-    Length translate_x, translate_y;
-    Scalar scale { 1 };
+    Option<Box<TransformList>> transform;
+    Option<Box<Translate>> translate;
+    Option<Rotation> rotate;
+    Option<Scale> scale;
     Length transform_origin_x { 50, LengthUnit::Percent }, transform_origin_y { 50, LengthUnit::Percent };
     FlexStyle flex;
     GridStyle grid;
@@ -555,11 +600,14 @@ struct GeneratedText {
     String text;
     ComputedStyle style;
     bool has_content { true }, participates { true };
+    static auto block_level(Display display) -> bool {
+        return display == Display::Block || display == Display::Table || display == Display::Flex || display == Display::Grid;
+    }
     auto is_flow_block() const -> bool {
-        return participates && style.display == Display::Block && !out_of_flow(style.position);
+        return participates && block_level(style.display) && !out_of_flow(style.position);
     }
     auto is_box() const -> bool {
-        return participates && (style.display == Display::Block || style.atomic_inline() || out_of_flow(style.position));
+        return is_flow_block() || (participates && (style.atomic_inline() || out_of_flow(style.position)));
     }
 };
 
@@ -685,6 +733,7 @@ class StyleSheet {
     auto delete_rule(usize index) -> Result<empty, RuleError>;
 #endif
     auto shares_contents(const StyleSheet &other) const -> bool;
+    auto share_rules() const -> StyleSheet;
     auto in_shadow(NodeHandle root) const -> StyleSheet;
     auto scope() const -> NodeHandle { return scope_; }
     auto owner() const -> NodeHandle { return owner_; }

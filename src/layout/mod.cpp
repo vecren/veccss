@@ -10,6 +10,23 @@ using rstd::cmp::min;
 namespace veccss {
 using namespace layout_detail;
 
+auto BoxTransform::inverse() const -> BoxTransform {
+    const auto det = linear.determinant();
+    if (!invertible())
+        return { {}, { 0, 0, 0, 0 } };
+    const LinearTransform inverse { linear.d / det, -linear.b / det, -linear.c / det, linear.a / det };
+    return { inverse.map({ -offset.x, -offset.y }), inverse };
+}
+
+auto BoxTransform::map_rect(Rect rect) const -> Rect {
+    const auto origin = map({ rect.x, rect.y });
+    const auto x = linear.map({ rect.width, 0 });
+    const auto y = linear.map({ 0, rect.height });
+    const auto left = min(0., x.x) + min(0., y.x);
+    const auto top = min(0., x.y) + min(0., y.y);
+    return { origin.x + left, origin.y + top, max(0., x.x) + max(0., y.x) - left, max(0., x.y) + max(0., y.y) - top };
+}
+
 void Layout::ScrollPosition::apply(auto &position, Option<Rect> &rect, Point scroll) const {
     position.x = origin.x + scroll.x;
     position.y = origin.y + scroll.y;
@@ -40,6 +57,10 @@ auto CornerRadii::inner(Rect box, Rect inside) const -> CornerRadii {
 }
 
 auto RoundedClip::contains(Point point) const -> bool {
+    if (!mapping.invertible())
+        return false;
+    if (!mapping.identity())
+        point = mapping.unmap(point);
     if (!bounds.contains(point))
         return false;
     if (!radius)
@@ -103,8 +124,9 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
         if (next.x != offset.x || next.y != offset.y) {
             changes.push({ document.handle(id), next.y, next.x });
             // Use the actual inner scroll distance when aligning the same target in the next port.
-            rect->x -= (next.x - offset.x) * transform.scale;
-            rect->y -= (next.y - offset.y) * transform.scale;
+            const auto delta = transform.linear.map({ next.x - offset.x, next.y - offset.y });
+            rect->x -= delta.x;
+            rect->y -= delta.y;
         }
     };
     auto position = style.position;
@@ -119,14 +141,14 @@ auto Layout::scroll_into_view(const Document &document, slice<ComputedStyle> sty
             break;
         id = parent;
         const auto &ancestor = styles[usize(id)];
-        if (out_of_flow(position) && !ancestor.transformed && !ancestor.backdrop_blur && !ancestor.contained &&
+        if (out_of_flow(position) && !ancestor.has_transform() && !ancestor.backdrop_blur && !ancestor.contained &&
             (position == BoxPosition::Fixed || ancestor.position == BoxPosition::Static))
             continue;
         position = ancestor.position;
         if (document.layout_parent(id) == document.root() || !is_scroll_container(id, ancestor))
             continue;
         const auto box = geometry(id);
-        if (!box || box->scale == 0)
+        if (!box || !box->padding_transform().invertible())
             continue;
         adjust(id, ancestor, box->padding_transform(), { box->scroll_left, box->scroll_top }, { box->scroll_width, box->scroll_height }, box->padding_size);
         if (options.nearest_container)
@@ -154,15 +176,21 @@ auto Layout::set_root_scroll(Point offset) -> bool {
         auto &box = boxes_[position.index];
         position.apply(box.transform.offset, box.clip, translation(position));
         if (box.overflow_clip != no_node)
-            rounded_clips_[usize(box.overflow_clip)].shape.bounds = box.geometry().padding_box;
+            rounded_clips_[usize(box.overflow_clip)].shape.mapping = box.geometry().padding_transform();
     }
+    auto move = [&](auto &item, const ScrollPosition &position) {
+        const auto previous = item.bounds;
+        position.apply(item.bounds, item.clip, translation(position));
+        if (item.transformed)
+            (*item.transformed)->translate({ item.bounds.x - previous.x, item.bounds.y - previous.y });
+    };
     for (const auto &position : scrolling_draws_) {
         auto &draw = draws_[position.index];
-        position.apply(draw.bounds, draw.clip, translation(position));
+        move(draw, position);
     }
     for (const auto &position : scrolling_links_) {
         auto &link = links_[position.index];
-        position.apply(link.bounds, link.clip, translation(position));
+        move(link, position);
     }
     return true;
 }
@@ -181,6 +209,7 @@ auto Layout::link_at(Point point) const -> Option<ref<str>> {
     for (auto i = links_.len(); i > modal_links_;) {
         const auto &link = links_[--i];
         if (link.pointer_events && link.bounds.contains(point) && (!link.clip || link.clip->contains(point)) &&
+            (!link.transformed || ((*link.transformed)->mapping.invertible() && (*link.transformed)->local.contains((*link.transformed)->mapping.unmap(point)))) &&
             inside_clips(link.rounded_clip, point))
             return Some(link.target.as_str());
     }
@@ -230,7 +259,7 @@ auto Layout::padding_origin(NodeId id) const -> Option<Point> {
 
 auto Layout::Box::geometry() const -> BoxGeometry {
     const auto padding = inset(bounds, { border.y, trailing.x, trailing.y, border.x });
-    return { transform.map_rect(padding), { bounds.x, bounds.y }, max(padding.height, scroll_height), scroll_top, content_size, content_offset, { bounds.width, bounds.height }, { padding.width, padding.height }, border, transform.scale, max(padding.width, scroll_width), scroll_left };
+    return { transform.map_rect(padding), { bounds.x, bounds.y }, max(padding.height, scroll_height), scroll_top, content_size, content_offset, { bounds.width, bounds.height }, { padding.width, padding.height }, border, transform.compose({ { padding.x, padding.y } }), max(padding.width, scroll_width), scroll_left };
 }
 
 auto Layout::geometry(NodeId id) const -> Option<BoxGeometry> {
@@ -263,12 +292,17 @@ auto Layout::collect_hits(Point point, Vec<NodeId> *all) const -> Option<NodeId>
         for (int pass = group == no_node ? 0 : 1; pass >= 0; --pass) {
             for (auto i = end; i > first;) {
                 const auto &box = boxes_[--i];
-                if (!box.pointer_events || !RoundedClip { box.visual_bounds(), box.radius }.contains(point) ||
+                if (!box.pointer_events || !RoundedClip { box.bounds, box.radius, box.transform }.contains(point) ||
                     (box.clip && !box.clip->contains(point)) || !inside_clips(box.rounded_clip, point))
                     continue;
                 if (group != no_node) {
+                    const auto in_frame = [&] {
+                        const auto geometry = box.geometry();
+                        return Rect { 0, 0, geometry.content_size.width, geometry.content_size.height }
+                            .contains(geometry.content_transform().unmap(point));
+                    };
                     const bool foreground = box.hit_part == Box::HitPart::Foreground ||
-                                            (box.hit_part == Box::HitPart::Frame && box.geometry().content_box().contains(point));
+                                            (box.hit_part == Box::HitPart::Frame && in_frame());
                     if (foreground != (pass == 1))
                         continue;
                 }
@@ -296,10 +330,9 @@ auto Layout::hits_default_summary(NodeId id, Point point) const -> bool {
     if (!bounds)
         return false;
     const auto &box = boxes_[bounds_[usize(id)]->first];
-    return box.summary_height > 0 &&
-           bounds->content_transform()
-               .map_rect({ -bounds->scroll_left, -bounds->scroll_top, bounds->content_size.width, box.summary_height })
-               .contains(point);
+    return box.summary_height > 0 && bounds->content_transform().invertible() &&
+           Rect { -bounds->scroll_left, -bounds->scroll_top, bounds->content_size.width, box.summary_height }
+               .contains(bounds->content_transform().unmap(point));
 }
 
 auto Layout::hit_test_all(Point point) const -> Vec<NodeId> {

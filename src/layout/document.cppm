@@ -260,7 +260,7 @@ class DocumentLayout {
     void finish_block(FragmentMark start, FragmentMark end, const BlockFlow &flow, BoxEdges border, BoxEdges padding);
 
     auto intrinsic_size(ref<str> source) -> Option<Size>;
-    auto intrinsic_size(NodeId id) -> Option<Size>;
+    auto intrinsic_size(NodeId id) -> ImageDimensions;
     auto inline_replaced_size(NodeId id, const ComputedStyle &format, Scalar width, Option<Scalar> height_basis,
                               bool stretch = false) -> Size;
     auto image_tile(Rect box, Option<Size> natural, ObjectFit fit, ObjectPosition position, Scalar font,

@@ -605,6 +605,9 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::BackdropFilter:
     case P::FeatureSettings:
     case P::VariationSettings:
+    case P::Translate:
+    case P::Rotate:
+    case P::Scale:
     case P::Transform:
     case P::TransformOrigin:
     case P::BorderSpacing:
@@ -626,6 +629,7 @@ auto valid(Property property, ref<str> value) -> bool {
     case P::GridRowEnd:
     case P::GridColumn:
     case P::GridColumnEnd:
+    case P::GridAutoFlow:
     case P::GridAutoRows:
     case P::GridTemplateRows:
     case P::GridTemplateColumns:
@@ -1094,9 +1098,30 @@ auto number_or_percent(ref<str> value) -> Option<Scalar> {
     return suffix == "%"_str ? Some(number->number / 100) : None<Scalar>();
 }
 
+auto translation_terms(Vec<Length> &axis, ref<str> token) -> bool {
+    if (const auto offset = length(token))
+        return add_term(axis, *offset, 1);
+    auto offset = calculation(token);
+    if (!offset || offset->is_number())
+        return false;
+    axis = rstd::move(offset->terms);
+    return true;
+}
+
+auto rotation(Scalar degrees) -> LinearTransform {
+    const auto radians = f64(degrees * 0.017453292519943295);
+    const auto turns = degrees / 90;
+    const bool quarter = turns == int(turns);
+    const auto axis = (int(turns) % 4 + 4) % 4;
+    const auto c = quarter ? (axis == 0) - (axis == 2) : radians.cos().to_primitive();
+    const auto s = quarter ? (axis == 1) - (axis == 3) : radians.sin().to_primitive();
+    return { c, s, s ? -s : 0., c };
+}
+
 struct TransformStep {
     TransformMatrix matrix;
     Vec<Length> x, y;
+    Option<Scalar> rotation;
 };
 
 auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
@@ -1113,14 +1138,7 @@ auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
         return trim(cursor.read_components(",)"_str));
     };
     auto translate = [&](Vec<Length> &axis) {
-        const auto token = argument();
-        if (const auto offset = length(token))
-            return add_term(axis, *offset, 1);
-        auto offset = calculation(token);
-        if (!offset || offset->is_number())
-            return false;
-        axis = rstd::move(offset->terms);
-        return true;
+        return translation_terms(axis, argument());
     };
     if (is("matrix"_str) || is("matrix3d"_str)) {
         step.matrix.spatial = is("matrix3d"_str);
@@ -1139,17 +1157,27 @@ auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
         if (!degrees || !valid_number(*degrees))
             return None();
         step.matrix.spatial = !is("rotate"_str);
-        const auto radians = f64(*degrees * 0.017453292519943295);
-        const auto turns = *degrees / 180;
-        const bool half = turns == int(turns);
-        const auto c = half ? (int(turns) % 2 ? -1. : 1.) : radians.cos().to_primitive();
-        const auto s = half ? 0. : radians.sin().to_primitive();
+        const auto turn = rotation(*degrees);
+        if (is("rotate"_str) || is("rotatez"_str))
+            step.rotation = Some(Scalar(*degrees));
         const auto a = is("rotatex"_str) ? 1 : is("rotatey"_str) ? 2
                                                                  : 0;
         const auto b = (a + 1) % 3;
-        m[a * 5] = m[b * 5] = c;
-        m[a * 4 + b] = s;
-        m[b * 4 + a] = -s;
+        m[a * 5] = m[b * 5] = turn.a;
+        m[a * 4 + b] = turn.b;
+        m[b * 4 + a] = turn.c;
+    } else if (is("skew"_str) || is("skewx"_str) || is("skewy"_str)) {
+        auto skew = [&](Scalar &factor) {
+            const auto degrees = angle_degrees(argument(), true);
+            if (!degrees || !valid_number(*degrees))
+                return false;
+            factor = f64(*degrees * 0.017453292519943295).tan().to_primitive();
+            return valid_number(factor);
+        };
+        if (!skew(m[is("skewy"_str) ? 1 : 4]))
+            return None();
+        if (is("skew"_str) && cursor.take(',') && !skew(m[1]))
+            return None();
     } else if (is("scale"_str) || is("scalex"_str) || is("scaley"_str) || is("scalez"_str) || is("scale3d"_str)) {
         const auto first = number_or_percent(argument());
         if (!first)
@@ -1204,29 +1232,78 @@ auto transform_step(Tokenizer &cursor) -> Option<TransformStep> {
     return Some(rstd::move(step));
 }
 
-auto transform_list(ref<str> value) -> Option<Transform> {
+auto transform_list(Property property, ref<str> value) -> Option<Transform> {
     Tokenizer cursor(value);
     Transform result;
+    if (property != P::Transform) {
+        auto next = [&] {
+            const auto part = cursor.read_components(""_str, true);
+            cursor.skip_space();
+            return part;
+        };
+        if (property == P::Translate) {
+            if (!translation_terms(result.x, next()) || (!cursor.end() && !translation_terms(result.y, next())))
+                return None();
+            if (!cursor.end()) {
+                const auto z = length(next());
+                if (!z || z->value || z->unit == LengthUnit::Percent)
+                    return None();
+            }
+        } else if (property == P::Scale) {
+            const auto x = number_or_percent(next());
+            const auto y = cursor.end() ? x : number_or_percent(next());
+            if (!x || !y || !valid_number(*x) || !valid_number(*y))
+                return None();
+            if (!cursor.end()) {
+                const auto z = number_or_percent(next());
+                if (!z || !valid_number(*z))
+                    return None();
+                result.scale_z = *z;
+            }
+            result.linear = { *x, 0, 0, *y };
+        } else {
+            const auto first = next();
+            const bool z = same_keyword(first, "z"_str);
+            const auto degrees = angle_degrees(z ? next() : first);
+            if (!degrees || !valid_number(*degrees))
+                return None();
+            if (!z && !cursor.end() && !same_keyword(next(), "z"_str))
+                return None();
+            result.linear = rotation(*degrees);
+            result.degrees = *degrees;
+        }
+        if (!cursor.end())
+            return None();
+        return Some(rstd::move(result));
+    }
+    bool first_step = true;
     do {
         auto step = transform_step(cursor);
         if (!step)
             return None();
-        // The layout and hit-test transforms support translations and uniform signed scale.
+        result.rotation = first_step ? step->rotation : Option<Scalar> {};
+        first_step = false;
         const auto &m = step->matrix.values;
-        if (m[0] != m[5] || m[10] != 1 || m[15] != 1 || m[1] || m[2] || m[3] || m[4] || m[6] || m[7] || m[8] || m[9] || m[11] || m[14])
+        if (m[15] != 1 || m[2] || m[3] || m[6] || m[7] || m[8] || m[9] || m[11] || m[14])
             return None();
-        auto offset = [&](Vec<Length> &axis, const Vec<Length> &terms, Scalar pixels) {
-            if (pixels && !add_term(axis, Length { pixels }, result.scale))
+        auto offset = [&](Vec<Length> &axis, const Vec<Length> &terms, Scalar pixels, Scalar factor) {
+            if (!factor)
+                return true;
+            if (pixels && !add_term(axis, Length { pixels }, factor))
                 return false;
             for (const auto &term : terms)
-                if (!add_term(axis, term, result.scale))
+                if (!add_term(axis, term, factor))
                     return false;
             return true;
         };
-        if (!offset(result.x, step->x, m[12]) || !offset(result.y, step->y, m[13]))
+        // A rotated translateX percentage still uses the width of the reference box.
+        auto &linear = result.linear;
+        if (!offset(result.x, step->x, m[12], linear.a) || !offset(result.y_from_x, step->x, m[12], linear.b) ||
+            !offset(result.x_from_y, step->y, m[13], linear.c) || !offset(result.y, step->y, m[13], linear.d))
             return None();
-        result.scale *= m[0];
-        if (!valid_number(result.scale))
+        result.scale_z *= m[10];
+        linear = linear.compose({ m[0], m[1], m[4], m[5], !result.scale_z });
+        if (!valid_number(result.scale_z) || !valid_number(linear.a) || !valid_number(linear.b) || !valid_number(linear.c) || !valid_number(linear.d))
             return None();
     } while (!cursor.end());
     return Some(rstd::move(result));

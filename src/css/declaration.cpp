@@ -342,10 +342,10 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         }
         if (!result.terms.is_empty())
             output.push(rstd::move(result));
-    } else if (property == P::Transform) {
+    } else if (property == P::Transform || property == P::Translate || property == P::Rotate || property == P::Scale) {
         Declaration result { property, String::make(value), important };
         if (!same_keyword(value, "none"_str)) {
-            auto transform = transform_list(value);
+            auto transform = transform_list(property, value);
             if (!transform)
                 return;
             result.transform = Some(Box<Transform>::make(rstd::move(*transform)));
@@ -417,6 +417,25 @@ void declare(Vec<Declaration> &output, Property property, ref<str> value, bool i
         }
         result.value = grid_edge_text(result.grid_line, result.grid_span, result.grid_name);
         output.push(rstd::move(result));
+    } else if (property == P::GridAutoFlow) {
+        Tokenizer cursor(value);
+        GridAutoFlow flow;
+        bool direction {};
+        while (cursor.skip_space(), !cursor.end()) {
+            const auto token = cursor.identifier();
+            if (!token)
+                return;
+            const auto word = token->as_str();
+            if (!flow.dense && same_keyword(word, "dense"_str))
+                flow.dense = true;
+            else if (!direction && (same_keyword(word, "column"_str) || same_keyword(word, "row"_str))) {
+                direction = true;
+                flow.column = same_keyword(word, "column"_str);
+            } else
+                return;
+        }
+        if (direction || flow.dense)
+            output.push({ .property = property, .value = flow.serialize(), .important = important, .grid_flow = flow });
     } else if (property == P::GridAutoRows) {
         if (auto track = grid_track(value)) {
             Declaration result { property, String::make(value), important };
@@ -930,6 +949,11 @@ void assign_fixed(Vec<Declaration> &output, ref<str> name, ref<str> value, bool 
         declare(output, P::GridTemplateColumns, columns, important);
         if (output.len() != before + usize(2))
             output.truncate(before);
+        else if (same_keyword(name, "grid"_str)) {
+            const bool reset = resolution(value) == Resolution::Specified;
+            declare(output, P::GridAutoFlow, reset ? "row"_str : value, important);
+            declare(output, P::GridAutoRows, reset ? "auto"_str : value, important);
+        }
     } else if (same_keyword(name, "gap"_str) || same_keyword(name, "grid-gap"_str)) {
         const auto list = words(value);
         if (list.is_empty() || list.len() > usize(2))

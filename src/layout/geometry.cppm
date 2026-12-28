@@ -47,9 +47,10 @@ auto content_height_basis(const ComputedStyle &style, Option<Scalar> height, Sca
 struct ImageSize {
     Option<Size> natural;
     Scalar ratio;
+    bool ratio_only;
 
-    ImageSize(Option<Size> intrinsic, const ComputedStyle &style);
-    auto automatic_width(Option<Scalar> height, SizeLimits limits, Scalar fallback) const -> Scalar;
+    ImageSize(ImageDimensions dimensions, const ComputedStyle &style);
+    auto automatic_width(Option<Scalar> height, SizeLimits limits, Scalar fallback, Scalar available) const -> Scalar;
     auto automatic_height(Scalar width, Scalar fallback) const -> Scalar;
 };
 auto generated_size(const ComputedStyle &style, Scalar width, Option<Scalar> height, Option<Scalar> outer_width = {},
